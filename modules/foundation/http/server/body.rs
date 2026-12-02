@@ -24,7 +24,7 @@
 use super::cache::lookup_var;
 use super::response::{build_error, build_header};
 use super::{
-    cur_fs_fd, cur_fs_sent, cur_fs_total, cur_matched_route, cur_recv_buf_mut_ptr,
+    cur_fs_file, cur_fs_sent, cur_fs_total, cur_matched_route, cur_recv_buf_mut_ptr,
     cur_send_buf_mut_ptr, cur_send_buf_ptr, cur_send_len, cur_send_offset, cur_slot, cur_slot_mut,
     dev_csprng_fill, dev_micros, dev_self_index, dev_telemetry_enabled, dev_telemetry_span,
     file_select, fmt_u32_raw, net_send, try_acquire_file_chan, ConnSlot, HttpState, Phase,
@@ -36,6 +36,7 @@ use fluxor_rt::StepReturn;
 
 /// Walk inline static body bytes from `body_pool`. `tmpl_pos` is the
 /// offset within the route body (0 = start).
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn render_static_into(
     s: &mut HttpState,
     dst: *mut u8,
@@ -158,6 +159,7 @@ pub(crate) unsafe fn render_template_route_into(
 /// `(0, true)` when no data is available yet but the channel hasn't
 /// hung up — callers should yield and retry. Returns `(0, false)` once
 /// HUP is observed with no payload.
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn render_file_into(
     s: &mut HttpState,
     dst: *mut u8,
@@ -178,6 +180,7 @@ pub(crate) unsafe fn render_file_into(
 
 /// Render the directory-index listing (decimal indices, one per line)
 /// from `index_pos` up to `file_count`.
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn render_index_into(
     s: &mut HttpState,
     dst: *mut u8,
@@ -423,17 +426,14 @@ pub(crate) unsafe fn emit_request_span(s: &mut HttpState) {
         dev_csprng_fill(sys, ctx.trace_id.as_mut_ptr(), 16);
     }
     dev_csprng_fill(sys, ctx.span_id.as_mut_ptr(), 8);
-    dev_telemetry_span(
-        sys,
-        -1,
-        me as u16,
-        0, // name_id 0 = http.server.request
-        super::super::abi::contracts::telemetry::SPAN_SERVER,
-        super::super::abi::contracts::telemetry::STATUS_OK,
-        &ctx,
-        start,
-        end,
-    );
+    let span = super::super::abi::contracts::telemetry::Span {
+        name_id: 0, // http.server.request
+        kind: super::super::abi::contracts::telemetry::SPAN_SERVER,
+        status: super::super::abi::contracts::telemetry::STATUS_OK,
+        start_micros: start,
+        end_micros: end,
+    };
+    dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
     if let Some(cur) = cur_slot_mut(s) {
         cur.span_start_us = 0;
     }
@@ -652,7 +652,7 @@ pub(crate) unsafe fn step_send_file(s: &mut HttpState) -> StepReturn {
 }
 
 /// HANDLER_FS_FILE body streamer. Drains `send_buf` to net_out;
-/// when empty, calls `FS_READ` for the next chunk. Closes the FD and
+/// when empty, calls `FS_READ` for the next chunk. Closes the file and
 /// transitions to `CloseConn` when `fs_sent == fs_total` (or FS_READ
 /// returns ≤ 0).
 ///
@@ -665,7 +665,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
     const FS_SEND_ROUNDS: usize = 16;
     // The round bound is the kernel's per-step grant for `net_out` in
     // send-buffer units. This loop adopts the budget rather than the kernel's
-    // pump primitive because it interleaves Content-Length capping, EAGAIN/EOF
+    // pump primitive because it interleaves Content-Length capping, RETRY/EOF
     // and the keep-alive transition between rounds. Floored at 16, so an
     // edge with no rate class keeps a fixed per-step bound.
     let rounds = super::rounds_for_grant(
@@ -676,7 +676,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
     );
     let mut progressed = false;
     for _ in 0..rounds {
-        if cur_fs_fd(s) < 0 {
+        if cur_fs_file(s) < 0 {
             if let Some(cur) = cur_slot_mut(s) {
                 cur.phase = Phase::CloseConn;
             }
@@ -690,7 +690,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
             if length_known && cur_fs_sent(s) >= cur_fs_total(s) {
                 let sys = &*s.syscalls;
                 (sys.provider_call)(
-                    cur_fs_fd(s),
+                    cur_fs_file(s),
                     super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                     core::ptr::null_mut(),
                     0,
@@ -698,7 +698,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
                     0,
                 );
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.fs_fd = -1;
+                    cur.fs_file = -1;
                 }
                 // Self-delimited (Content-Length already emitted) — honour
                 // the client's keep-alive intent.
@@ -716,14 +716,14 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
                 want as usize
             };
             let n = (sys.provider_call)(
-                cur_fs_fd(s),
+                cur_fs_file(s),
                 super::super::abi::registry::fs::READ,
                 core::ptr::null_mut(),
                 0,
                 cur_send_buf_mut_ptr(s),
                 cap,
             );
-            // EAGAIN: provider has no bytes ready (sectors still being
+            // RETRY: provider has no bytes ready (sectors still being
             // fetched) but the stream isn't done; nothing moved, the
             // offset is where it was. Yield; the next step re-asks.
             // Distinguishing this from EOF (0) matters — closing on a
@@ -739,7 +739,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
             }
             if n <= 0 {
                 (sys.provider_call)(
-                    cur_fs_fd(s),
+                    cur_fs_file(s),
                     super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                     core::ptr::null_mut(),
                     0,
@@ -747,7 +747,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
                     0,
                 );
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.fs_fd = -1;
+                    cur.fs_file = -1;
                 }
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.phase = Phase::CloseConn;

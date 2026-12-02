@@ -29,7 +29,7 @@ hardware_targets = ["rp2350", "bcm2712", "linux", "wasm"]
 # break exactly the join a consumer makes to bind an authenticated peer to a
 # session, which is the reason this module exists.
 #
-# What it does not do: dial. `CMD_CONNECT_TO` is answered `MSG_ERROR` ENOSYS
+# What it does not do: dial. `CMD_CONNECT_TO` is answered `MSG_ERROR` UNKNOWN_OP
 # on the requester tag — a server-side WebSocket route has no outbound side,
 # and a provider that silently ignored a dial would leave its consumer
 # waiting out a deadline for a connection that was never attempted.

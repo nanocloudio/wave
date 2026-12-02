@@ -55,7 +55,9 @@ pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x1;
 pub const SETTINGS_ENABLE_PUSH: u16 = 0x2;
 pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3;
 pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
+#[cfg(feature = "exchange")]
 pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
+#[cfg(feature = "exchange")]
 pub const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 /// RFC 8441 §3 — server signals support for the extended CONNECT
 /// method (`:method = CONNECT` with `:protocol`). Sending `1`
@@ -73,7 +75,6 @@ pub const ERR_STREAM_CLOSED: u32 = 0x5;
 pub const ERR_REFUSED_STREAM: u32 = 0x7;
 pub const ERR_CANCEL: u32 = 0x8;
 pub const ERR_COMPRESSION_ERROR: u32 = 0x9;
-pub const ERR_ENHANCE_YOUR_CALM: u32 = 0xB;
 
 /// Frame header is fixed at 9 bytes: length(3) + type(1) + flags(1) +
 /// reserved-bit + stream-id(31) packed into 4 bytes.

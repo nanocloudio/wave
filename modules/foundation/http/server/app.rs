@@ -129,6 +129,7 @@ pub(crate) const ABORT_QUEUE: usize = MAX_EXCHANGES;
 /// and a QUIC session may hold the same number.
 pub(crate) mod app_origin {
     pub(crate) const TCP: u8 = 1;
+    #[cfg(feature = "h3")]
     pub(crate) const QUIC: u8 = 2;
 }
 
@@ -426,6 +427,7 @@ impl RecordQueue {
 
     /// Forget every record, keeping the buffer for the next exchange. For an
     /// owner that cannot reach the allocator where it ends an exchange.
+    #[cfg(feature = "h3")]
     pub(crate) fn clear(&mut self) {
         self.at = 0;
         self.len = 0;
@@ -452,6 +454,7 @@ pub(crate) fn record_body(rec: &[u8]) -> (&[u8], bool) {
 }
 
 /// Whether a record (HEAD or BODY) ends the response.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn record_ends(rec: &[u8]) -> bool {
     rec.len() > 1 && rec[1] & flag::MORE == 0
 }
@@ -611,6 +614,7 @@ pub(crate) enum Emit {
 /// Request-body bytes a HEAD carrying these fields has room for inline. A
 /// header block's meta is never longer than the block, so the room is never
 /// overstated.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn inline_room(target: &[u8], headers: &[u8], peer: &[u8]) -> usize {
     RECORD_MAX.saturating_sub(
         HDR + REQ_HEAD_FIXED + target.len() + headers.len() + ROUTE_META_MAX + peer.len(),
@@ -618,6 +622,7 @@ pub(crate) fn inline_room(target: &[u8], headers: &[u8], peer: &[u8]) -> usize {
 }
 
 /// Whether a request's header block asks for `100 Continue` before its body.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn wants_continue(headers: &[u8]) -> bool {
     http_binding::header(headers, b"expect")
         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
@@ -681,6 +686,7 @@ pub(crate) unsafe fn send_head(s: &mut HttpState, rec: &[u8]) -> Emit {
 }
 
 /// Compose and send a request HEAD whose inline body, if any, is in hand.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) unsafe fn emit_head(s: &mut HttpState, head: &AppRequest<'_>) -> Emit {
     if s.server.app_out_chan < 0 {
         return Emit::Unwired;
@@ -695,6 +701,7 @@ pub(crate) unsafe fn emit_head(s: &mut HttpState, head: &AppRequest<'_>) -> Emit
 /// How a generation that holds a request body in a buffer of its own sends
 /// it: whole in the HEAD, or after it on credit. `held` is what has arrived,
 /// `ended` whether that is all of it.
+#[cfg(any(feature = "h2", feature = "h3"))]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BodyPlan {
     /// No body at all.
@@ -714,6 +721,7 @@ pub(crate) enum BodyPlan {
 /// arriving is waited for only when its declared length fits the record, so
 /// it is certain to come whole; one of no declared length cannot be known to
 /// fit until it ends, and streams.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn plan_buffered(
     held: usize,
     ended: bool,
@@ -737,6 +745,7 @@ pub(crate) fn plan_buffered(
 }
 
 /// The `content-length` a request's header block declares, when it parses.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn declared_request_length(headers: &[u8]) -> Option<u64> {
     decimal(http_binding::header(headers, b"content-length")?)
 }

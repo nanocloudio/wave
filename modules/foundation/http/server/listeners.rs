@@ -110,14 +110,6 @@ pub struct DynListeners {
 }
 
 impl DynListeners {
-    pub(crate) const fn new() -> Self {
-        Self {
-            live: [ListenerRow::new(); MAX_DYN_LISTENERS],
-            shadow: [ListenerRow::new(); MAX_DYN_LISTENERS],
-            bound: [BoundListener::new(); MAX_DYN_LISTENERS],
-            dropped: 0,
-        }
-    }
     fn arena(&mut self, shadow: bool) -> &mut [ListenerRow; MAX_DYN_LISTENERS] {
         if shadow {
             &mut self.shadow
@@ -250,7 +242,12 @@ impl DynListeners {
 #[cfg(feature = "host-test")]
 impl DynListeners {
     pub fn test_new() -> Self {
-        Self::new()
+        Self {
+            live: [ListenerRow::new(); MAX_DYN_LISTENERS],
+            shadow: [ListenerRow::new(); MAX_DYN_LISTENERS],
+            bound: [BoundListener::new(); MAX_DYN_LISTENERS],
+            dropped: 0,
+        }
     }
     pub fn test_program(&mut self, key: &[u8], value: &[u8]) {
         self.upsert(key, value, false);

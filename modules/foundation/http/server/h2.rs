@@ -98,9 +98,9 @@ const STREAM_RECV_THRESHOLD: i32 = STREAM_RECV_WINDOW / 2;
 /// default. Adjusted by peer SETTINGS_INITIAL_WINDOW_SIZE (per-stream)
 /// or peer WINDOW_UPDATE deltas.
 const SEND_WINDOW_INITIAL: i32 = 65535;
+use super::super::route_key;
 use super::super::wire::h2 as h2w;
 use super::super::wire::method;
-use super::super::wire::route_key;
 use super::super::wire::ws;
 use super::super::HttpState;
 use super::super::{dev_log, net_write_frame, NET_FRAME_HDR};
@@ -510,20 +510,6 @@ unsafe fn rx_held(s: &HttpState) -> i32 {
         i += 1;
     }
     held
-}
-
-/// Find any Pending slot — caller has just finished emitting a body
-/// and wants to start the next one. Returns `-1` if none.
-unsafe fn find_pending_slot(s: &HttpState) -> i8 {
-    let mut i = 0u8;
-    while (i as usize) < MAX_STREAMS {
-        let slot = &*cur_h2(s).streams.as_ptr().add(i as usize);
-        if slot.state == SlotState::Pending {
-            return i as i8;
-        }
-        i += 1;
-    }
-    -1
 }
 
 /// True when at least one slot is currently in the Sending state.

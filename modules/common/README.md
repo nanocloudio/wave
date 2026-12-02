@@ -16,9 +16,10 @@ direct fixture in `tests/harness` and never presented as a deployable role.
 | --- | --- | --- |
 | `ws_frame_core` | RFC 6455 frame-header decode + validation | `websocket`, `http` (`wire::ws`) |
 | `ws_core` | RFC 6455 upgrade request/verify and the masked frame codec | `websocket` |
-| `ws_admit` | The server-side WS admission records (upgrade report, decision, events) | `http` |
+| `ws_admit` | The server-side WS admission records (upgrade report, decision, events) | `http` (`ws_admit`, at its root), `ws_net` (the application side of the same ports) |
 | `ws_session_worker` | The worker's half of session continuity for a `WsFrame` consumer: SessionCtrlV1 attach/drain/export/import/resume, the connection-to-session map, the delivery cursors, export gated on a message boundary | `ws_echo_worker` (fixture); a product worker outside Wave mounts it the same way |
-| `huffman_core` | RFC 7541 Appendix B Huffman table + decoder. RFC 9204 §4.1.2 specifies the SAME table for QPACK, so h2 and h3 share one transcription | `http` (`wire::hpack`, `wire::qpack`) |
+| `huffman_core` | RFC 7541 Appendix B Huffman table + decoder. RFC 9204 §4.1.2 specifies the SAME table for QPACK, so h2 and h3 share one transcription | `http` (`huffman`, at its root; `wire::hpack`, `wire::qpack`) |
+| `h3_datagram` | The RFC 9297 HTTP/3 DATAGRAM context-id prefix, and a bounded capsule envelope (session, context id, payload) | `http` (`h3_datagram`, at its root; the envelope is exercised by its direct fixture) |
 | `sip_core` | RFC 3261 PCMU-dialog message formatters + response/SDP parsers | `sip` |
 | `sip_dialog` | Bounded UAC/UAS dialog transaction machine — protocol-fact transitions | `sip` |
 | `sip_wire` | The `command_in` / `event_out` record layouts for driving a call | `sip` |
@@ -37,7 +38,7 @@ direct fixture in `tests/harness` and never presented as a deployable role.
 | `turn_core` | TURN's relay extension to STUN: allocate/refresh/permission/channel methods, relay attributes, ChannelData framing | — (direct fixture only; no module presents relay mechanics it does not have) |
 | `sframe_core` | RFC 9605 SFrame framing: clear header, sealed payload boundary, what a cipher must authenticate. All 289 published header vectors. Framing, not encryption | — (direct fixture only) |
 | `webrtc_sdp` | The SDP attributes that make a description a WebRTC one: ICE credentials, candidates, DTLS fingerprint. Facts, not a WebRTC stack | — (direct fixture only) |
-| `http_route_key` | The canonical `(host, port, path)` an HTTP request names — host lowercased, trailing dot and default port removed, IPv6 literal validated, path dot-segment- and percent-encoding-normalised — and the refusals: two authorities that disagree, an oversize host or path, a non-ASCII host. Plus the domain-separated digest input a load balancer hashes. Parsing, not placement | `http` (`wire::route_key`: the h1 `Host` walk, the h2/h3 `:authority`/`host` agreement, the dynamic-route host spelling); the key and digest are consumed by a load balancer (direct fixture here) |
+| `http_route_key` | The canonical `(host, port, path)` an HTTP request names — host lowercased, trailing dot and default port removed, IPv6 literal validated, path dot-segment- and percent-encoding-normalised — and the refusals: two authorities that disagree, an oversize host or path, a non-ASCII host. Plus the domain-separated digest input a load balancer hashes. Parsing, not placement | `http` (`route_key`, at its root: the h1 `Host` walk, the h2/h3 `:authority`/`host` agreement, the dynamic-route host spelling); the key and digest are consumed by a load balancer (direct fixture here) |
 
 SHA-1 (`Sec-WebSocket-Accept`) and Base64 (the key nonce and accept proof) are
 **Fluxor SDK-owned**, imported from the linked `fluxor_sdk` crate

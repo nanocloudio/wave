@@ -149,10 +149,6 @@ impl H3Client {
             head_block_len: 0,
         }
     }
-
-    pub fn body_bytes(&self) -> &[u8] {
-        &self.body[..self.body_len]
-    }
 }
 
 /// Encode a client request field section: block prefix then the pseudo-headers
@@ -197,31 +193,9 @@ pub fn encode_request_headers(
     off
 }
 
-/// Build a complete request: a HEADERS frame carrying the field section.
-pub fn build_request(
-    method: &[u8],
-    scheme: &[u8],
-    authority: &[u8],
-    path: &[u8],
-    out: &mut [u8],
-) -> usize {
-    let mut block = [0u8; 512];
-    let block_len = encode_request_headers(method, scheme, authority, path, &mut block);
-    if block_len == 0 {
-        return 0;
-    }
-    let mut scratch = [0u8; 16];
-    let hdr = build_h3_frame_header(H3_FRAME_HEADERS, block_len, &mut scratch);
-    if hdr == 0 || out.len() < hdr + block_len {
-        return 0;
-    }
-    out[..hdr].copy_from_slice(&scratch[..hdr]);
-    out[hdr..hdr + block_len].copy_from_slice(&block[..block_len]);
-    hdr + block_len
-}
-
 /// Every regular field of a response field section, in order. False when the
 /// section does not decode.
+#[cfg(feature = "exchange")]
 pub fn response_head_fields(block: &[u8], mut each: impl FnMut(&[u8], &[u8])) -> bool {
     let Some(mut off) = qpack::qpack_decode_block_prefix(block) else {
         return false;
@@ -241,14 +215,6 @@ pub fn response_head_fields(block: &[u8], mut each: impl FnMut(&[u8], &[u8])) ->
         off += r.consumed;
     }
     true
-}
-
-/// Decode a response field section far enough to learn `:status`.
-///
-/// Returns the status, or None if the section did not decode or carried no
-/// `:status` — which RFC 9114 §4.3.2 requires of every response.
-pub fn decode_response_status(block: &[u8]) -> Option<u16> {
-    response_fields(block, false)?.0
 }
 
 fn response_fields(block: &[u8], trailers: bool) -> Option<(Option<u16>, Option<u64>)> {
@@ -589,6 +555,7 @@ pub(crate) unsafe fn close_session(s: &mut super::super::HttpState) -> bool {
 }
 
 /// Reset exchange-local state while preserving the negotiated connection.
+#[cfg(feature = "exchange")]
 pub(crate) fn next_request(s: &mut super::super::HttpState) {
     let c = &mut s.h3_client;
     c.state = if c.session.allocated {
@@ -618,6 +585,7 @@ pub(crate) fn next_request(s: &mut super::super::HttpState) {
 }
 
 /// End the exchange in flight where it stands: the requester aborted it.
+#[cfg(feature = "exchange")]
 pub(crate) fn abandon(s: &mut super::super::HttpState) {
     if matches!(
         s.h3_client.state,

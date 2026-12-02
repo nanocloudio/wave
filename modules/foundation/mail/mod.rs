@@ -24,19 +24,6 @@
 //!         message), body_out (the body, streamed).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `mail_wire.rs`, `mime.rs` and \
-              `rfc5322.rs` from modules/common whole and uses a subset of \
-              each; their other items serve the smtp module and the host \
-              harness"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -47,7 +34,7 @@ use fluxor_rt::*;
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rfc5322.rs"]
-mod rfc5322;
+pub mod rfc5322;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rfc5322.rs"]
 pub mod rfc5322;
@@ -58,7 +45,7 @@ use rfc5322::{
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/mime.rs"]
-mod mime;
+pub mod mime;
 #[cfg(feature = "host-test")]
 #[path = "../../common/mime.rs"]
 pub mod mime;
@@ -69,7 +56,7 @@ use mime::{
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/mail_wire.rs"]
-mod mail_wire;
+pub mod mail_wire;
 #[cfg(feature = "host-test")]
 #[path = "../../common/mail_wire.rs"]
 pub mod mail_wire;
@@ -189,22 +176,25 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: MailState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never drains and steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
-pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
         (*(state as *mut MailState)).draining = 1;
         0
     }
 }
 
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -1004,9 +994,12 @@ unsafe fn pump_requests(s: &mut MailState) {
     }
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut MailState);
         let sys = &*s.syscalls;

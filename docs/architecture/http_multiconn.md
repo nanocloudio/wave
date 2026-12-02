@@ -133,7 +133,7 @@ a `file_chan_owner: i16` slot-index lock:
   `slot_release_buffers` (any close path).
 
 `HANDLER_FS_FILE` (handler 7) bypasses this entirely via a per-slot
-`fs_fd` through the FS contract, and is the recommended path for
+`fs_file` through the FS contract, and is the recommended path for
 new deployments.
 
 ## Body cache retention

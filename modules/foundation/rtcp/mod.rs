@@ -31,38 +31,26 @@
 //!         `bandwidth_bps` (session bandwidth the §6.2 interval divides).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `rtcp_core.rs`, `rtp_wire.rs`, \
-              `srtp_core.rs` and `dg_authority.rs` from modules/common whole \
-              and uses a subset of each; their other items serve the rtp and \
-              jitter modules and the host harness"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
+use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
 use fluxor_rt::*;
 
 // Where the reports go, named once as `host[:port]` — the same core the
 // other datagram connectors take their peer from.
 #[path = "../../common/dg_authority.rs"]
-mod dg_authority;
+pub mod dg_authority;
 use dg_authority::{DgAuthority, DG_AUTHORITY_MAX};
 
 // The statistics records `rtp` emits. Their layout is owned by the shared
 // core rather than restated here — see `rtp_wire.rs` for why.
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtp_wire.rs"]
-mod rtp_wire;
+pub mod rtp_wire;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtp_wire.rs"]
 pub mod rtp_wire;
@@ -70,7 +58,7 @@ use rtp_wire::{parse_rtcp_stat, rtcp_stat_len, RtcpStat, RTCP_STAT_MAX_LEN};
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtcp_core.rs"]
-mod rtcp_core;
+pub mod rtcp_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtcp_core.rs"]
 pub mod rtcp_core;
@@ -84,7 +72,7 @@ use rtcp_core::{
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/srtp_core.rs"]
-mod srtp_core;
+pub mod srtp_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/srtp_core.rs"]
 pub mod srtp_core;
@@ -133,8 +121,8 @@ struct RtcpState {
     /// jitter figure means nothing. 8000 is PCMU, which is what `rtp` and
     /// `sip` compose by default; video payloads are usually 90000.
     clock_rate_hz: u32,
-    bound: u8,
-    ep_id: u8,
+    /// The datagram endpoint: bind, claim and backoff.
+    ep: DatagramEndpoint,
     cname: [u8; CNAME_BUF],
     cname_len: u16,
 
@@ -260,22 +248,25 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: RtcpState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never drains and steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
-pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
         (*(state as *mut RtcpState)).draining = 1;
         0
     }
 }
 
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -297,8 +288,7 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.net_in = in_chan;
         s.net_out = out_chan;
-        s.bound = 0;
-        s.ep_id = 0xFF;
+        s.ep = DatagramEndpoint::new();
         s.cname_len = 0;
         s.stats_seen = 0;
         s.tx_packets = 0;
@@ -372,50 +362,38 @@ fn schedule(s: &mut RtcpState) -> u64 {
     u64::from(rtcp_randomise_interval(base, r))
 }
 
-/// Bind the RTCP endpoint, then learn its id. Same two-step as every datagram
-/// consumer here: a BOUND is claimed by PORT match, never by arrival order,
-/// because a fanned provider output may carry another module's first.
+/// Bind the RTCP endpoint, then learn its id. The bind carries this module's
+/// requester tag and its outcome is claimed by it and the port
+/// (`DatagramEndpoint`), never by arrival order, because a fanned provider
+/// output may carry another module's first. A refused bind backs off and is
+/// asked again.
 unsafe fn ensure_bound(s: &mut RtcpState) -> bool {
     let sys = &*s.syscalls;
-    if s.bound == 0 {
-        if s.net_out < 0 {
-            return false;
-        }
-        let port = s.port.to_le_bytes();
-        let payload = [port[0], port[1], 0u8];
-        if net_write_frame(
-            sys,
-            s.net_out,
-            DG_CMD_BIND,
-            payload.as_ptr(),
-            3,
-            s.net_buf.as_mut_ptr(),
-            NET_BUF,
-        ) != 0
-        {
-            s.bound = 1;
-        }
+    if s.ep.is_ready() {
+        return true;
+    }
+    s.ep.poll_bind(sys, s.net_out, s.port, s.net_buf.as_mut_ptr(), NET_BUF);
+    if s.net_in < 0 || !net_in_readable(sys, s.net_in) {
         return false;
     }
-    if s.ep_id == 0xFF {
-        if s.net_in < 0 {
-            return false;
+    match dg_recv(sys, s.net_in, s.net_buf.as_mut_ptr(), NET_BUF) {
+        Some(DgEvent::Bound {
+            ep_id,
+            local_port,
+            requester_tag,
+        }) => {
+            s.ep.on_bound(ep_id, local_port, requester_tag);
         }
-        let poll = (sys.channel_poll)(s.net_in, POLL_IN);
-        if poll > 0 && (poll as u32) & POLL_IN != 0 {
-            let (msg_type, plen) = net_read_frame(sys, s.net_in, s.net_buf.as_mut_ptr(), NET_BUF);
-            if msg_type == DG_MSG_BOUND {
-                let bound = abi::contracts::net::datagram::dg_bound_parts(
-                    core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), plen),
-                );
-                if let Some((ep, _)) = bound.filter(|&(_, port)| port == s.port) {
-                    s.ep_id = ep;
-                }
-            }
+        Some(DgEvent::Err {
+            ep_id,
+            requester_tag,
+            ..
+        }) => {
+            s.ep.on_error(sys, ep_id, requester_tag);
         }
-        return false;
+        _ => {}
     }
-    true
+    s.ep.is_ready()
 }
 
 /// Take reception stats from `rtp` and fold them into what we will report.
@@ -491,7 +469,7 @@ unsafe fn pump_stats(s: &mut RtcpState) {
 /// publish, and publishing one for a stream never sent would hand a receiver a
 /// timestamp mapping for nothing.
 unsafe fn send_report(s: &mut RtcpState, now: u64) {
-    if s.ep_id == 0xFF || s.net_out < 0 || !s.peer.is_set() {
+    if !s.ep.is_ready() || s.net_out < 0 || !s.peer.is_set() {
         return;
     }
     let mut out = [0u8; MSG_BUF];
@@ -584,26 +562,28 @@ unsafe fn send_to_peer(s: &mut RtcpState, data: *const u8, len: usize) -> usize 
             let mut held = [0u8; DG_AUTHORITY_MAX];
             let n = name.len();
             held[..n].copy_from_slice(name);
-            dev_dg_send_to_name(
+            dev_dg_send_to(
                 sys,
                 s.net_out,
-                s.ep_id,
-                &held[..n],
-                port,
-                data,
-                len,
+                s.ep.ep_id(),
+                DgPeer::Name {
+                    name: &held[..n],
+                    port,
+                },
+                core::slice::from_raw_parts(data, len),
                 s.net_buf.as_mut_ptr(),
                 NET_BUF,
             )
         }
-        None => dev_dg_send_to_v4(
+        None => dev_dg_send_to(
             sys,
             s.net_out,
-            s.ep_id,
-            s.peer.ip().unwrap_or(0),
-            port,
-            data,
-            len,
+            s.ep.ep_id(),
+            DgPeer::V4 {
+                ip: s.peer.ip().unwrap_or(0),
+                port,
+            },
+            core::slice::from_raw_parts(data, len),
             s.net_buf.as_mut_ptr(),
             NET_BUF,
         ),
@@ -742,10 +722,16 @@ unsafe fn pump_net(s: &mut RtcpState, now: u64) {
     if msg_type != DG_MSG_RX_FROM {
         return;
     }
-    let Some((_ep, ip, port, data_ptr, raw_len)) = parse_dg_rx_from_v4(s.net_buf.as_ptr(), plen)
+    let Some((ep, ip, port, data_ptr, raw_len)) = parse_dg_rx_from_v4(s.net_buf.as_ptr(), plen)
     else {
         return;
     };
+    // Only this module's endpoint. A fanned provider output carries every
+    // endpoint's datagrams to every leg, and another endpoint's would
+    // otherwise be read as this session's reports.
+    if !s.ep.owns(ep) {
+        return;
+    }
     // Only the peer this session was configured for. An RTCP endpoint is
     // reachable by anyone, and a report from a stranger would otherwise be
     // read as this session's loss and jitter.
@@ -782,9 +768,12 @@ unsafe fn pump_net(s: &mut RtcpState, now: u64) {
     on_compound(s, data_len, now);
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
             return StepReturn::error(-1);

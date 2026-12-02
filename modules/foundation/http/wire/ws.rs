@@ -31,13 +31,13 @@ pub(crate) const OP_PONG: u8 = 0xA;
 
 // ── Close codes (RFC 6455 §7.4) ──────────────────────────────────────────
 
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) const CLOSE_NORMAL: u16 = 1000;
 /// Server-initiated close: "this conn was displaced by a newer
 /// fan-out client and will not be reused. Clients that see this code
 /// should NOT auto-reconnect — `last connection wins` is the intent."
 pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
 pub(crate) const CLOSE_PROTOCOL_ERROR: u16 = 1002;
-pub(crate) const CLOSE_UNSUPPORTED_DATA: u16 = 1003;
 pub(crate) const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 
 /// RFC 6455 magic GUID concatenated with the client key before SHA-1.
@@ -52,11 +52,6 @@ const MAGIC_GUID_LEN: usize = 36;
 // rules below existed only here, so the client accepted RSV bits, reserved
 // opcodes and oversized control frames that this side rejected.
 include!("../../../common/ws_frame_core.rs");
-
-// The admission record layouts. Mounted here beside the frame core because
-// both describe the same connection: one what the application decides about
-// it, the other what travels on it once admitted.
-include!("../../../common/ws_admit.rs");
 
 use fluxor_sdk::crypto::b64::b64_encode;
 use fluxor_sdk::crypto::sha1::sha1;
@@ -195,6 +190,7 @@ pub(crate) unsafe fn write_frame(
 /// Write a masked client-to-server frame (RFC 6455 §5.3). Layout:
 /// header (1 + 1 or 1 + 3) + 4-byte mask key + XOR-masked payload.
 /// Returns total bytes written or 0 if `dst_cap` is too small.
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn write_frame_masked(
     dst: *mut u8,
     dst_cap: usize,

@@ -26,7 +26,7 @@
 //! The module covers the static table, the integer codec, the block
 //! prefix, and field-line encode/decode — including Huffman-coded names
 //! and values, which RFC 9204 §4.1.2 takes unchanged from RFC 7541
-//! Appendix B (shared with HPACK via `super::huffman`). `h3.rs` consumes
+//! Appendix B (shared with HPACK via the module root's `huffman`). `h3.rs` consumes
 //! all of it for its request decoder and response encoder.
 
 use fluxor_abi::wire::varint;
@@ -357,20 +357,8 @@ pub fn qpack_encode_field(name: &[u8], value: &[u8], out: &mut [u8]) -> usize {
 
 // ----------------------------------------------------------------------
 // QPACK decoder — static-table + literal forms only (no dynamic table).
-// Returns (name_bytes, value_bytes, consumed) per call. Names + values
-// either point into the static table (`'static` bytes) or into the
-// caller's `block` buffer.
+// Each field line's name and value land in the caller's scratch buffer.
 // ----------------------------------------------------------------------
-
-pub enum QpackName<'a> {
-    Static(&'static [u8]),
-    Literal(&'a [u8]),
-}
-
-pub enum QpackValue<'a> {
-    Static(&'static [u8]),
-    Literal(&'a [u8]),
-}
 
 /// One decoded field line, as ranges into the caller's scratch buffer.
 ///
@@ -388,12 +376,12 @@ pub struct QpackFieldRanges {
 
 /// Decode one field line, resolving Huffman-coded names and values.
 ///
-/// The plain [`qpack_decode_field`] borrows from the block and therefore cannot
-/// represent a Huffman string — it refuses one. Real HTTP/3 clients Huffman-
-/// encode by default, so that refusal is not a niche gap.
+/// A decoder borrowing from the block could not represent a Huffman string.
+/// Real HTTP/3 clients Huffman-encode by default, so that would not be a niche
+/// gap.
 ///
 /// RFC 9204 §4.1.2 specifies the SAME Huffman table as RFC 7541 Appendix B, so
-/// this delegates to the shared `super::huffman` core rather than carrying a second
+/// this delegates to the shared root `huffman` core rather than carrying a second
 /// copy. That decoder is already pinned against the RFC 7541 Appendix C vectors
 /// in `codec_conformance.rs`, which is what makes this verifiable without a
 /// live HTTP/3 peer.
@@ -415,7 +403,7 @@ pub fn qpack_decode_field_into(block: &[u8], scratch: &mut [u8]) -> Option<Qpack
     ) -> Option<(usize, usize)> {
         let start = *used;
         let n = if huff {
-            super::huffman::huffman_decode(src, scratch.get_mut(start..)?)?
+            super::super::huffman::huffman_decode(src, scratch.get_mut(start..)?)?
         } else {
             let dst = scratch.get_mut(start..start.checked_add(src.len())?)?;
             dst.copy_from_slice(src);
@@ -509,94 +497,4 @@ pub fn qpack_decode_block_prefix(block: &[u8]) -> Option<usize> {
         return None;
     }
     Some(n1 + n2)
-}
-
-/// Decode one field line. Returns (name, value, consumed). The
-/// representations covered: Indexed (static), Literal With Name Ref
-/// (static), Literal Without Name Ref. Anything dynamic-table-bound
-/// returns None.
-pub fn qpack_decode_field<'a>(block: &'a [u8]) -> Option<(QpackName<'a>, QpackValue<'a>, usize)> {
-    if block.is_empty() {
-        return None;
-    }
-    let first = block[0];
-    if first & 0x80 != 0 {
-        // Indexed Field Line — pattern 1 T iiiiii (6-bit index).
-        let t = first & 0x40;
-        if t == 0 {
-            // Dynamic table — not supported.
-            return None;
-        }
-        let (idx, n) = qpack_decode_int(block, 6)?;
-        let (name, value) = qpack_static_lookup(idx as u32)?;
-        return Some((QpackName::Static(name), QpackValue::Static(value), n));
-    }
-    if first & 0x40 != 0 {
-        // Literal Field Line With Name Reference — pattern 0 1 N T iiii.
-        let t = first & 0x10;
-        if t == 0 {
-            return None; // Dynamic-table name reference.
-        }
-        let (idx, n_name) = qpack_decode_int(block, 4)?;
-        let (name, _) = qpack_static_lookup(idx as u32)?;
-        let after = &block[n_name..];
-        if after.is_empty() {
-            return None;
-        }
-        // Value: 7-bit prefix + raw bytes (no Huffman this revision).
-        let h_bit = after[0] & 0x80;
-        if h_bit != 0 {
-            return None; // Huffman-coded value — not implemented.
-        }
-        let (vlen, n_vlen) = qpack_decode_int(after, 7)?;
-        let after2 = &after[n_vlen..];
-        let vlen = vlen as usize;
-        if after2.len() < vlen {
-            return None;
-        }
-        let value = &after2[..vlen];
-        return Some((
-            QpackName::Static(name),
-            QpackValue::Literal(value),
-            n_name + n_vlen + vlen,
-        ));
-    }
-    if first & 0x20 != 0 {
-        // Literal Field Line Without Name Reference — pattern 0 0 1 N H.
-        // Name length: 3-bit prefix. Then name bytes. Then value with 7-bit prefix.
-        let h_name = first & 0x08;
-        if h_name != 0 {
-            return None;
-        }
-        let (nlen, n_nlen) = qpack_decode_int(block, 3)?;
-        let after = &block[n_nlen..];
-        let nlen = nlen as usize;
-        if after.len() < nlen {
-            return None;
-        }
-        let name = &after[..nlen];
-        let after2 = &after[nlen..];
-        if after2.is_empty() {
-            return None;
-        }
-        let h_value = after2[0] & 0x80;
-        if h_value != 0 {
-            return None;
-        }
-        let (vlen, n_vlen) = qpack_decode_int(after2, 7)?;
-        let after3 = &after2[n_vlen..];
-        let vlen = vlen as usize;
-        if after3.len() < vlen {
-            return None;
-        }
-        let value = &after3[..vlen];
-        return Some((
-            QpackName::Literal(name),
-            QpackValue::Literal(value),
-            n_nlen + nlen + n_vlen + vlen,
-        ));
-    }
-    // Other patterns (Indexed Field Line With Post-Base Index, etc.)
-    // all reference the dynamic table — not supported.
-    None
 }

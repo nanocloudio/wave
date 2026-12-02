@@ -63,7 +63,7 @@ was numbered when it was not.
 | `CMD_BIND [port]` | The route is the bind, so it has already succeeded: answered `MSG_BOUND [0][port]`. The port is remembered and echoed on every accept, so a consumer fanned alongside others claims only its own connections. |
 | `CMD_SEND [conn][data]` | One binary `WsFrame` to that connection. |
 | `CMD_CLOSE [conn]` | A close `WsFrame`, and the connection is forgotten. |
-| `CMD_CONNECT` / `CMD_CONNECT_TO` | `MSG_ERROR` `ENOSYS` on the requester tag. A served route has no outbound side, and a provider that dropped a dial silently would leave its consumer waiting out a deadline for a connection nothing attempted. |
+| `CMD_CONNECT` / `CMD_CONNECT_TO` | `MSG_ERROR` `UNKNOWN_OP` on the requester tag. A served route has no outbound side, and a provider that dropped a dial silently would leave its consumer waiting out a deadline for a connection nothing attempted. |
 
 | From the browser | Effect |
 | --- | --- |

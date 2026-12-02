@@ -52,6 +52,7 @@ pub(crate) unsafe fn put_u32_decimal(
 }
 
 /// Append a decimal u64 at `off` in `dst`, returning the new offset.
+#[cfg(feature = "app")]
 pub(crate) unsafe fn put_u64_decimal(
     dst: *mut u8,
     dst_cap: usize,
@@ -148,6 +149,7 @@ pub(crate) unsafe fn build_header(s: &mut HttpState, status: &[u8], content_type
 /// `content_length` is the framing the peer reads the body by; `None` makes
 /// the response close-delimited, and clears keep-alive. False when the head
 /// does not fit `send_buf`: nothing is staged, and the caller answers for it.
+#[cfg(feature = "app")]
 pub(crate) unsafe fn build_app_header(
     s: &mut HttpState,
     status: u16,
@@ -216,6 +218,7 @@ pub(crate) unsafe fn build_app_header(
 /// Append an application's meta fields as header lines, dropping any field
 /// that would contradict the framing headers this module emits and the
 /// binding's own `:` fields. `None` when a value holds a CR or LF.
+#[cfg(feature = "app")]
 unsafe fn put_app_fields(dst: *mut u8, cap: usize, mut off: usize, meta: &[u8]) -> Option<usize> {
     for (name, value) in super::super::exchange::meta_fields(meta) {
         if name.first() == Some(&b':') || is_framing_field(name) {
@@ -238,6 +241,7 @@ unsafe fn put_app_fields(dst: *mut u8, cap: usize, mut off: usize, meta: &[u8]) 
 /// application's copy alongside our own would leave two `Content-Length`
 /// values on the wire — which RFC 9112 §6.3 treats exactly as it treats a
 /// `Content-Length`/`Transfer-Encoding` conflict.
+#[cfg(feature = "app")]
 pub(crate) fn is_framing_field(name: &[u8]) -> bool {
     matches!(
         name,

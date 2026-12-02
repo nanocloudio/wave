@@ -1096,19 +1096,19 @@ unsafe fn mon(s: &mut HttpState, idx: usize, event: u8, reason: &[u8], status: &
     };
     let anchor = s.server.sc.anchor_id;
     let mon_ptr = s.server.sc.mon_buf.as_mut_ptr();
-    let _ = super::super::dev_mon_session(
-        &*sys,
-        s.server.sc.self_idx,
-        event,
-        sid.as_ptr(),
+    let session = super::super::MonSession {
+        self_idx: s.server.sc.self_idx,
+        session_id: sid.as_ptr(),
         epoch,
-        anchor.as_ptr(),
-        core::ptr::null(),
+    };
+    let ev = super::super::MonSessionEvent {
+        event,
+        anchor_id: anchor.as_ptr(),
+        worker_id: core::ptr::null(),
         reason,
         status,
-        mon_ptr,
-        MON_BUF_SIZE,
-    );
+    };
+    let _ = super::super::dev_mon_session(&*sys, &session, &ev, mon_ptr, MON_BUF_SIZE);
 }
 
 /// Mark a fresh slot as carrying no session. The id, epoch and cursors are

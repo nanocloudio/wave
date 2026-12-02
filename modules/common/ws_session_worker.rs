@@ -572,7 +572,7 @@ impl<const N: usize, const BLOB: usize> WsSessionWorker<N, BLOB> {
                 },
                 WswPending::ExportEnd => {
                     let n = (s.blob_len as usize).min(BLOB);
-                    let crc = handoff_crc32(&s.blob[..n]);
+                    let crc = fluxor_abi::wire::crc32(&s.blob[..n]);
                     out[20..24].copy_from_slice(&crc.to_le_bytes());
                     s.pop();
                     (sc::CMD_SC_EXPORT_END, WSW_HDR + 4)

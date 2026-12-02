@@ -31,16 +31,6 @@ pub(crate) use net_proto::{
 };
 pub(crate) use stream_trace::MSG_TRACE_CTX as NET_MSG_TRACE_CTX;
 
-/// The application protocol the session stage in front negotiated for a
-/// connection (TLS ALPN: `h2`, `http/1.1`), from the `MSG_CONNECTED` payload
-/// that hands the connection over; empty when it negotiated none, when no
-/// session stage is in front, or when the record is not a `MSG_CONNECTED`.
-///
-/// The layout is the net contract's, read by its own reader.
-pub(crate) fn connected_alpn(payload: &[u8]) -> &[u8] {
-    net_proto::connected_parts(payload).map_or(&[], |c| c.opening.alpn)
-}
-
 /// The port a dial takes when its authority names none.
 pub(crate) const DEFAULT_PORT: u16 = 80;
 
@@ -132,4 +122,5 @@ pub(crate) const NET_IN_DATA_MAX: usize = net_proto::data_capacity(super::NET_IN
 pub use super::abi::contracts::net::mux;
 
 /// Header shared by every contract on a net channel.
+#[cfg(feature = "h3")]
 pub const FRAME_HDR: usize = 3;

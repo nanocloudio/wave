@@ -15,7 +15,7 @@
 //! shape and their matching, not their configuration.
 
 use super::super::connection::net_proto::Target;
-use super::super::wire::route_key;
+use super::super::route_key;
 use super::{
     cur_slot, dyn_field, dyn_u32, HttpState, TableSink, MAX_CONTENT_TYPE, MAX_DYN_KEY,
     MAX_DYN_ROUTES, MAX_FS_PATH, MAX_PATH, MAX_ROUTE_BACKENDS,
@@ -70,6 +70,7 @@ pub(crate) const HANDLER_FS_LIST: u8 = 8;
 /// semantics, protobuf schemas, and method dispatch" with the application, so
 /// this is a grpcbin-shaped echo for load and conformance work — not an RPC
 /// framework. HTTP/2 only: gRPC has no HTTP/1 binding.
+#[cfg(feature = "h2")]
 pub(crate) const HANDLER_GRPC: u8 = 10;
 
 /// Hand the request to a downstream module and serve whatever it returns.
@@ -142,41 +143,7 @@ pub(crate) struct Route {
     pub(crate) fs_filter: [u8; 64],
 }
 
-impl Route {
-    pub(crate) const fn new() -> Self {
-        Self {
-            proxy_ip: 0,
-            max_body_kib: 0,
-            body_offset: 0,
-            body_len: 0,
-            proxy_port: 0,
-            path_len: 0,
-            handler: 0,
-            source_index: -1,
-            content_type_len: 0,
-            fs_path_len: 0,
-            fs_filter_len: 0,
-            path: [0; MAX_PATH],
-            content_type: [0; MAX_CONTENT_TYPE],
-            fs_path: [0; MAX_FS_PATH],
-            fs_filter: [0; 64],
-        }
-    }
-
-    /// Per-route Content-Type bytes if the route declared one,
-    /// otherwise the supplied default. Static-body routes typically
-    /// pass `b"text/html"` as the default to preserve the historical
-    /// behavior.
-    pub(crate) fn content_type_or<'a>(&'a self, default: &'a [u8]) -> &'a [u8] {
-        let n = self.content_type_len as usize;
-        if n == 0 || n > MAX_CONTENT_TYPE {
-            default
-        } else {
-            &self.content_type[..n]
-        }
-    }
-}
-
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn match_route(s: &HttpState) -> i8 {
     let cur = match cur_slot(s) {
         Some(c) => c,
@@ -383,7 +350,7 @@ pub(crate) unsafe fn content_type_from_path(path: *const u8, plen: usize) -> &'s
 // is its runtime backend source.
 
 /// Host buffer per dynamic route, holding the CANONICAL `host[:port]`
-/// (`wire::route_key::canonical_authority`): lowercased, one trailing dot
+/// (`route_key::canonical_authority`): lowercased, one trailing dot
 /// stripped, the default port removed. A `host=` whose canonical form is
 /// longer, or that does not canonicalise, refuses the whole route and counts
 /// it dropped — never stored clipped, because half a name is another name.
@@ -524,14 +491,6 @@ pub struct DynRoutes {
 }
 
 impl DynRoutes {
-    pub(crate) const fn new() -> Self {
-        Self {
-            live: [DynRoute::new(); MAX_DYN_ROUTES],
-            shadow: [DynRoute::new(); MAX_DYN_ROUTES],
-            dropped: 0,
-        }
-    }
-
     fn arena(&mut self, shadow: bool) -> &mut [DynRoute; MAX_DYN_ROUTES] {
         if shadow {
             &mut self.shadow
@@ -686,7 +645,11 @@ impl TableSink for DynRoutes {
 #[cfg(feature = "host-test")]
 impl DynRoutes {
     pub fn test_new() -> Self {
-        Self::new()
+        Self {
+            live: [DynRoute::new(); MAX_DYN_ROUTES],
+            shadow: [DynRoute::new(); MAX_DYN_ROUTES],
+            dropped: 0,
+        }
     }
     /// Program one live route from a compiled key + value.
     pub fn test_program(&mut self, key: &[u8], value: &[u8]) {

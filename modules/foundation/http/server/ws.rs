@@ -23,11 +23,11 @@ use super::super::wire::ws;
 use super::response::build_error;
 use super::routes::HANDLER_WEBSOCKET_FANOUT;
 use fluxor_rt::StepReturn;
-// The admission record layouts, mounted beside the frame core in `wire::ws`.
+// The admission record layouts, mounted at the module root as `ws_admit`.
 // Reached relative to this module rather than through `crate::`: the module
 // root is the crate root only in the PIC build, and a `crate::` path here
 // stops resolving the moment a host harness mounts this file as a submodule.
-pub(crate) use super::wire::ws::{
+pub(crate) use super::super::ws_admit::{
     parse_ws_admit_decision, write_ws_admit_request, write_ws_event, WS_ADMIT_ACCEPT,
     WS_ADMIT_DEC_HDR, WS_ADMIT_REQ_HDR, WS_EVENT_HDR, WS_EV_CLOSED, WS_EV_OPENED, WS_ORIGIN_LOCAL,
     WS_ORIGIN_PEER,
@@ -888,17 +888,6 @@ pub(crate) struct PendingWsEvent {
     pub(crate) generation: u16,
 }
 
-impl PendingWsEvent {
-    pub(crate) const fn empty() -> Self {
-        Self {
-            conn: 0,
-            event: 0,
-            origin: 0,
-            code: 0,
-            generation: 0,
-        }
-    }
-}
 /// Bounded header block reported with an admission request.
 const WS_ADMIT_HDR_MAX: usize = 1024;
 

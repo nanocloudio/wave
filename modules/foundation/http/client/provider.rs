@@ -228,7 +228,9 @@ pub(crate) struct Provider {
 
     /// The response's fields as meta, for the generations that decode
     /// fields one at a time.
+    #[cfg(any(feature = "h2", feature = "h3"))]
     resp_meta: [u8; RESP_META_MAX],
+    #[cfg(any(feature = "h2", feature = "h3"))]
     resp_meta_len: u16,
     /// The response's fields passed what is held for them.
     pub(crate) resp_over: u8,
@@ -632,7 +634,10 @@ unsafe fn adopt(s: &mut HttpState) -> bool {
     x.held = held;
     x.abort_owed = 0;
     x.out_len = 0;
-    x.resp_meta_len = 0;
+    #[cfg(any(feature = "h2", feature = "h3"))]
+    {
+        x.resp_meta_len = 0;
+    }
     x.resp_over = 0;
     rearm(s);
     true
@@ -823,6 +828,7 @@ pub(crate) unsafe fn head_from_block(s: &mut HttpState, code: u16) -> bool {
 }
 
 /// Record one field of a response decoded a field at a time (h2, h3).
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn note_field(s: &mut HttpState, name: &[u8], value: &[u8]) {
     let x = &mut s.client.ex;
     if name.starts_with(b":") || hop_field(name) {
@@ -835,6 +841,7 @@ pub(crate) fn note_field(s: &mut HttpState, name: &[u8], value: &[u8]) {
 }
 
 /// Compose the HEAD from the fields [`note_field`] recorded.
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) unsafe fn head_from_fields(s: &mut HttpState, code: u16) -> bool {
     if s.client.ex.resp_over != 0 {
         refuse_live(s, status::BAD_GATEWAY);
@@ -978,7 +985,7 @@ pub(crate) unsafe fn fail(s: &mut HttpState, why: u8) {
     if s.client.ex.probing != 0 {
         // A probe that did not prove the link waits out the next, longer
         // backoff, whatever stopped it: retrying at once would turn a link
-        // that refuses (or a transport that answers `EAGAIN` until its
+        // that refuses (or a transport that answers `RETRY` until its
         // identity is certified) into a dial loop.
         s.client.ex.probing = 0;
         schedule_probe(s);
@@ -1255,6 +1262,7 @@ pub(crate) fn ready(s: &HttpState) -> bool {
 
 /// Whether the exchange in hand has no stream yet: adopted, its connection
 /// being opened.
+#[cfg(feature = "h2")]
 pub(crate) fn unopened(s: &HttpState) -> bool {
     let x = &s.client.ex;
     x.live != 0 && x.ended == 0

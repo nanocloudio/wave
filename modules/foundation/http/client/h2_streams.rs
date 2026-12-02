@@ -471,8 +471,8 @@ unsafe fn dial(s: &mut HttpState, now: u64) {
 }
 
 /// Wait for the dial's answer: the connection, or the refusal tagged with
-/// this client's dial — a failed connect, a failed handshake (`ECONNREFUSED`
-/// from a session stage), or a stage not yet able to dial (`EAGAIN`). Each
+/// this client's dial — a failed connect, a failed handshake (`REFUSED`
+/// from a session stage), or a stage not yet able to dial (`RETRY`). Each
 /// failure is the link's: the provider reports it and probes with backoff.
 unsafe fn connecting(s: &mut HttpState, now: u64) {
     if s.net_in_chan < 0 {

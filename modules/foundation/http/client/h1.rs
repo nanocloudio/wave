@@ -13,31 +13,10 @@ use super::super::{
     dev_millis, dev_requester_tag, net_read_frame, net_read_frame_sized, NET_FRAME_HDR, POLL_IN,
 };
 use super::{
-    build_request, is_foreign_frame, log, send_close_frame, HttpState, Phase, CAUSE_CONNECT,
-    CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT, CONNECT_TIMEOUT_MS, E_AGAIN, E_CONNECT_FAILED,
-    E_NET_FAILED, E_SEND_FAILED, E_WRITE_FAILED,
+    answer, build_request, is_foreign_frame, log, send_close_frame, HttpState, Phase,
+    CAUSE_CONNECT, CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT, CONNECT_TIMEOUT_MS,
 };
 use fluxor_rt::StepReturn;
-
-/// The numeric status of an HTTP/1.x status line — the three digits after the
-/// first space, as in `HTTP/1.1 503 Service Unavailable`.
-///
-/// Zero for anything this will not read whole: a refusal carrying a status is
-/// only worth acting on if the status was actually sent, so a partial or
-/// non-numeric line yields nothing rather than a guess.
-pub fn parse_status_line(head: &[u8]) -> u16 {
-    let sp = head.iter().position(|&b| b == b' ');
-    let Some(sp) = sp else { return 0 };
-    if head.len() < sp + 4 {
-        return 0;
-    }
-    let d = &head[sp + 1..sp + 4];
-    if d.iter().all(|b| b.is_ascii_digit()) {
-        (d[0] - b'0') as u16 * 100 + (d[1] - b'0') as u16 * 10 + (d[2] - b'0') as u16
-    } else {
-        0
-    }
-}
 
 pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     let now = dev_millis(&*s.syscalls);
@@ -119,7 +98,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     log(s, b"[http] no authority to dial");
                     s.client.fail_cause = CAUSE_CONNECT;
                     s.client.phase = Phase::Error;
-                    return StepReturn::error(E_CONNECT_FAILED);
+                    return StepReturn::error(answer::INVALID);
                 }
                 log(s, b"[http] connecting");
                 s.client.phase = Phase::Connecting;
@@ -129,7 +108,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             Phase::Connecting => {
                 if s.net_out_chan < 0 {
                     s.client.phase = Phase::Error;
-                    return StepReturn::error(E_NET_FAILED);
+                    return StepReturn::error(answer::NOT_CONNECTED);
                 }
                 // The tag (our module index) is echoed in MSG_CONNECTED so that
                 // when ip.net_out is fanned to another stream consumer (e.g. an
@@ -141,7 +120,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         log(s, b"[http] authority cannot be dialled");
                         s.client.fail_cause = CAUSE_CONNECT;
                         s.client.phase = Phase::Error;
-                        return StepReturn::error(E_CONNECT_FAILED);
+                        return StepReturn::error(answer::INVALID);
                     }
                 }
                 s.client.connect_start_ms = dev_millis(&*s.syscalls);
@@ -214,23 +193,26 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                             // half-composed request off the wire.
                             log(s, b"[http] request too long");
                             s.client.phase = Phase::Error;
-                            return StepReturn::error(E_SEND_FAILED);
+                            return StepReturn::error(answer::MESSAGE_TOO_LONG);
                         }
                         s.client.phase = Phase::SendRequest;
                         continue;
                     } else if msg_type == NET_MSG_ERROR {
                         // A connect failure carries our requester tag; ignore
                         // another consumer's.
-                        let etag = net_proto::error_parts(core::slice::from_raw_parts(
+                        let (eanswer, etag) = net_proto::error_parts(core::slice::from_raw_parts(
                             buf.add(NET_FRAME_HDR),
                             payload_len,
                         ))
-                        .map_or(net_proto::REQUESTER_TAG_NONE, |(_, _, tag)| tag);
+                        .map_or(
+                            (answer::FAILED, net_proto::REQUESTER_TAG_NONE),
+                            |(_, e, tag)| (super::dial_answer(e), tag),
+                        );
                         if etag == 0 || etag == dev_requester_tag(sys) {
                             log(s, b"[http] connect error");
                             s.client.fail_cause = CAUSE_CONNECT;
                             s.client.phase = Phase::Error;
-                            return StepReturn::error(E_CONNECT_FAILED);
+                            return StepReturn::error(eanswer);
                         }
                     }
                 }
@@ -238,14 +220,14 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = CAUSE_CONNECT;
                     s.client.phase = Phase::Error;
-                    return StepReturn::error(E_CONNECT_FAILED);
+                    return StepReturn::error(answer::TIMED_OUT);
                 }
                 return StepReturn::Continue;
             }
 
             Phase::SendRequest => {
                 if s.net_out_chan < 0 {
-                    return StepReturn::error(E_SEND_FAILED);
+                    return StepReturn::error(answer::NOT_CONNECTED);
                 }
                 let sys = &*s.syscalls;
                 let out_chan = s.net_out_chan;
@@ -436,12 +418,12 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 );
 
                 if written < 0 {
-                    if written == E_AGAIN {
+                    if written == answer::RETRY {
                         return StepReturn::Continue;
                     }
                     log(s, b"[http] write failed");
                     s.client.phase = Phase::Error;
-                    return StepReturn::error(E_WRITE_FAILED);
+                    return StepReturn::error(written);
                 }
 
                 if written > 0 {
@@ -498,10 +480,8 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     // one refused request end every later one.
                     return StepReturn::Continue;
                 }
-                return StepReturn::error(-1);
+                return StepReturn::error(answer::FAILED);
             }
-
-            _ => return StepReturn::error(-1),
         }
     }
 }
@@ -509,6 +489,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
 /// Drain what the step machine is not reading, and clear an idle connection
 /// on peer EOF, unsolicited bytes, or idle expiry. A closed idle socket is
 /// never automatically replayed after a request write.
+#[cfg(feature = "exchange")]
 pub(crate) unsafe fn idle(s: &mut HttpState) {
     // Only the phases that do not read `net_in` themselves. While an exchange
     // is in flight the step machine drains the channel — foreign frames

@@ -24,10 +24,12 @@
 //! bound.
 
 use super::routes::{HANDLER_FS_FILE, HANDLER_FS_LIST};
+
 use super::{
     dev_log, fmt_u32_raw, heap_realloc, log, p_u16, p_u32, p_u8, HttpState, DEFAULT_BODY_POOL_SIZE,
     MAX_CONTENT_TYPE, MAX_DYN_PREFIX, MAX_FS_PATH, MAX_PATH, MAX_ROUTES, TABLE_VOLUME_MAX,
 };
+use fluxor_abi::answer;
 
 // ── Body-pool admission ───────────────────────────────────────────────────
 
@@ -39,9 +41,6 @@ const HEAP_ARENA_TAG: u8 = 0xEF;
 /// The file-cache region every instance's pool keeps past its inline bodies:
 /// a `source:` route streams its file into the pool tail (`cache.rs`).
 pub(crate) const CACHE_REGION: u32 = DEFAULT_BODY_POOL_SIZE as u32;
-
-/// Construction refused: the declared bodies do not fit the instance.
-const E_BODIES_TOO_BIG: i32 = -27;
 
 /// The route a `body` TLV tag stages into: tag 2 (`body`) and the
 /// `route_N_body` tags `11 + 10·N` (`params_def` in the module root). `None`
@@ -182,7 +181,7 @@ pub(crate) unsafe fn admit_body_pool(s: &HttpState, d: &DeclaredBodies) -> Resul
     m.num(need_cap as u64);
     m.push(b")");
     m.emit(s);
-    Err(E_BODIES_TOO_BIG)
+    Err(answer::NO_MEMORY)
 }
 
 /// Log a body pool the heap could not give although the budget admitted it.

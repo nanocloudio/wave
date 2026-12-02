@@ -79,7 +79,7 @@ limit_register_coverage = "fail"
 scripts = ["tools/ci/dev_certs.sh"]
 
 [ci.test]
-# Ten project gates, run in order in the gate's project-e2e phase, after the
+# Twelve project gates, run in order in the gate's project-e2e phase, after the
 # strict module build and the examples check:
 #
 #   1. shadow_guard.sh — tests/ is shadow-tracked in .git-shadow/, so a
@@ -127,6 +127,12 @@ scripts = ["tools/ci/dev_certs.sh"]
 #      composed from `@file_server` bound to Wave's own `wave_files`. The only
 #      place the binding, the stack and `http`'s `fs_root` meet a real runtime
 #      and a real client; each is otherwise tested alone.
+#  12. http_heap_sizing.sh — the composer sizes an `http` instance's heap from
+#      the inline bodies its params pack (the manifest's `heap_from_params`
+#      rule), with no `heap:` key in the graph: the packed heap cap grows by
+#      exactly the bodies' excess, and the largest graph boots and serves its
+#      whole body. Only the packed config and a real runtime show the rule and
+#      the module agree.
 scripts = [
   "tools/ci/shadow_guard.sh",
   "tools/ci/host_crates.sh",
@@ -139,31 +145,78 @@ scripts = [
   "tools/e2e/s3_serve.sh",
   "tools/ci/exchange_suites.sh",
   "tools/e2e/browser_host.sh",
+  "tools/e2e/http_heap_sizing.sh",
 ]
 
-# Crate-root `#![allow(...)]` is banned by `../standards/lints.md` §4. Each row
-# below declares a prefix where it is permitted and the reason it is; a file
-# outside them fails the gate. The lints each file names are the ones that
-# actually fire there — no module carries a suppression for a lint its own
-# compile never raises.
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """A PIC module is built one `.rs` at a time by a direct `rustc` \
-invocation, and mounts the shared cores under modules/common/ whole while \
-using a subset of each; `http`'s `[[variant]]` features likewise compile \
-different subsets of one source. That is a property of how a module is built, \
-not of any one module, and the ABI entry points' raw-pointer signatures are \
-the runtime's half of the module contract."""
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/harness/"
-reason = """The harness mounts the module sources rather than linking them, which \
-rescales `pub(crate)` and widens items to `pub` under `host-test`; the suppressions are \
-artefacts of mounting, not defects in a shipped module, and \
-`tests/harness/src/lib.rs` names each one. \
-`tests/harness/tests/shed_support/mod.rs` is shared helper code each suite uses \
-a subset of. Shadow-tracked (../standards/test-tracking.md §1), so these files \
-are not in the main repo's history."""
+files = ["modules/foundation/http/mod.rs"]
+lints = ["unused_imports"]
+reason = """One source serves every `[[variant]]` of `http`: the \
+`h1`/`h2`/`h3`/`ws`/`app`/`exchange`/`session`/`fs_root` features each compile \
+a different subset of its submodules, so an import one variant reaches is \
+unreferenced in another."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/mods/fluxor_ip/src/lib.rs",
+    "tests/harness/mods/http/src/lib.rs",
+    "tests/harness/mods/jitter/src/lib.rs",
+    "tests/harness/mods/mail/src/lib.rs",
+    "tests/harness/mods/rtcp/src/lib.rs",
+    "tests/harness/mods/rtp/src/lib.rs",
+    "tests/harness/mods/s3/src/lib.rs",
+    "tests/harness/mods/s3_serve/src/lib.rs",
+    "tests/harness/mods/sip/src/lib.rs",
+    "tests/harness/mods/smtp/src/lib.rs",
+    "tests/harness/mods/stun/src/lib.rs",
+    "tests/harness/mods/websocket/src/lib.rs",
+    "tests/harness/mods/ws_echo_worker/src/lib.rs",
+    "tests/harness/mods/ws_stream/src/lib.rs",
+    "tests/harness/src/lib.rs",
+]
+lints = ["private_interfaces"]
+reason = """The harness mounts each module's source in a crate of its own rather \
+than linking it: mounted, a module's `pub(crate)` widens to the mounting crate \
+while its state type stays module-private, which inverts the comparison the \
+lint makes. `tests/harness/src/lib.rs` explains it once; the `.fmod` exposes C \
+symbols, not a Rust API."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/mods/fluxor_ip/src/lib.rs",
+    "tests/harness/mods/http/src/lib.rs",
+    "tests/harness/mods/jitter/src/lib.rs",
+    "tests/harness/mods/mail/src/lib.rs",
+    "tests/harness/mods/rtcp/src/lib.rs",
+    "tests/harness/mods/rtp/src/lib.rs",
+    "tests/harness/mods/s3/src/lib.rs",
+    "tests/harness/mods/s3_serve/src/lib.rs",
+    "tests/harness/mods/sip/src/lib.rs",
+    "tests/harness/mods/smtp/src/lib.rs",
+    "tests/harness/mods/stun/src/lib.rs",
+    "tests/harness/mods/websocket/src/lib.rs",
+    "tests/harness/mods/ws_echo_worker/src/lib.rs",
+    "tests/harness/mods/ws_stream/src/lib.rs",
+    "tests/harness/src/lib.rs",
+]
+lints = ["clippy::missing_safety_doc", "clippy::new_without_default", "clippy::result_unit_err"]
+reason = """Items the mounted modules make `pub` only under `host-test` (and \
+fluxor's `ip`, mounted for `HttpHarness`'s stacked mode) are unreachable in the \
+PIC build its own clippy phase lints; widening them for tests does not make \
+them an API to document, and another repository's source is not Wave's to \
+edit."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/sigv4_vectors.rs", "tests/harness/tests/shed_support/mod.rs"]
+lints = ["dead_code"]
+reason = """`sigv4_vectors.rs` mounts the shared `sigv4_core` the way the `s3` \
+connector does and checks published vectors against a subset of it; \
+`shed_support` is helper code each suite that mounts it uses a subset of."""
 
 [ci.hygiene]
 # `modules/**` are no_std PIC objects that cannot host a test harness, so inline

@@ -568,13 +568,13 @@ impl S3Err {
     }
 }
 
-/// The S3 error a `storage.object` errno stands for, when the operation
+/// The S3 error a `storage.object` answer stands for, when the operation
 /// addresses an object (`NoSuchKey`) or an upload (`NoSuchUpload`).
-/// `EINPROGRESS` and a read's `EAGAIN` are not errors and never reach here.
+/// `IN_PROGRESS` and a read's `RETRY` are not errors and never reach here.
 pub fn s3_errno(rc: i32, upload: bool) -> S3Err {
-    use errno::*;
+    use answer::*;
     match rc {
-        ENXIO | ENOENT => {
+        NOT_FOUND => {
             if upload {
                 S3Err::NoSuchUpload
             } else {
@@ -583,18 +583,18 @@ pub fn s3_errno(rc: i32, upload: bool) -> S3Err {
         }
         // The grant does not cover the name, lacks the permission, or has
         // expired.
-        EACCES => S3Err::AccessDenied,
+        DENIED => S3Err::AccessDenied,
         // The object's retention or legal hold refuses the change.
-        ERETAINED => S3Err::AccessDenied,
-        // An ABSENT precondition lost (EEXIST) or an ETAG one did (EAGAIN).
-        EEXIST | EAGAIN => S3Err::PreconditionFailed,
-        EINVAL => S3Err::InvalidArgument,
+        RETAINED => S3Err::AccessDenied,
+        // An ABSENT precondition lost (EXISTS) or an ETAG one did (RETRY).
+        EXISTS | RETRY => S3Err::PreconditionFailed,
+        INVALID => S3Err::InvalidArgument,
         // A name past the provider's key bound.
-        EOVERFLOW => S3Err::KeyTooLong,
-        ENOSPC => S3Err::InsufficientStorage,
+        OVERFLOW => S3Err::KeyTooLong,
+        NO_SPACE => S3Err::InsufficientStorage,
         // The provider has no room right now.
-        ENOMEM | EBUSY => S3Err::SlowDown,
-        ENOSYS => S3Err::NotImplemented,
+        NO_MEMORY | BUSY => S3Err::SlowDown,
+        UNKNOWN_OP => S3Err::NotImplemented,
         _ => S3Err::InternalError,
     }
 }

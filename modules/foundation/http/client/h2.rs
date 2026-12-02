@@ -46,13 +46,10 @@ use super::super::wire::h2 as h2w;
 use super::super::wire::ws;
 use super::super::HttpState;
 use super::super::{
-    dev_csprng_fill, dev_log, dev_millis, dev_requester_tag, net_read_frame, net_read_frame_sized,
-    E_AGAIN, NET_FRAME_HDR, POLL_IN, POLL_OUT,
+    answer, dev_csprng_fill, dev_log, dev_millis, dev_requester_tag, net_read_frame,
+    net_read_frame_sized, NET_FRAME_HDR, POLL_IN, POLL_OUT,
 };
-use super::{
-    send_close_frame, Phase as H1Phase, E_CONNECT_FAILED, E_NET_FAILED, E_SEND_FAILED,
-    E_WRITE_FAILED, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
-};
+use super::{send_close_frame, Phase as H1Phase, RECV_BUF_SIZE, REQUEST_BUF_SIZE};
 use fluxor_rt::StepReturn;
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -154,6 +151,7 @@ unsafe fn log_grpc_status(s: &HttpState, status: u32) {
 }
 
 /// End the exchange in flight where it stands: the requester aborted it.
+#[cfg(feature = "exchange")]
 pub(crate) fn abandon(s: &mut HttpState) {
     if s.client.h2_phase != H2Phase::Init as u8 {
         set_phase(s, H2Phase::Error);
@@ -181,7 +179,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             H2Phase::Connecting => {
                 if s.net_out_chan < 0 {
                     set_phase(s, H2Phase::Error);
-                    return StepReturn::error(E_NET_FAILED);
+                    return StepReturn::error(answer::NOT_CONNECTED);
                 }
                 // Tagged with our module index (see
                 // modules/foundation/http/client/mod.rs), so a
@@ -193,7 +191,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         log(s, b"[http] no authority to dial");
                         s.client.fail_cause = super::CAUSE_CONNECT;
                         set_phase(s, H2Phase::Error);
-                        return StepReturn::error(E_CONNECT_FAILED);
+                        return StepReturn::error(answer::INVALID);
                     }
                 }
                 s.client.connect_start_ms = dev_millis(&*s.syscalls);
@@ -236,7 +234,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         if negotiated != super::GEN_H2 {
                             log(s, b"[http] http/1.1 negotiated on an h2 client");
                             set_phase(s, H2Phase::Error);
-                            return StepReturn::error(E_CONNECT_FAILED);
+                            return StepReturn::error(answer::WRONG_MODE);
                         }
                         #[cfg(feature = "exchange")]
                         super::provider::connected(s);
@@ -246,16 +244,19 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     } else if msg_type == NET_MSG_ERROR {
                         // A connect failure carries our requester tag; ignore
                         // another consumer's error on a fanned net_in.
-                        let etag = net_proto::error_parts(core::slice::from_raw_parts(
+                        let (eanswer, etag) = net_proto::error_parts(core::slice::from_raw_parts(
                             buf.add(NET_FRAME_HDR),
                             payload_len,
                         ))
-                        .map_or(net_proto::REQUESTER_TAG_NONE, |(_, _, tag)| tag);
+                        .map_or(
+                            (answer::FAILED, net_proto::REQUESTER_TAG_NONE),
+                            |(_, e, tag)| (super::dial_answer(e), tag),
+                        );
                         if etag == 0 || etag == dev_requester_tag(sys) {
                             log(s, b"[http] connect error");
                             s.client.fail_cause = super::CAUSE_CONNECT;
                             set_phase(s, H2Phase::Error);
-                            return StepReturn::error(E_CONNECT_FAILED);
+                            return StepReturn::error(eanswer);
                         }
                     }
                 }
@@ -263,7 +264,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = super::CAUSE_CONNECT;
                     set_phase(s, H2Phase::Error);
-                    return StepReturn::error(E_CONNECT_FAILED);
+                    return StepReturn::error(answer::TIMED_OUT);
                 }
                 return StepReturn::Continue;
             }
@@ -291,7 +292,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         // HEADERS in request_buf, drive SendRequest.
                         if !build_request(s) {
                             set_phase(s, H2Phase::Error);
-                            return StepReturn::error(E_SEND_FAILED);
+                            return StepReturn::error(answer::MESSAGE_TOO_LONG);
                         }
                         set_phase(s, H2Phase::SendRequest);
                         continue;
@@ -299,7 +300,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     Some(false) => {
                         // peer error
                         set_phase(s, H2Phase::Error);
-                        return StepReturn::error(E_NET_FAILED);
+                        return StepReturn::error(answer::IO_FAILED);
                     }
                     None => return StepReturn::Continue, // need more bytes
                 }
@@ -357,7 +358,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     FrameAction::NeedMore if s.client.peer_closed != 0 => {
                         s.client.fail_cause = super::CAUSE_LINK;
                         set_phase(s, H2Phase::Error);
-                        return StepReturn::error(E_NET_FAILED);
+                        return StepReturn::error(answer::NOT_CONNECTED);
                     }
                     FrameAction::NeedMore => return StepReturn::Continue,
                     FrameAction::Continue => {
@@ -370,7 +371,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                             && !super::provider::head_from_fields(s, s.client.last_status)
                         {
                             set_phase(s, H2Phase::Error);
-                            return StepReturn::error(E_NET_FAILED);
+                            return StepReturn::error(answer::IO_FAILED);
                         }
                         // For a WS upgrade, the response HEADERS
                         // (status=200) means the stream now tunnels
@@ -403,7 +404,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     }
                     FrameAction::Error => {
                         set_phase(s, H2Phase::Error);
-                        return StepReturn::error(E_NET_FAILED);
+                        return StepReturn::error(answer::IO_FAILED);
                     }
                 }
             }
@@ -471,7 +472,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     }
                     FrameAction::Error => {
                         set_phase(s, H2Phase::Error);
-                        return StepReturn::error(E_NET_FAILED);
+                        return StepReturn::error(answer::IO_FAILED);
                     }
                 }
             }
@@ -556,12 +557,12 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 let written =
                     (sys.channel_write)(out_chan, src, remaining.min(super::OUTPUT_CHUNK));
                 if written < 0 {
-                    if written == E_AGAIN {
+                    if written == answer::RETRY {
                         return StepReturn::Continue;
                     }
                     log(s, b"[http] write failed");
                     set_phase(s, H2Phase::Error);
-                    return StepReturn::error(E_WRITE_FAILED);
+                    return StepReturn::error(written);
                 }
                 s.client.pending_offset += written as u16;
                 s.client.bytes_received += written as u32;
@@ -575,7 +576,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
 
             H2Phase::Error => {
                 let _ = send_close_frame(s);
-                return StepReturn::error(-1);
+                return StepReturn::error(answer::FAILED);
             }
         }
     }

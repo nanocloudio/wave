@@ -36,7 +36,7 @@
 //! ## Dialling
 //!
 //! There is no outbound side to a served route, so `CMD_CONNECT_TO` is
-//! answered `MSG_ERROR` ENOSYS on the requester tag rather than ignored. A
+//! answered `MSG_ERROR` UNKNOWN_OP on the requester tag rather than ignored. A
 //! provider that silently dropped a dial would leave its consumer waiting out
 //! a deadline for a connection nothing had attempted.
 //!
@@ -51,12 +51,6 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 // PIC library code must not panic; surface errors through the ABI.
 #![deny(clippy::unwrap_used)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared core `ws_admit.rs` from modules/common whole \
-              for its record layouts and uses a subset; its other items serve \
-              the http module and the host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -73,7 +67,7 @@ use ws_frame::FRAME_HDR as WS_FRAME_HDR;
 
 // The WebSocket lifecycle record is Wave's own, and `ws_admit` owns it.
 #[path = "../../common/ws_admit.rs"]
-mod ws_admit;
+pub mod ws_admit;
 
 const FRAME_BUF_BYTES: usize = abi::CHANNEL_BUFFER_SIZE;
 
@@ -91,10 +85,6 @@ const MAX_CONNS: usize = 8;
 /// u16, so the all-ones u32 cannot collide with one — and 0 is a valid id.
 const NO_CONN: u32 = ws_frame::CONN_UNCLAIMED;
 
-/// `ENOSYS`, as a `net_proto` error byte.
-const ERRNO_NOSYS: i8 = -38;
-/// `EINVAL`, as a `net_proto` error byte.
-const ERRNO_INVAL: i8 = -22;
 /// Data bytes one `MSG_DATA` toward the consumer carries.
 const DATA_MAX: usize = net_proto::data_capacity(NET_OUT_MAX_RECORD);
 
@@ -146,10 +136,6 @@ fluxor_rt::module_facts! {
         out 0 NET_OUT_MAX_RECORD = abi::contracts::net::datagram::TRANSPORT_RECORD_MAX,
     ],
 }
-
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
@@ -356,7 +342,7 @@ fn stage_ws(s: &mut State, conn: u32, opcode: u8, payload: &[u8]) -> bool {
 ///
 /// Which kind a port is depends on how the graph wired it, not on this module,
 /// so the kind is discovered rather than assumed: a header-sized read that
-/// comes back `EINVAL` is a mailbox saying the record is bigger than the
+/// comes back `INVALID` is a mailbox saying the record is bigger than the
 /// buffer offered.
 ///
 /// `body_len` reads the body's length out of the header, which is the one
@@ -378,7 +364,7 @@ unsafe fn read_record(
     let mut have = 0usize;
     while have < hdr_len {
         let n = (sys.channel_read)(chan, scratch.as_mut_ptr().add(have), hdr_len - have);
-        if n == abi::errno::EINVAL && have == 0 {
+        if n == abi::answer::INVALID && have == 0 {
             // A mailbox refusing a header-sized read. It releases a record
             // whole or not at all, so nothing has been consumed and the whole
             // buffer can be offered from the start.
@@ -585,7 +571,7 @@ fn handle_command(s: &mut State, n: usize) {
             if flags & !net_proto::flag::REQUESTABLE != 0 {
                 // A sideband nobody can ask for: refused on the bind's own
                 // (untagged) error.
-                let err = net_proto::error(0, ERRNO_INVAL, net_proto::REQUESTER_TAG_NONE);
+                let err = net_proto::error(0, answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
                 stage_net(s, net_proto::MSG_ERROR, &err);
                 return;
             }
@@ -636,7 +622,7 @@ fn handle_command(s: &mut State, n: usize) {
                 || net_proto::malformed_connect_to_tag(body),
                 |c| c.requester_tag,
             );
-            let err = net_proto::error(0, ERRNO_NOSYS, tag);
+            let err = net_proto::error(0, answer::UNKNOWN_OP as i8, tag);
             stage_net(s, net_proto::MSG_ERROR, &err);
         }
         _ => {}

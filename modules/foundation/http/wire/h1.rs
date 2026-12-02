@@ -155,38 +155,10 @@ pub fn find_header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
-/// Locate the end-of-headers sentinel `\r\n\r\n` in a partial HTTP/1
-/// message. Returns the byte offset *after* the sentinel — i.e. where
-/// the body begins — or `None` if the sentinel is not yet present.
-///
-/// `len` may be smaller than `buf.len()` to scan only the populated
-/// prefix of a fixed-size receive buffer.
-///
-/// # Safety
-/// `buf` must be valid for reads of `len` bytes (which may be ≤ `buf.len()`).
-/// Internal pointer arithmetic stays inside that prefix.
-pub unsafe fn find_header_end(buf: &[u8], len: usize) -> Option<usize> {
-    if len < 4 {
-        return None;
-    }
-    let ptr = buf.as_ptr();
-    let mut i = 0;
-    while i + 3 < len {
-        if *ptr.add(i) == b'\r'
-            && *ptr.add(i + 1) == b'\n'
-            && *ptr.add(i + 2) == b'\r'
-            && *ptr.add(i + 3) == b'\n'
-        {
-            return Some(i + 4);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// The field lines of a request head: everything after the request line's
 /// CRLF, up to and including the CRLF of the last field line. Empty when the
 /// head has no fields.
+#[cfg(feature = "app")]
 pub fn header_block(head: &[u8]) -> &[u8] {
     let Some(eol) = head.windows(2).position(|w| w == b"\r\n") else {
         return &[];
@@ -512,15 +484,10 @@ pub fn body_framing(head: &[u8]) -> BodyFraming {
             // them become a request nobody authorised. `find_header` returns
             // the first match, so without this the second length was simply
             // ignored and the message served.
-            // clippy prefers `v.contains(&b',')` here and it is wrong to take
-            // the advice: `<[u8]>::contains` lowers to `core::slice::memchr`,
-            // which the bare-metal PIC link has no symbol for. The explicit
-            // scan is the same check and is the only one that links.
-            #[allow(
-                clippy::manual_contains,
-                reason = "slice::contains pulls in core::slice::memchr, which the PIC link cannot resolve"
-            )]
-            let listed = v.iter().any(|c| *c == b',');
+            // `<[u8]>::contains` lowers to `core::slice::memchr`, which the
+            // bare-metal PIC link has no symbol for; the runtime's byte search
+            // is the same check and links.
+            let listed = fluxor_rt::has_byte(v, b',');
             if header_values_disagree(head, b"content-length") || listed {
                 return BodyFraming::Invalid;
             }

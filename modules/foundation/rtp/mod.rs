@@ -38,25 +38,6 @@
 //!   tag 21: turn_channel (u16, optional bound TURN channel number)
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `rtp_core.rs`, `rtp_wire.rs`, \
-              `stun_core.rs`, `turn_core.rs`, `turn_media.rs`, `hex_core.rs` \
-              and `dg_authority.rs` from modules/common whole and uses a \
-              subset of each; their other items serve the stun, rtcp and \
-              jitter modules and the host harness"
-)]
-#![allow(
-    unreachable_patterns,
-    reason = "the `_ => Error` arms in the state-machine matches are deliberate: \
-              a new variant must not slip past the error path"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -73,7 +54,7 @@ use fluxor_rt::*;
 // Where the media goes, named once as `host[:port]` — the same core the
 // other datagram connectors take their peer from.
 #[path = "../../common/dg_authority.rs"]
-mod dg_authority;
+pub mod dg_authority;
 use dg_authority::{DgAuthority, DG_AUTHORITY_MAX};
 
 // RFC 3550 header decode, shared with `sip` so both sides agree on which bytes
@@ -83,7 +64,7 @@ use dg_authority::{DgAuthority, DG_AUTHORITY_MAX};
 // and the firmware's symbol surface is unchanged.
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtp_core.rs"]
-mod rtp_core;
+pub mod rtp_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtp_core.rs"]
 pub mod rtp_core;
@@ -92,13 +73,13 @@ use rtp_core::{rtp_mid, rtp_parse, RTP_HEADER_SIZE};
 // Shared hex codec, for the bounded bind-evidence line — the same core `s3`,
 // `smtp` and `websocket` already consume, rather than a module-local formatter.
 #[path = "../../common/hex_core.rs"]
-mod hex_core;
+pub mod hex_core;
 use hex_core::hex_encode;
 
 // The receive-record seam to `jitter` — one owner for the layout.
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtp_wire.rs"]
-mod rtp_wire;
+pub mod rtp_wire;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtp_wire.rs"]
 pub mod rtp_wire;
@@ -107,7 +88,7 @@ use rtp_wire::{
     REC_RTP_RX_META, REC_RTP_RX_META_MID, RTCP_STAT_MAX_LEN, RTP_RX_META_MID_LEN,
 };
 
-mod turn_wire {
+pub mod turn_wire {
     use fluxor_sdk::crypto::sha1::sha1;
     include!("../../common/stun_core.rs");
     include!("../../common/turn_core.rs");
@@ -725,13 +706,13 @@ fluxor_rt::module_facts! {
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = 1603],
 }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     ctrl_chan: i32,
@@ -840,9 +821,12 @@ pub extern "C" fn module_new(
     }
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
             return StepReturn::error(-1);
@@ -859,7 +843,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             RtpPhase::BindWait => step_bind_wait(s),
             RtpPhase::Running => step_running(s),
             RtpPhase::Error => StepReturn::error(-1),
-            _ => StepReturn::error(-1),
         }
     }
 }
@@ -946,15 +929,16 @@ unsafe fn step_init(s: &mut RtpState) -> StepReturn {
         return StepReturn::error(-1);
     }
 
-    // CMD_DG_BIND payload: [port: u16 LE] [flags: u8 = 0]
-    let port_le = s.local_port.to_le_bytes();
-    let payload = [port_le[0], port_le[1], 0u8];
+    // Tagged with this module's requester tag: the provider echoes it in
+    // the bind's `MSG_DG_BOUND` or refusal, which is how this module claims
+    // its own outcome on a shared lane.
+    let payload = abi::contracts::net::datagram::bind(s.local_port, 0, dev_requester_tag(sys));
     let wrote = net_write_frame(
         sys,
         s.net_out_chan,
         DG_CMD_BIND,
         payload.as_ptr(),
-        3,
+        payload.len(),
         s.net_buf.as_mut_ptr(),
         NET_BUF_SIZE,
     );
@@ -996,25 +980,42 @@ unsafe fn step_bind_wait(s: &mut RtpState) -> StepReturn {
     let buf = s.net_buf.as_mut_ptr();
     let (msg_type, payload_len) = net_read_frame(sys, s.net_in_chan, buf, NET_BUF_SIZE);
 
+    let mine = dev_requester_tag(sys);
     if msg_type == DG_MSG_ERROR {
+        // Ours is a refusal of this module's bind (`NO_ENDPOINT` with this
+        // module's tag) or an error on the endpoint it holds. Anything else
+        // on a shared lane is another consumer's.
+        let Some((ep, rc, tag)) = abi::contracts::net::datagram::error_parts(
+            core::slice::from_raw_parts(buf.add(NET_FRAME_HDR), payload_len),
+        ) else {
+            return StepReturn::Continue;
+        };
+        let refused = ep == abi::contracts::net::datagram::NO_ENDPOINT && tag == mine;
+        let held = ep != abi::contracts::net::datagram::NO_ENDPOINT && ep == s.ep_id;
+        if !refused && !held {
+            return StepReturn::Continue;
+        }
         dev_log(sys, 1, b"[rtp] bind fail".as_ptr(), 15);
         s.phase = RtpPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(if rc == 0 {
+            answer::FAILED
+        } else {
+            i32::from(rc)
+        });
     }
     if msg_type != DG_MSG_BOUND {
         return StepReturn::Continue;
     }
 
-    // Port-matched claim: a fanned provider output delivers every BOUND to
-    // every leg, and taking the first one claims another module's endpoint
-    // (Pi 5 rig, 2026-08-26). A BOUND for a port we did not ask for is
-    // another consumer's answer — keep waiting for ours.
-    let Some((ep, port)) = abi::contracts::net::datagram::dg_bound_parts(
+    // Claimed by this module's tag and the port it asked for: a fanned
+    // provider output delivers every BOUND to every leg, and taking the
+    // first one claims another module's endpoint (Pi 5 rig, 2026-08-26).
+    let Some((ep, port, tag)) = abi::contracts::net::datagram::dg_bound_parts(
         core::slice::from_raw_parts(buf.add(NET_FRAME_HDR), payload_len),
     ) else {
         return StepReturn::Continue;
     };
-    if port != s.local_port {
+    if tag != mine || (s.local_port != 0 && port != s.local_port) {
         return StepReturn::Continue;
     }
     s.ep_id = ep;
@@ -1739,14 +1740,15 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
         if let Some(name) = s.peer.name() {
             held[..n].copy_from_slice(name);
         }
-        let sent = dev_dg_send_to_name(
+        let sent = dev_dg_send_to(
             sys,
             s.net_out_chan,
             s.ep_id,
-            &held[..n],
-            port,
-            pkt,
-            wire_total,
+            DgPeer::Name {
+                name: &held[..n],
+                port,
+            },
+            core::slice::from_raw_parts(pkt, wire_total),
             s.net_buf.as_mut_ptr(),
             NET_OUT_MAX_RECORD,
         );
@@ -1775,7 +1777,7 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
         core::ptr::copy_nonoverlapping(pkt, scratch.add(NET_FRAME_HDR + DG_V4_PREFIX), wire_total);
         let frame_total = NET_FRAME_HDR + frame_payload_len;
         let sent = (sys.channel_write)(s.net_out_chan, scratch, frame_total);
-        if sent < 0 && sent != E_AGAIN {
+        if sent < 0 && sent != answer::RETRY {
             dev_log(sys, 2, b"[rtp] send err".as_ptr(), 14);
         }
     }

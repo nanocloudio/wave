@@ -7,12 +7,10 @@
 
 modules/foundation/mail/mod.rs|let chunk_len = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]) as u64;|Wave-local operation-record length field; this module owns the layout
 modules/foundation/sip/mod.rs|let port = s.peer_sip_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
-modules/foundation/sip/mod.rs|let port = s.local_sip_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
 modules/foundation/sip/mod.rs|let port = s.peer_rtp_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
 modules/foundation/sip/mod.rs|let ip = s.peer_rtp_ip.to_le_bytes();|IP address — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|let port = u16::from_le_bytes([s.ctrl_buf[2], s.ctrl_buf[3]]);|TCP/UDP port — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|u32::from_le_bytes([s.ctrl_buf[4], s.ctrl_buf[5], s.ctrl_buf[6], s.ctrl_buf[7]]);|rtp control-record endpoint fields (peer addressing), Wave-local layout owned here
-modules/foundation/rtp/mod.rs|let port_le = s.local_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|let port = u16::from_le_bytes([s.ctrl_buf[2], s.ctrl_buf[3]]);|TCP/UDP port — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|let addr = u32::from_le_bytes([|IP address — transport addressing, not a connection identity
 modules/foundation/http/server/ws.rs|let len_bytes = (payload_len as u16).to_le_bytes();|TLV frame length field, not an identity
@@ -35,9 +33,7 @@ modules/foundation/http/server/mod.rs|let peeked_payload_len = u16::from_le_byte
 modules/foundation/http/server/h1.rs|let count = u16::from_le_bytes([batch[0], batch[1]]) as usize;|storage-provider record field (readdir/stat/seek), not a net identity
 modules/foundation/http/server/h1.rs|let r_len = u16::from_le_bytes([*buf.add(2), *buf.add(3)]) as usize;|record length field of a Wave-local layout
 modules/foundation/http/client/h3.rs|open[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/stun/mod.rs|let port = s.port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&0x10Bu64.to_le_bytes());|H3_REQUEST_REJECTED close-reason code on the refused-session close, not an identity
-modules/foundation/rtcp/mod.rs|let port = s.port.to_le_bytes();|UDP port in a CMD_DG_BIND payload — transport addressing, not a connection identity (same site and reason as stun/mod.rs)
+modules/foundation/http/server/h3.rs|out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&H3_REQUEST_REJECTED.to_le_bytes());|H3_REQUEST_REJECTED close-reason code on the refused-session close, not an identity
 modules/foundation/rtp/mod.rs|ssrc: u32::from_le_bytes([d[34], d[35], d[36], d[37]]),|SSRC of a negotiated route in rtp's own control record; this module owns the layout
 modules/foundation/rtp/mod.rs|u16::from_le_bytes([*buf.add(NET_FRAME_HDR + 6), *buf.add(NET_FRAME_HDR + 7)]);|source UDP port from the datagram prefix — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|let port_bytes = dest_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity

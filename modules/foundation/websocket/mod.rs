@@ -21,12 +21,6 @@
 //!         `message`, `request_opcode` (1 = text, the default; 2 = binary).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -245,22 +239,25 @@ fluxor_rt::module_facts! {
     records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF, out 0 NET_OUT_MAX_RECORD = 1600],
 }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never drains and steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
-pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
         (*(state as *mut WsState)).draining = 1;
         0
     }
 }
 
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -694,9 +691,12 @@ unsafe fn feed(s: &mut WsState, i: usize, sys: &SyscallTable, ev: WsEv, now: u64
     s.links[i].phase = next;
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut WsState);
         let sys = &*s.syscalls;

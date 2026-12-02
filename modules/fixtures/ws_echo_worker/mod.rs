@@ -26,12 +26,6 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 // PIC library code must not panic; surface errors through the ABI.
 #![deny(clippy::unwrap_used)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -133,13 +127,13 @@ mod params_def {
 
 fluxor_rt::module_facts! { state: State }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -188,9 +182,12 @@ pub extern "C" fn module_new(
     0
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
         return StepReturn::error(-1);
     }
@@ -492,19 +489,19 @@ unsafe fn mon(s: &mut State, i: usize, event: u8, reason: &[u8], status: &[u8]) 
     let epoch = sess.epoch;
     let worker_id = s.worker.worker_id;
     let mon_ptr = s.mon_buf.as_mut_ptr();
-    let _ = dev_mon_session(
-        &*sys,
-        s.self_idx,
-        event,
-        sid.as_ptr(),
+    let session = MonSession {
+        self_idx: s.self_idx,
+        session_id: sid.as_ptr(),
         epoch,
-        anchor.as_ptr(),
-        worker_id.as_ptr(),
+    };
+    let ev = MonSessionEvent {
+        event,
+        anchor_id: anchor.as_ptr(),
+        worker_id: worker_id.as_ptr(),
         reason,
         status,
-        mon_ptr,
-        MON_BUF_SIZE,
-    );
+    };
+    let _ = dev_mon_session(&*sys, &session, &ev, mon_ptr, MON_BUF_SIZE);
 }
 
 // ── Host-test surface ─────────────────────────────────────────────────────

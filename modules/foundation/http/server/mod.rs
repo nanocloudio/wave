@@ -90,10 +90,6 @@ pub(crate) mod session {
         pub(crate) fn init(&mut self) {
             self.data_in = [-1; SC_WORKERS];
         }
-        #[inline]
-        pub(crate) fn anchored(&self) -> bool {
-            false
-        }
     }
 
     pub(crate) unsafe fn resolve_ports(s: &mut HttpState) {
@@ -136,6 +132,7 @@ pub(crate) mod session {
     }
     pub(crate) unsafe fn on_ws_open(_s: &mut HttpState) {}
     pub(crate) unsafe fn on_slot_close(_s: &mut HttpState, _idx: usize) {}
+    #[cfg(feature = "h2")]
     pub(crate) unsafe fn on_ws_end(_s: &mut HttpState) {}
     pub(crate) unsafe fn pump(_s: &mut HttpState) {}
     pub(crate) fn slot_init(slot: &mut ConnSlot) {
@@ -151,9 +148,10 @@ use fluxor_rt::StepReturn;
 use h1::step_active_slot;
 use listeners::{is_listen_port, pump_listeners, DynListeners};
 use proxy::{find_slot_by_backend_conn, is_proxy_relay_phase};
+#[cfg(feature = "h2")]
+use routes::match_route;
 use routes::{
-    match_route, match_route_path, DynRoutes, Route, HANDLER_STATIC, HANDLER_TEMPLATE,
-    HANDLER_WEBSOCKET,
+    match_route_path, DynRoutes, Route, HANDLER_STATIC, HANDLER_TEMPLATE, HANDLER_WEBSOCKET,
 };
 pub(crate) use ws::RETAINED_BUF_CAP;
 
@@ -267,7 +265,6 @@ pub(crate) fn hex_val(c: u8) -> Option<u8> {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Phase {
     Init = 0,
-    Binding = 1,
     WaitBound = 2,
     WaitAccept = 4,
     RecvRequest = 5,
@@ -289,7 +286,6 @@ pub(crate) enum Phase {
     ProxyConnect = 13,
     ProxyWaitConnect = 14,
     ProxySendRequest = 15,
-    ProxyRelayHeaders = 16,
     ProxyRelayBody = 17,
 
     /// The upgrade has been reported on `ws_admit_out` and this slot is
@@ -308,25 +304,26 @@ pub(crate) enum Phase {
     /// HTTP/2 connection mode (h2c). Reached when the first 24 bytes
     /// of a connection match the h2 preface; all further state lives
     /// in `ServerState.h2`.
+    #[cfg(feature = "h2")]
     H2Active = 21,
 
     /// HANDLER_FS_FILE: file is open but the FS provider hasn't yet
     /// resolved length / final status (wasm browser-fetch with
     /// response headers in flight). Polls `FS_STAT` each step until
     /// it returns OK (length known → `SendHeaders` with
-    /// Content-Length), ENOSYS (no Content-Length → streaming
-    /// `SendHeaders`), ENODEV (`DrainSend` 502), or stays EAGAIN
+    /// Content-Length), UNKNOWN_OP (no Content-Length → streaming
+    /// `SendHeaders`), NO_DEVICE (`DrainSend` 502), or stays RETRY
     /// past the poll-timeout (`DrainSend` 504). No response bytes
     /// hit the wire until the outcome is known.
     AwaitFsStat = 22,
 
-    /// HANDLER_FS_LIST listing: the directory is open on `fs_fd` and the
+    /// HANDLER_FS_LIST listing: the directory is open on `fs_file` and the
     /// JSON body is being built in the tail of `send_buf`, one `FS_READDIR`
     /// batch at a time. A step reads batches while entries move and yields
-    /// on `EAGAIN`, so the walk resumes at the provider's cursor on a later
+    /// on `RETRY`, so the walk resumes at the provider's cursor on a later
     /// step instead of restarting or ending early. Leaves for `SendHeaders`
     /// once READDIR answers 0, and for a 500/504 on a real error or on
-    /// `EAGAIN` past the fs wait bound.
+    /// `RETRY` past the fs wait bound.
     FsList = 27,
 
     /// An HTTP/3 WebSocket tunnel's seat at the fan-out seam. In h3 mode the
@@ -335,6 +332,7 @@ pub(crate) enum Phase {
     /// slot index (the identity `WsFrame` envelopes name), `h3_stream` points
     /// back, and the session anchor treats it exactly as an h1 upgrade. Never
     /// stepped by the h1 phase machine; `h3::step_mux` drives it.
+    #[cfg(feature = "h3")]
     H3Tunnel = 26,
 
     Error = 255,
@@ -456,7 +454,7 @@ pub(crate) struct ConnSlot {
     pub(crate) file_index: i16,
     pub(crate) file_count: u16,
     pub(crate) index_pos: u16,
-    /// Steps an fs wait has answered `EAGAIN` — FS_OPEN / FS_OPENDIR in
+    /// Steps an fs wait has answered `RETRY` — FS_OPEN / FS_OPENDIR in
     /// `DispatchRoute`, FS_STAT / FS_SEEK in `AwaitFsStat`, FS_READDIR in
     /// `FsList`. Zeroed as each wait begins; bounded by
     /// `h1::FS_WAIT_TIMEOUT_TICKS`.
@@ -475,7 +473,7 @@ pub(crate) struct ConnSlot {
 
     /// The open FS_CONTRACT handle: the file being served, or the
     /// directory being listed in `FsList`. Closed by every teardown path.
-    pub(crate) fs_fd: i32,
+    pub(crate) fs_file: i32,
     /// File serving: the body length to send. `FsList`: listing entries
     /// emitted so far (0 → no separating comma yet).
     pub(crate) fs_total: u32,
@@ -739,7 +737,7 @@ unsafe fn slot_init_zero(slot: &mut ConnSlot) {
     slot.conn_id = -1;
     slot.matched_route = -1;
     slot.file_index = -1;
-    slot.fs_fd = -1;
+    slot.fs_file = -1;
     // Proxy relay sentinels — a zero-fill leaves these at 0, which is
     // a *valid* conn id / route index, so they must be re-set to -1.
     slot.backend_conn_id = -1;
@@ -811,6 +809,7 @@ pub(crate) unsafe fn drain_peer_identities(s: &mut HttpState) {
 /// Looked up by connection rather than passed down, because both HTTP
 /// generations reach the envelope writer by different paths and the identity is
 /// a property of the connection either way.
+#[cfg(feature = "app")]
 pub(crate) unsafe fn peer_svid(s: &HttpState, conn_id: u16) -> Option<&[u8]> {
     for i in 0..MAX_CONCURRENT_CONNS {
         let e = &*s.server.peers.as_ptr().add(i);
@@ -1021,7 +1020,7 @@ pub(crate) struct ServerState {
     /// One channel shared across all slots; serialised via
     /// `file_chan_owner` so concurrent fetches don't race on its
     /// `FLUSH` + `stream_select` `SELECT` pair. `HANDLER_FS_FILE` (handler 7)
-    /// bypasses this entirely via per-slot `fs_fd` through the
+    /// bypasses this entirely via per-slot `fs_file` through the
     /// FS_CONTRACT and is the recommended path for new deployments.
     pub(crate) file_chan: i32,
     /// Slot index that currently owns `file_chan` (-1 = free). A
@@ -1664,7 +1663,6 @@ pub(crate) unsafe fn slot_deadline_limit(s: &HttpState) -> (u32, DeadlineKind) {
         | Phase::DrainSend
         | Phase::CacheStream
         | Phase::ProxySendRequest
-        | Phase::ProxyRelayHeaders
         | Phase::ProxyRelayBody
         | Phase::WsHandshake
         | Phase::WsClose => (s.server.stall_ms, DeadlineKind::Stall),
@@ -1818,6 +1816,7 @@ pub(crate) unsafe fn mark_progress(s: &mut HttpState) {
 /// Free the slot at `idx`: returns its heap buffers to the arena
 /// and zeroes its metadata so the next `alloc_free_slot` call can
 /// pick it up cleanly.
+#[cfg(feature = "h3")]
 pub(crate) unsafe fn free_slot(s: &mut HttpState, idx: usize) {
     if idx >= MAX_CONCURRENT_CONNS {
         return;
@@ -1877,10 +1876,10 @@ pub(crate) unsafe fn cur_send_len(s: &HttpState) -> u16 {
     cur_slot(s).map(|c| c.send_len).unwrap_or(0)
 }
 
-/// Convenience read of the active slot's `fs_fd`. -1 when no slot.
+/// Convenience read of the active slot's `fs_file`. -1 when no slot.
 #[inline(always)]
-pub(crate) unsafe fn cur_fs_fd(s: &HttpState) -> i32 {
-    cur_slot(s).map(|c| c.fs_fd).unwrap_or(-1)
+pub(crate) unsafe fn cur_fs_file(s: &HttpState) -> i32 {
+    cur_slot(s).map(|c| c.fs_file).unwrap_or(-1)
 }
 
 /// Convenience read of the active slot's `fs_total`. 0 when no slot.
@@ -1899,14 +1898,6 @@ pub(crate) unsafe fn cur_fs_sent(s: &HttpState) -> u32 {
 #[inline(always)]
 pub(crate) unsafe fn cur_phase(s: &HttpState) -> Phase {
     cur_slot(s).map(|c| c.phase).unwrap_or(Phase::Init)
-}
-
-/// Set the active slot's `phase`. No-op if no slot.
-#[inline(always)]
-pub(crate) unsafe fn set_cur_phase(s: &mut HttpState, p: Phase) {
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.phase = p;
-    }
 }
 
 /// Active slot's `H2State` shared ref. Caller must already know
@@ -2056,13 +2047,13 @@ pub(crate) unsafe fn init(s: &mut HttpState, pool_bytes: u32) {
     s.server.app_in_chan = -1;
     s.server.latest_fanout_slot = -1;
     // The route arena, listener table, their shadows and the
-    // TableConsumers are zero-init (kernel zero-fills state) — equivalent to
-    // `DynRoutes::new()` / `TableConsumer::new()`.
+    // TableConsumers are zero-init (kernel zero-fills state) — every table
+    // empty, equivalent to `TableConsumer::new()`.
     s.server.proxy_connect_owner = -1;
     s.server.sc.init();
     s.server.port = 80;
     if let Some(cur) = cur_slot_mut(s) {
-        cur.fs_fd = -1;
+        cur.fs_file = -1;
     }
     if let Some(cur) = cur_slot_mut(s) {
         cur.fs_total = 0;
@@ -2117,7 +2108,7 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) {
     // Retention buffer: server-wide snapshot of the most recent burst on
     // `ws_in`, so a connection that joins a fan-out sees the producer's last
     // state. Allocated only when `ws_in` is wired — nothing else reads it —
-    // and reserved by the type's cap (`arena_construction_reserve`), so an
+    // and reserved by the type's cap (`arena_construction_reserve_for`), so an
     // instance that wires it does not take it from the connection working
     // set. If the heap still cannot give it, retention is off and says so.
     if s.server.ws_in_chan >= 0 {
@@ -2237,8 +2228,8 @@ pub(crate) const FILE_DATA_PORT_INDEX: u8 = 2;
 /// holds (it belongs to the stream being abandoned), then `stream_select`
 /// `SELECT(pos)` through the handle bound on the `file_data` port, bound on
 /// first use. The producer then writes the item and ends it with its HUP.
-/// Returns the `SELECT` result: 0, or a negative errno (`EINVAL` for an item
-/// the producer does not hold, the bind's errno when the producer serves no
+/// Returns the `SELECT` result: 0, or a negative answer (`INVALID` for an item
+/// the producer does not hold, the bind's answer when the producer serves no
 /// `stream_select`).
 pub(crate) unsafe fn file_select(s: &mut HttpState, pos: u32) -> i32 {
     use super::abi::contracts::stream_select;
@@ -2338,12 +2329,12 @@ pub(crate) unsafe fn reset_connection(s: &mut HttpState) {
     if cur_phase(s) as u8 > Phase::WaitAccept as u8 && s.net_out_chan >= 0 {
         close_net_conn(s, cur_conn_id(s));
     }
-    // Close any FS_CONTRACT FD left open by a previous response. The
+    // Close any FS_CONTRACT file left open by a previous response. The
     // FS dispatch handles CLOSE on a mid-stream slot, so this is safe
     // even if the connection dropped before we reached EOF.
-    if cur_fs_fd(s) >= 0 {
+    if cur_fs_file(s) >= 0 {
         ((*s.syscalls).provider_call)(
-            cur_fs_fd(s),
+            cur_fs_file(s),
             crate::abi::registry::fs::CLOSE, // FS_CLOSE
             core::ptr::null_mut(),
             0,

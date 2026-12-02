@@ -64,10 +64,6 @@ struct Scratch {
 fluxor_rt::module_facts! { state: State }
 
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     _in_chan: i32,

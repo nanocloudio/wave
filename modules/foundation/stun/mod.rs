@@ -31,24 +31,13 @@
 //!         transaction-id sequence between instances).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `stun_txn.rs` and `dg_authority.rs` from \
-              modules/common whole and uses a subset of each; their other \
-              items serve the rtp module and the host harness"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
+use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
 use fluxor_rt::*;
 
 // SHA-1 for MESSAGE-INTEGRITY. Mounted before the core, which calls it by
@@ -68,12 +57,12 @@ include!("../../common/stun_core.rs");
 // Where the client sends, named once as `host[:port]` — the same core the
 // other datagram connectors take their peer from.
 #[path = "../../common/dg_authority.rs"]
-mod dg_authority;
+pub mod dg_authority;
 use dg_authority::{DgAuthority, DG_AUTHORITY_MAX};
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/stun_txn.rs"]
-mod stun_txn;
+pub mod stun_txn;
 #[cfg(feature = "host-test")]
 #[path = "../../common/stun_txn.rs"]
 pub mod stun_txn;
@@ -111,8 +100,8 @@ struct StunState {
     net_out: i32,
 
     port: u16,
-    bound: u8,
-    ep_id: u8,
+    /// The datagram endpoint: bind, claim and backoff.
+    ep: DatagramEndpoint,
 
     /// The reply this module owes, held until the channel takes it.
     ///
@@ -188,22 +177,25 @@ fn client_armed(s: &StunState) -> bool {
 
 fluxor_rt::module_facts! { state: StunState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never drains and steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
-pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
         (*(state as *mut StunState)).draining = 1;
         0
     }
 }
 
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -225,8 +217,7 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.net_in = in_chan;
         s.net_out = out_chan;
-        s.bound = 0;
-        s.ep_id = 0xFF;
+        s.ep = DatagramEndpoint::new();
         s.reply_len = 0;
         s.reply_owed = 0;
         s.reply_ip = 0;
@@ -261,51 +252,37 @@ pub extern "C" fn module_new(
     }
 }
 
-/// Bind the endpoint, then learn its id.
+/// Bind the endpoint, and learn its id. The bind is tagged with this
+/// module's requester tag and its outcome claimed by it (`DatagramEndpoint`),
+/// so a fanned provider output never hands this module another's endpoint; a
+/// refused bind backs off and is asked again rather than waited on for ever.
 unsafe fn ensure_bound(s: &mut StunState) -> bool {
     let sys = &*s.syscalls;
-    if s.bound == 0 {
-        if s.net_out < 0 {
-            return false;
-        }
-        let port = s.port.to_le_bytes();
-        let payload = [port[0], port[1], 0u8];
-        if net_write_frame(
-            sys,
-            s.net_out,
-            DG_CMD_BIND,
-            payload.as_ptr(),
-            3,
-            s.net_buf.as_mut_ptr(),
-            NET_BUF,
-        ) != 0
-        {
-            s.bound = 1;
-        }
+    if s.ep.is_ready() {
+        return true;
+    }
+    s.ep.poll_bind(sys, s.net_out, s.port, s.net_buf.as_mut_ptr(), NET_BUF);
+    if s.net_in < 0 || !net_in_readable(sys, s.net_in) {
         return false;
     }
-    if s.ep_id == 0xFF {
-        if s.net_in < 0 {
-            return false;
+    match dg_recv(sys, s.net_in, s.net_buf.as_mut_ptr(), NET_BUF) {
+        Some(DgEvent::Bound {
+            ep_id,
+            local_port,
+            requester_tag,
+        }) => {
+            s.ep.on_bound(ep_id, local_port, requester_tag);
         }
-        let poll = (sys.channel_poll)(s.net_in, POLL_IN);
-        if poll > 0 && (poll as u32) & POLL_IN != 0 {
-            let (msg_type, plen) = net_read_frame(sys, s.net_in, s.net_buf.as_mut_ptr(), NET_BUF);
-            if msg_type == DG_MSG_BOUND {
-                // Port-matched claim (see dg_bound_parts): on a fanned
-                // provider output the first BOUND polled may be another
-                // module's endpoint.
-                let bound = abi::contracts::net::datagram::dg_bound_parts(
-                    core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), plen),
-                );
-                if let Some((ep, _)) = bound.filter(|&(_, port)| port == s.port) {
-                    s.ep_id = ep;
-                }
-            }
+        Some(DgEvent::Err {
+            ep_id,
+            requester_tag,
+            ..
+        }) => {
+            s.ep.on_error(sys, ep_id, requester_tag);
         }
-        return false;
+        _ => {}
     }
-    true
+    s.ep.is_ready()
 }
 
 /// Build the success response for a Binding request from `(ip, port)`.
@@ -365,21 +342,22 @@ unsafe fn build_error(
 
 /// Hand the owed reply to the transport, retrying while it refuses.
 unsafe fn flush_reply(s: &mut StunState) {
-    if s.reply_owed == 0 || s.net_out < 0 || s.ep_id == 0xFF {
+    if s.reply_owed == 0 || s.net_out < 0 || !s.ep.is_ready() {
         return;
     }
     let sys = &*s.syscalls;
     let len = s.reply_len as usize;
     let mut staged = [0u8; MSG_BUF];
     staged[..len].copy_from_slice(&s.reply[..len]);
-    let sent = dev_dg_send_to_v4(
+    let sent = dev_dg_send_to(
         sys,
         s.net_out,
-        s.ep_id,
-        s.reply_ip,
-        s.reply_port,
-        staged.as_ptr(),
-        len,
+        s.ep.ep_id(),
+        DgPeer::V4 {
+            ip: s.reply_ip,
+            port: s.reply_port,
+        },
+        &staged[..len],
         s.net_buf.as_mut_ptr(),
         NET_BUF,
     );
@@ -435,7 +413,7 @@ unsafe fn flush_result(s: &mut StunState) {
 /// Everything about WHEN is the transaction core's; everything about WHAT is
 /// `stun_core`'s. This decides neither — it moves bytes between them.
 unsafe fn pump_client(s: &mut StunState) {
-    if !client_armed(s) || s.ep_id == 0xFF || s.net_out < 0 {
+    if !client_armed(s) || !s.ep.is_ready() || s.net_out < 0 {
         return;
     }
     // One result outstanding at a time, so a transaction cannot retire onto a
@@ -505,26 +483,28 @@ unsafe fn send_to_server(s: &mut StunState, data: *const u8, len: usize) -> usiz
             let mut held = [0u8; DG_AUTHORITY_MAX];
             let n = name.len();
             held[..n].copy_from_slice(name);
-            dev_dg_send_to_name(
+            dev_dg_send_to(
                 sys,
                 s.net_out,
-                s.ep_id,
-                &held[..n],
-                port,
-                data,
-                len,
+                s.ep.ep_id(),
+                DgPeer::Name {
+                    name: &held[..n],
+                    port,
+                },
+                core::slice::from_raw_parts(data, len),
                 s.net_buf.as_mut_ptr(),
                 NET_BUF,
             )
         }
-        None => dev_dg_send_to_v4(
+        None => dev_dg_send_to(
             sys,
             s.net_out,
-            s.ep_id,
-            s.server.ip().unwrap_or(0),
-            port,
-            data,
-            len,
+            s.ep.ep_id(),
+            DgPeer::V4 {
+                ip: s.server.ip().unwrap_or(0),
+                port,
+            },
+            core::slice::from_raw_parts(data, len),
             s.net_buf.as_mut_ptr(),
             NET_BUF,
         ),
@@ -685,9 +665,12 @@ unsafe fn pump(s: &mut StunState) {
     build_success(s, &header, ip, port);
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
             return StepReturn::error(-1);

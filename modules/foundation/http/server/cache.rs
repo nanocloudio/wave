@@ -45,36 +45,12 @@ pub(crate) struct CacheEntry {
     pub(crate) length: u32,
 }
 
-impl CacheEntry {
-    const fn new() -> Self {
-        Self {
-            route_index: 0,
-            flags: 0,
-            lru_tick: 0,
-            retain: 0,
-            arena_offset: 0,
-            length: 0,
-        }
-    }
-}
-
 #[repr(C)]
 pub(crate) struct VarEntry {
     name_hash: u32,
     value_len: u8,
     _pad: [u8; 3],
     value: [u8; MAX_VAR_VALUE],
-}
-
-impl VarEntry {
-    const fn new() -> Self {
-        Self {
-            name_hash: 0,
-            value_len: 0,
-            _pad: [0; 3],
-            value: [0; MAX_VAR_VALUE],
-        }
-    }
 }
 
 pub(crate) unsafe fn drain_variables(s: &mut HttpState) {
@@ -193,21 +169,6 @@ unsafe fn cache_evictable(s: &HttpState) -> bool {
     true
 }
 
-/// Increment the reader refcount on the cache entry currently
-/// caching `route_idx`. Uses `cache_lookup_any` so retain works
-/// even before `CACHE_COMPLETE` is set (matters for the
-/// fetch-in-progress path: the fetch's eventual completion
-/// retains, and concurrent retain/release on the same entry must
-/// find it). No-op if no such entry exists.
-pub(crate) unsafe fn cache_retain_for_route(s: &mut HttpState, route_idx: u8) {
-    let ci = cache_lookup_any(s, route_idx);
-    if ci < 0 {
-        return;
-    }
-    let e = &mut *s.server.cache_entries.as_mut_ptr().add(ci as usize);
-    e.retain = e.retain.saturating_add(1);
-}
-
 /// Decrement the reader refcount on the cache entry currently
 /// caching `route_idx`. No-op if no such entry exists or the
 /// counter is already zero (defensive — a misordered release
@@ -291,6 +252,7 @@ pub(crate) unsafe fn cache_refuse_oversize(s: &mut HttpState) {
     m.emit(s);
 }
 
+#[cfg(feature = "h2")]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum CacheLookup {
     /// Cache hit; `route.body_offset` / `route.body_len` now point at
@@ -310,6 +272,7 @@ pub(crate) enum CacheLookup {
     Busy,
 }
 
+#[cfg(feature = "h2")]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum CacheStepResult {
     Pending,
@@ -320,6 +283,7 @@ pub(crate) enum CacheStepResult {
 /// h2-friendly entry point: try cache first, otherwise kick off a fetch.
 /// Mirrors the h1 path in `step()::DispatchRoute` for HANDLER_STATIC /
 /// HANDLER_TEMPLATE with `source_index >= 0`.
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn cache_try_or_fetch(s: &mut HttpState, route_idx: i8) -> CacheLookup {
     let r = &*s.server.routes.as_ptr().add(route_idx as usize);
     let src_idx = r.source_index;
@@ -367,6 +331,7 @@ pub(crate) unsafe fn cache_try_or_fetch(s: &mut HttpState, route_idx: i8) -> Cac
 /// Drive one tick of the cache fetch loop. Mirrors `Phase::CacheStream`
 /// without touching `s.server.phase`. On `Ready`, the matched route's
 /// `body_offset` / `body_len` are updated to point at the cached arena.
+#[cfg(feature = "h2")]
 pub(crate) unsafe fn cache_fetch_step(s: &mut HttpState) -> CacheStepResult {
     if s.server.file_chan < 0 || s.server.cache_count == 0 {
         return CacheStepResult::Error;

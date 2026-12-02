@@ -390,7 +390,7 @@ full; in short:
   exchange that way it says DOWN — also when the link was already down: a
   request taken after the last DOWN, whose own dial then fails, was not
   covered by it. A dial a session stage in front refuses — a failed handshake
-  (`ECONNREFUSED`), an identity not yet certified (`EAGAIN`) — is the link's
+  (`REFUSED`), an identity not yet certified (`RETRY`) — is the link's
   like any other. The client probes the origin itself — 1 s, doubling with
   each failure to 30 s — and reports LINK UP once a connection opens, always
   after any DOWN still owed. Over HTTP/3 the link is the QUIC session the

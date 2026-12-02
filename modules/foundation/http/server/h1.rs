@@ -69,7 +69,7 @@ use fluxor_rt::StepReturn;
 use super::app;
 use super::reqbody;
 use super::{
-    alloc_free_slot, close_net_conn, cur_conn_id, cur_fs_fd, cur_matched_route, cur_phase,
+    alloc_free_slot, close_net_conn, cur_conn_id, cur_fs_file, cur_matched_route, cur_phase,
     cur_recv_buf_mut_ptr, cur_recv_buf_ptr, cur_recv_len, cur_send_buf_mut_ptr, cur_send_buf_ptr,
     cur_send_len, cur_send_offset, cur_slot, cur_slot_mut, cur_ws_fan_out, current_slot_index,
     dev_micros, dev_millis, dev_telemetry_enabled, file_select, find_slot_by_conn_id, hex_val, log,
@@ -85,14 +85,14 @@ use super::{cur_h2_mut, ensure_h2_state};
 /// starts its own count.
 pub(crate) const FS_WAIT_TIMEOUT_TICKS: u16 = 1500;
 
-/// The fs contract's "not decided yet" answers: `EAGAIN` (nothing taken, ask
-/// again) and `EINPROGRESS` (taken, re-ask the same request). Neither is a
+/// The fs contract's "not decided yet" answers: `RETRY` (nothing taken, ask
+/// again) and `IN_PROGRESS` (taken, re-ask the same request). Neither is a
 /// failure, an end of data, or an absence; every caller here re-asks the
 /// byte-identical request on a later step.
 #[inline(always)]
 pub(crate) fn fs_pending(rc: i32) -> bool {
-    use super::super::abi::kernel_abi::errno;
-    rc == errno::EAGAIN || rc == errno::EINPROGRESS
+    use super::super::abi::kernel_abi::answer;
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 /// Count one pending answer against the current fs wait. True once the
@@ -278,7 +278,7 @@ unsafe fn begin_fs_root(s: &mut HttpState) -> StepReturn {
         path[n..n + page.len()].copy_from_slice(page);
         n += page.len();
     }
-    let fd = (sys.provider_call)(
+    let file = (sys.provider_call)(
         -1,
         super::super::abi::registry::fs::OPEN, /* FS_OPEN */
         path.as_mut_ptr(),
@@ -286,10 +286,10 @@ unsafe fn begin_fs_root(s: &mut HttpState) -> StepReturn {
         core::ptr::null_mut(),
         0,
     );
-    if fs_pending(fd) {
+    if fs_pending(file) {
         return fs_dispatch_wait(s);
     }
-    if fd < 0 {
+    if file < 0 {
         build_error(s, b"404 Not Found", b"Not Found\n");
         if let Some(cur) = cur_slot_mut(s) {
             cur.phase = Phase::DrainSend;
@@ -299,7 +299,7 @@ unsafe fn begin_fs_root(s: &mut HttpState) -> StepReturn {
     if let Some(cur) = cur_slot_mut(s) {
         cur.matched_route = -1;
         cur.fs_index = index as u8;
-        cur.fs_fd = fd;
+        cur.fs_file = file;
         cur.fs_sent = 0;
         cur.fs_total = 0;
         cur.fs_stat_ticks = 0;
@@ -317,7 +317,7 @@ unsafe fn send_handler(s: &HttpState) -> u8 {
         return (*s.server.routes.as_ptr().add(cur_matched_route(s) as usize)).handler;
     }
     #[cfg(feature = "fs_root")]
-    if cur_fs_fd(s) >= 0 {
+    if cur_fs_file(s) >= 0 {
         return HANDLER_FS_FILE;
     }
     HANDLER_FILE
@@ -450,16 +450,16 @@ pub(crate) fn fs_list_append_batch(
     true
 }
 
-/// `Phase::FsList`: walk the directory open on `fs_fd`, one FS_READDIR batch
+/// `Phase::FsList`: walk the directory open on `fs_file`, one FS_READDIR batch
 /// at a time, into the JSON body in the `send_buf` tail. A pending answer
 /// moved nothing — the provider's cursor is where it was — so the step
 /// yields and the next one re-asks; the walk resumes, it never restarts and
 /// never ends early. READDIR's 0 ends it: the directory is closed and the
 /// head is composed in front of the body.
 unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
-    let dir_fd = cur_fs_fd(s);
+    let dir_file = cur_fs_file(s);
     let base = cur_send_buf_mut_ptr(s);
-    if dir_fd < 0 || base.is_null() {
+    if dir_file < 0 || base.is_null() {
         if let Some(cur) = cur_slot_mut(s) {
             cur.phase = Phase::CloseConn;
         }
@@ -489,7 +489,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
     let mut pending = false;
     for _ in 0..FS_LIST_ROUNDS {
         let nb = (sys.provider_call)(
-            dir_fd,
+            dir_file,
             super::super::abi::registry::fs::READDIR,
             core::ptr::null_mut(),
             0,
@@ -526,7 +526,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
     if pending {
         if fs_wait_expired(s) {
             (sys.provider_call)(
-                dir_fd,
+                dir_file,
                 super::super::abi::registry::fs::CLOSE, /* FS_CLOSE */
                 core::ptr::null_mut(),
                 0,
@@ -534,7 +534,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
                 0,
             );
             if let Some(cur) = cur_slot_mut(s) {
-                cur.fs_fd = -1;
+                cur.fs_file = -1;
             }
             build_error(
                 s,
@@ -550,7 +550,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
     }
     if failed {
         (sys.provider_call)(
-            dir_fd,
+            dir_file,
             super::super::abi::registry::fs::CLOSE, /* FS_CLOSE */
             core::ptr::null_mut(),
             0,
@@ -558,7 +558,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
             0,
         );
         if let Some(cur) = cur_slot_mut(s) {
-            cur.fs_fd = -1;
+            cur.fs_file = -1;
         }
         build_error(s, b"500 Internal Server Error", b"Directory read failed\n");
         if let Some(cur) = cur_slot_mut(s) {
@@ -572,7 +572,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
     }
 
     (sys.provider_call)(
-        dir_fd,
+        dir_file,
         super::super::abi::registry::fs::CLOSE, /* FS_CLOSE */
         core::ptr::null_mut(),
         0,
@@ -580,7 +580,7 @@ unsafe fn step_fs_list(s: &mut HttpState) -> StepReturn {
         0,
     );
     if let Some(cur) = cur_slot_mut(s) {
-        cur.fs_fd = -1;
+        cur.fs_file = -1;
     }
     // Closing `]}`.
     let suffix: &[u8] = b"]}";
@@ -661,7 +661,7 @@ unsafe fn host_refused(s: &HttpState) -> bool {
     if recv_ptr.is_null() || heo == 0 {
         return false;
     }
-    wire::route_key::h1_host(core::slice::from_raw_parts(recv_ptr, heo)).is_err()
+    super::super::route_key::h1_host(core::slice::from_raw_parts(recv_ptr, heo)).is_err()
 }
 
 pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
@@ -695,41 +695,46 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
     //     close (demux consumed it) so it can stall on stream-init
     //     waits the peer will never satisfy.
     if cur_slot(s).map(|c| c.peer_closed).unwrap_or(0) != 0 {
-        match cur_phase(s) {
-            Phase::RecvRequest
-            | Phase::H2Active
-            | Phase::SendHeaders
-            | Phase::SendBody
-            | Phase::DrainSend
-            | Phase::FetchContent
-            | Phase::CacheStream
-            | Phase::WsHandshake
-            | Phase::WsClose
-            | Phase::AwaitFsStat
-            | Phase::FsList
-            | Phase::ProxyConnect
-            | Phase::ProxyWaitConnect
-            | Phase::ProxySendRequest
-            | Phase::ProxyRelayHeaders
-            | Phase::ProxyRelayBody => {
-                if cur_fs_fd(s) >= 0 {
-                    ((*s.syscalls).provider_call)(
-                        cur_fs_fd(s),
-                        super::super::abi::registry::fs::CLOSE, // FS_CLOSE
-                        core::ptr::null_mut(),
-                        0,
-                        core::ptr::null_mut(),
-                        0,
-                    );
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.fs_fd = -1;
-                    }
-                }
+        let phase = cur_phase(s);
+        #[cfg(feature = "h2")]
+        let h2_active = phase == Phase::H2Active;
+        #[cfg(not(feature = "h2"))]
+        let h2_active = false;
+        let closes = h2_active
+            || matches!(
+                phase,
+                Phase::RecvRequest
+                    | Phase::SendHeaders
+                    | Phase::SendBody
+                    | Phase::DrainSend
+                    | Phase::FetchContent
+                    | Phase::CacheStream
+                    | Phase::WsHandshake
+                    | Phase::WsClose
+                    | Phase::AwaitFsStat
+                    | Phase::FsList
+                    | Phase::ProxyConnect
+                    | Phase::ProxyWaitConnect
+                    | Phase::ProxySendRequest
+                    | Phase::ProxyRelayBody
+            );
+        if closes {
+            if cur_fs_file(s) >= 0 {
+                ((*s.syscalls).provider_call)(
+                    cur_fs_file(s),
+                    super::super::abi::registry::fs::CLOSE, // FS_CLOSE
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                );
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.phase = Phase::CloseConn;
+                    cur.fs_file = -1;
                 }
             }
-            _ => {}
+            if let Some(cur) = cur_slot_mut(s) {
+                cur.phase = Phase::CloseConn;
+            }
         }
     }
 
@@ -741,7 +746,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
     }
 
     match cur_phase(s) {
-        Phase::Init | Phase::Binding => {
+        Phase::Init => {
             if s.net_out_chan < 0 {
                 return StepReturn::Continue;
             }
@@ -1569,12 +1574,12 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     fs_path[..n].copy_from_slice(&route.fs_path[..n]);
 
                     let sys = &*s.syscalls;
-                    // FS_OPEN(-1, path, len) → fd or negative errno.
+                    // FS_OPEN(-1, path, len) → file or negative answer.
                     // Dispatched through the kernel's FS_VTABLE to
                     // whichever module registered as the FS provider
                     // (fat32 on bare-metal, linux_fs_dispatch on host,
                     // browser-fetch on wasm).
-                    let fd = (sys.provider_call)(
+                    let file = (sys.provider_call)(
                         -1,
                         super::super::abi::registry::fs::OPEN, // FS_OPEN
                         fs_path.as_mut_ptr(),
@@ -1584,10 +1589,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     );
                     // Not opened yet (mount not up, entry not cached) is not
                     // a missing file: re-ask on a later step.
-                    if fs_pending(fd) {
+                    if fs_pending(file) {
                         return fs_dispatch_wait(s);
                     }
-                    if fd < 0 {
+                    if file < 0 {
                         build_error(s, b"404 Not Found", b"Not Found\n");
                         if let Some(cur) = cur_slot_mut(s) {
                             cur.phase = Phase::DrainSend;
@@ -1598,7 +1603,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     // response-line decision happens in
                     // `Phase::AwaitFsStat` once the outcome is known.
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.fs_fd = fd;
+                        cur.fs_file = file;
                     }
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.fs_sent = 0;
@@ -1713,7 +1718,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     //
                     // The dispatch into the file-serve path falls
                     // through to the HANDLER_FS_FILE Phase::AwaitFsStat
-                    // machinery below by setting `cur.fs_fd` after
+                    // machinery below by setting `cur.fs_file` after
                     // FS_OPEN-ing the composed path and transitioning
                     // straight to AwaitFsStat — no code duplication.
                     let route = &*s.server.routes.as_ptr().add(cur_matched_route(s) as usize);
@@ -1765,7 +1770,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         };
 
                         let sys = &*s.syscalls;
-                        let fd = (sys.provider_call)(
+                        let file = (sys.provider_call)(
                             -1,
                             super::super::abi::registry::fs::OPEN, // FS_OPEN
                             composed.as_mut_ptr(),
@@ -1773,10 +1778,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             core::ptr::null_mut(),
                             0,
                         );
-                        if fs_pending(fd) {
+                        if fs_pending(file) {
                             return fs_dispatch_wait(s);
                         }
-                        if fd < 0 {
+                        if file < 0 {
                             build_error(s, b"404 Not Found", b"Not Found\n");
                             if let Some(cur) = cur_slot_mut(s) {
                                 cur.phase = Phase::DrainSend;
@@ -1784,7 +1789,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             return StepReturn::Continue;
                         }
                         if let Some(cur) = cur_slot_mut(s) {
-                            cur.fs_fd = fd;
+                            cur.fs_file = file;
                             cur.fs_sent = 0;
                             cur.fs_total = 0;
                             cur.fs_stat_ticks = 0;
@@ -1810,7 +1815,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     fs_path[..n].copy_from_slice(&route.fs_path[..n]);
 
                     let sys = &*s.syscalls;
-                    let dir_fd = (sys.provider_call)(
+                    let dir_file = (sys.provider_call)(
                         -1,
                         super::super::abi::registry::fs::OPENDIR,
                         fs_path.as_mut_ptr(),
@@ -1818,10 +1823,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         core::ptr::null_mut(),
                         0,
                     );
-                    if fs_pending(dir_fd) {
+                    if fs_pending(dir_file) {
                         return fs_dispatch_wait(s);
                     }
-                    if dir_fd < 0 {
+                    if dir_file < 0 {
                         build_error(s, b"404 Not Found", b"Directory not found\n");
                         if let Some(cur) = cur_slot_mut(s) {
                             cur.phase = Phase::DrainSend;
@@ -1832,7 +1837,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     // The walk runs in `Phase::FsList`, across as many steps
                     // as the provider needs. The JSON body is built in the
                     // tail of `send_buf` (headers need its length first), and
-                    // the directory handle rides `fs_fd` so every teardown
+                    // the directory handle rides `fs_file` so every teardown
                     // path closes it.
                     let prefix: &[u8] = b"{\"items\":[";
                     let body = cur_send_buf_mut_ptr(s);
@@ -1844,7 +1849,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         );
                     }
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.fs_fd = dir_fd;
+                        cur.fs_file = dir_file;
                         cur.fs_sent = prefix.len() as u32;
                         cur.fs_total = 0;
                         cur.fs_stat_ticks = 0;
@@ -1998,20 +2003,19 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
         Phase::AwaitFsStat => {
             // Poll FS_STAT until the four-state code resolves:
             //   OK     → known length; commit Content-Length.
-            //   ENOSYS → no Content-Length; commit streaming 200 OK.
+            //   UNKNOWN_OP → no Content-Length; commit streaming 200 OK.
             //            `fs_total = u32::MAX` is the streaming
             //            sentinel that `step_send_fs_file` reads to
             //            avoid gating on `fs_sent >= fs_total`.
-            //   ENODEV → fetch failed; commit 502.
-            //   EAGAIN → not decided yet (headers in flight, entry not
+            //   NO_DEVICE → fetch failed; commit 502.
+            //   RETRY → not decided yet (headers in flight, entry not
             //            cached); keep polling up to
             //            `FS_WAIT_TIMEOUT_TICKS`, then 504.
-            const E_NODEV: i32 = -19;
-            const E_NOSYS: i32 = -38;
+            use super::super::abi::kernel_abi::answer;
             let sys = &*s.syscalls;
             let mut stat = [0u8; fs::stat::LEN];
             let st = (sys.provider_call)(
-                cur_fs_fd(s),
+                cur_fs_file(s),
                 super::super::abi::registry::fs::STAT, // FS_STAT
                 stat.as_mut_ptr(),
                 stat.len(),
@@ -2074,9 +2078,9 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 b"application/octet-stream"
             };
 
-            if st == E_NODEV {
+            if st == answer::NO_DEVICE {
                 (sys.provider_call)(
-                    cur_fs_fd(s),
+                    cur_fs_file(s),
                     super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                     core::ptr::null_mut(),
                     0,
@@ -2084,7 +2088,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     0,
                 );
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.fs_fd = -1;
+                    cur.fs_file = -1;
                 }
                 build_error(s, b"502 Bad Gateway", b"Upstream fetch failed\n");
                 if let Some(cur) = cur_slot_mut(s) {
@@ -2134,7 +2138,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     wire::h1::RangeParse::Satisfiable { start, end } => {
                         // Pre-seek so the streamer's first FS_READ hits
                         // the right offset; if the provider can't seek
-                        // (wasm browser-fetch returns ENOSYS), degrade
+                        // (wasm browser-fetch returns UNKNOWN_OP), degrade
                         // to 200 OK on the full body rather than 5xx —
                         // the client falls back to a non-range fetch.
                         //
@@ -2143,7 +2147,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         // then the same SEEK) — never a degrade to 200.
                         let mut seek_arg = fs::seek::encode(u64::from(start));
                         let seek_rc = (sys.provider_call)(
-                            cur_fs_fd(s),
+                            cur_fs_file(s),
                             super::super::abi::registry::fs::SEEK, // FS_SEEK
                             seek_arg.as_mut_ptr(),
                             seek_arg.len(),
@@ -2153,7 +2157,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         if fs_pending(seek_rc) {
                             if fs_wait_expired(s) {
                                 (sys.provider_call)(
-                                    cur_fs_fd(s),
+                                    cur_fs_file(s),
                                     super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                                     core::ptr::null_mut(),
                                     0,
@@ -2161,7 +2165,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                                     0,
                                 );
                                 if let Some(cur) = cur_slot_mut(s) {
-                                    cur.fs_fd = -1;
+                                    cur.fs_file = -1;
                                 }
                                 build_error(
                                     s,
@@ -2183,7 +2187,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         } else {
                             // Re-target the streamer at the range:
                             // `fs_total` becomes the range length, the
-                            // FD's position is at `start`, and the
+                            // file's position is at `start`, and the
                             // existing `fs_sent < fs_total` window stops
                             // at the right byte.
                             if let Some(cur) = cur_slot_mut(s) {
@@ -2198,7 +2202,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                     wire::h1::RangeParse::Unsatisfiable => {
                         (sys.provider_call)(
-                            cur_fs_fd(s),
+                            cur_fs_file(s),
                             super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                             core::ptr::null_mut(),
                             0,
@@ -2206,7 +2210,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             0,
                         );
                         if let Some(cur) = cur_slot_mut(s) {
-                            cur.fs_fd = -1;
+                            cur.fs_file = -1;
                             cur.phase = Phase::DrainSend;
                         }
                         build_error_416(s, size);
@@ -2222,7 +2226,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                 }
             }
-            if st == E_NOSYS {
+            if st == answer::UNKNOWN_OP {
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.fs_total = u32::MAX;
                 }
@@ -2235,7 +2239,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             if fs_pending(st) {
                 if fs_wait_expired(s) {
                     (sys.provider_call)(
-                        cur_fs_fd(s),
+                        cur_fs_file(s),
                         super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                         core::ptr::null_mut(),
                         0,
@@ -2243,7 +2247,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         0,
                     );
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.fs_fd = -1;
+                        cur.fs_file = -1;
                     }
                     build_error(
                         s,
@@ -2259,7 +2263,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             }
             // Unknown FS_STAT error — treat as a fetch failure.
             (sys.provider_call)(
-                cur_fs_fd(s),
+                cur_fs_file(s),
                 super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                 core::ptr::null_mut(),
                 0,
@@ -2267,7 +2271,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 0,
             );
             if let Some(cur) = cur_slot_mut(s) {
-                cur.fs_fd = -1;
+                cur.fs_file = -1;
             }
             build_error(s, b"502 Bad Gateway", b"Upstream fetch failed\n");
             if let Some(cur) = cur_slot_mut(s) {
@@ -2291,15 +2295,15 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 //
                 // Any body-side resource opened during dispatch has to be
                 // released here rather than by the renderer that will now never
-                // run — the fd explicitly, `file_chan` and the cache retain by
+                // run — the file explicitly, `file_chan` and the cache retain by
                 // DrainSend itself.
                 let head_only = cur_slot(s)
                     .map(|c| !wire::method::method_sends_response_body(c.req_method))
                     .unwrap_or(false);
                 if head_only {
-                    if cur_fs_fd(s) >= 0 {
+                    if cur_fs_file(s) >= 0 {
                         ((*s.syscalls).provider_call)(
-                            cur_fs_fd(s),
+                            cur_fs_file(s),
                             super::super::abi::registry::fs::CLOSE, // FS_CLOSE
                             core::ptr::null_mut(),
                             0,
@@ -2307,7 +2311,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             0,
                         );
                         if let Some(cur) = cur_slot_mut(s) {
-                            cur.fs_fd = -1;
+                            cur.fs_file = -1;
                         }
                     }
                     if let Some(cur) = cur_slot_mut(s) {
@@ -2329,15 +2333,15 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         //     already in `send_buf` and has drained;
                         //     close.
                         //   - file-serve (prefix `<route>/<file>`):
-                        //     AwaitFsStat opened a real fd and only
+                        //     AwaitFsStat opened a real file and only
                         //     emitted the status line + headers into
                         //     `send_buf`; the body still needs to be
-                        //     streamed via FS_READ → SendBody. The fd
-                        //     state (`fs_fd >= 0` after AwaitFsStat
+                        //     streamed via FS_READ → SendBody. The file
+                        //     state (`fs_file >= 0` after AwaitFsStat
                         //     committed) is the discriminator.
-                        let has_open_fd = cur_fs_fd(s) >= 0;
+                        let has_open_file = cur_fs_file(s) >= 0;
                         if let Some(cur) = cur_slot_mut(s) {
-                            cur.phase = if has_open_fd {
+                            cur.phase = if has_open_file {
                                 Phase::SendBody
                             } else {
                                 Phase::DrainSend
@@ -2390,10 +2394,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 }
                 HANDLER_FS_LIST => {
                     // Dual-mode FS_LIST in file-serve mode reuses the
-                    // FS_FILE streamer wholesale — same fs_fd / fs_sent
+                    // FS_FILE streamer wholesale — same fs_file / fs_sent
                     // / fs_total state machine, same FS_READ chunked
                     // drain. SendHeaders only forwards us here when
-                    // `cur_fs_fd >= 0` (i.e. AwaitFsStat opened a real
+                    // `cur_fs_file >= 0` (i.e. AwaitFsStat opened a real
                     // file handle), so the FS_LIST listing path
                     // (single-shot send_buf) never reaches SendBody.
                     return step_send_fs_file(s);
@@ -2645,7 +2649,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             }
         }
 
-        Phase::ProxyRelayHeaders | Phase::ProxyRelayBody => {
+        Phase::ProxyRelayBody => {
             proxy_relay_step(s);
         }
 
@@ -3035,23 +3039,13 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             }
         }
 
+        #[cfg(feature = "h3")]
         Phase::H3Tunnel => {
             // Owned by `h3::step_mux`; the h1 machine never steps it. Reached
             // only if a tunnel slot were ever marked ready, which it is not.
             return StepReturn::Continue;
         }
 
-        #[cfg(not(feature = "h2"))]
-        Phase::H2Active => {
-            // Unreachable without h2 (nothing constructs H2Active —
-            // the preface detect is compiled out), but the enum
-            // variant is kept so phase numbering and the phase-walk
-            // arms stay identical across variants. Fail closed.
-            if let Some(cur) = cur_slot_mut(s) {
-                cur.phase = Phase::CloseConn;
-            }
-            return StepReturn::Continue;
-        }
         #[cfg(feature = "h2")]
         Phase::H2Active => {
             let r = super::h2::step(s);

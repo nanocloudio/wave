@@ -133,14 +133,12 @@
 // PIC library code must not panic; surface errors through the ABI.
 #![deny(clippy::unwrap_used)]
 #![allow(
-    dead_code,
     unused_imports,
     reason = "one source serves every `[[variant]]`: the \
               `h1`/`h2`/`h3`/`ws`/`app`/`exchange`/`session`/`fs_root` \
               features each compile a different subset of this module's \
-              submodules and of the shared cores it mounts from \
-              modules/common, so an item or import one variant or the host \
-              harness reaches is unreferenced in another"
+              submodules, so a `use` one variant reaches is unreferenced in \
+              another"
 )]
 
 use core::ffi::c_void;
@@ -188,6 +186,47 @@ pub mod server;
 mod wire;
 #[cfg(feature = "host-test")]
 pub mod wire;
+
+// The HTTP route-key core: what a request's canonical `(host, port, path)`
+// is, and which requests name two authorities at once. Shared with a load
+// balancer through `wave-common`, so a `host` this server refuses as
+// ambiguous is one the balancer refuses too. Not feature-gated: every
+// generation has an authority to check. Mounted public at the root, as every
+// shared core is: the key derivation and digest are the balancer's half, kept
+// live for the lint and left out of the image by the link.
+pub mod route_key {
+    include!("../../common/http_route_key.rs");
+}
+
+// RFC 7541 Appendix B Huffman table + decoder, the shared core HPACK and QPACK
+// both decode with. Gated on h2 OR h3, NOT h2 alone: RFC 9204 §4.1.2 has QPACK
+// reuse this exact table, so an h3-without-h2 variant still needs it. Living
+// inside `hpack` made h3 depend on h2, which defeats the point of the variant
+// split. Mounted public at the root, as every shared core is: the table's
+// self-check is the host vectors' half, kept live for the lint and left out of
+// the image by the link.
+#[cfg(any(feature = "h2", feature = "h3"))]
+pub mod huffman {
+    include!("../../common/huffman_core.rs");
+}
+
+// The HTTP/3 DATAGRAM payload core: the RFC 9297 context-id prefix this
+// server reads and writes, and the bounded capsule envelope. Mounted public at
+// the root, as every shared core is: the envelope is a level-1 capability with
+// its own harness fixture, kept live for the lint and left out of the image by
+// the link.
+#[cfg(feature = "h3")]
+#[path = "../../common/h3_datagram.rs"]
+pub mod h3_datagram;
+
+// The WebSocket admission record layouts, shared with `ws_net`, which is the
+// application side of the same ports. Mounted public at the root, as every
+// shared core is: the halves the server does not speak (the request parse, the
+// decision write, the event parse) are the application's, kept live for the
+// lint and left out of the image by the link.
+pub mod ws_admit {
+    include!("../../common/ws_admit.rs");
+}
 
 use client::ClientState;
 use connection::NET_BUF_SIZE;
@@ -731,7 +770,7 @@ fluxor_rt::module_facts! {
 pub(crate) const BODY_BUDGET_DEFAULT: u32 = (server::DEFAULT_BODY_POOL_SIZE as u32) * 2;
 
 /// Everything the heap cap holds besides the body pool: what construction
-/// allocates ([`arena_construction_reserve`]) and what serving allocates
+/// allocates ([`arena_construction_reserve_for`]) and what serving allocates
 /// ([`arena_runtime_reserve`]). Whatever an instance's cap leaves after this
 /// is its body budget.
 pub(crate) const fn arena_non_body_reserve() -> u32 {
@@ -760,11 +799,6 @@ pub(crate) const fn arena_construction_reserve_for(f: ArenaFeatures) -> u32 {
     retained.saturating_add(2048)
 }
 
-/// [`arena_construction_reserve_for`] for this build.
-pub(crate) const fn arena_construction_reserve() -> u32 {
-    arena_construction_reserve_for(COMPILED_FEATURES)
-}
-
 /// What serving allocates: the connection working set, h2 state, the
 /// application buffer budget and allocator overhead.
 const fn arena_runtime_reserve(f: ArenaFeatures) -> u32 {
@@ -788,19 +822,11 @@ const fn arena_runtime_reserve(f: ArenaFeatures) -> u32 {
 }
 
 #[cfg(feature = "host-test")]
-/// [`arena_construction_reserve`], for tests that hold construction to it.
+/// [`arena_construction_reserve_for`] this build, for tests that hold
+/// construction to it.
 pub fn test_arena_construction_reserve() -> u32 {
-    arena_construction_reserve()
+    arena_construction_reserve_for(COMPILED_FEATURES)
 }
-
-/// PIC module ABI entry: one-time initialisation. No state to bind yet.
-///
-/// # Safety
-/// `_syscalls` is currently unused; the kernel guarantees ABI binding has
-/// completed before this call.
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// PIC module ABI entry: construct module state in `state`.
 ///
@@ -918,6 +944,7 @@ pub unsafe extern "C" fn module_new(
 }
 
 /// Whether the client is driven by the graph's exchange records.
+#[cfg(feature = "h2")]
 #[inline(always)]
 fn client_armed(s: &HttpState) -> bool {
     #[cfg(feature = "exchange")]

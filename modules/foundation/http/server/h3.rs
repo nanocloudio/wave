@@ -66,18 +66,17 @@
 //! `decode_frame` produce / consume the same bytes that go in the
 //! payload of an h3 DATA frame.
 
+use super::super::h3_datagram;
 use super::super::wire::h3::{
     build_h3_frame_header, build_h3_settings_payload, parse_h3_frame, H3Frame,
     H3_FRAME_CANCEL_PUSH, H3_FRAME_DATA, H3_FRAME_GOAWAY, H3_FRAME_HEADERS, H3_FRAME_MAX_PUSH_ID,
-    H3_FRAME_PRIORITY_UPDATE_PUSH, H3_FRAME_PRIORITY_UPDATE_REQUEST, H3_FRAME_SETTINGS,
-    H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_MAX_FIELD_SECTION_SIZE,
+    H3_FRAME_PRIORITY_UPDATE_PUSH, H3_FRAME_PRIORITY_UPDATE_REQUEST, H3_FRAME_PUSH_PROMISE,
+    H3_FRAME_SETTINGS, H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_MAX_FIELD_SECTION_SIZE,
     H3_SETTING_QPACK_BLOCKED_STREAMS, H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_UNI_STREAM_CONTROL,
     H3_UNI_STREAM_PUSH, H3_UNI_STREAM_QPACK_DECODER, H3_UNI_STREAM_QPACK_ENCODER,
 };
 use super::super::wire::qpack;
 use fluxor_rt::StepReturn;
-#[path = "../../../common/h3_datagram.rs"]
-mod h3_datagram;
 
 /// Maximum concurrent h3 request streams, GLOBAL across sessions (the slot
 /// table is module-scope). 16 on aarch64 — two streams per session at the
@@ -96,7 +95,6 @@ pub const MAX_H3_STREAMS: usize = 4;
 pub enum H3StreamState {
     Idle,
     HeadersRecv,
-    BodyRecv,
     /// An application route's request, decoded and waiting for its HEAD to
     /// go out on `request_out`.
     AppPending,
@@ -106,8 +104,6 @@ pub enum H3StreamState {
     /// arriving is read and dropped until the peer ends the stream.
     Discarding,
     HeadersSent,
-    BodySend,
-    Complete,
     Reset,
 }
 
@@ -234,7 +230,6 @@ pub struct H3StreamSlot {
     pub headers_sent: bool,
     pub body_done: bool,
     pub matched_route: i16,
-    pub file_index: i16,
     pub tmpl_pos: usize,
     /// The tunnel's frames cross the `WsFrame` seam (a fan-out route) rather
     /// than being echoed here. See `ws_stream_in`.
@@ -313,7 +308,6 @@ impl H3StreamSlot {
             headers_sent: false,
             body_done: false,
             matched_route: -1,
-            file_index: -1,
             tmpl_pos: 0,
             ws_fan_out: false,
             conn_slot: -1,
@@ -958,8 +952,10 @@ fn control_frame(sess: &mut H3Session, ftype: u64, payload: &[u8]) -> Option<u64
             }
             None
         }
-        H3_FRAME_DATA | H3_FRAME_HEADERS => {
-            // §7.1: request frames are illegal on the control stream.
+        H3_FRAME_DATA | H3_FRAME_HEADERS | H3_FRAME_PUSH_PROMISE => {
+            // §7.1: request frames are illegal on the control stream, and
+            // §7.2.5 makes a PUSH_PROMISE there the same error. It is not an
+            // unknown type to skip.
             Some(H3_FRAME_UNEXPECTED)
         }
         // Unknown and greased frame types are ignored (§9). The parse
@@ -1149,7 +1145,7 @@ pub const H3_MAX_PATH: usize = 200;
 /// prefix. The route-key ceiling where the h3 tables are sized for it, and
 /// the h1 dynamic-route host width elsewhere, where h3 is structurally idle.
 #[cfg(target_arch = "aarch64")]
-pub const H3_MAX_AUTHORITY: usize = super::super::wire::route_key::MAX_ROUTE_HOST;
+pub const H3_MAX_AUTHORITY: usize = super::super::route_key::MAX_ROUTE_HOST;
 #[cfg(not(target_arch = "aarch64"))]
 pub const H3_MAX_AUTHORITY: usize = 64;
 
@@ -1178,7 +1174,6 @@ const H3_FIELD_SCRATCH: usize = H3_MAX_PATH + 64;
 // did not happen.
 
 pub const H3_NO_ERROR: u64 = 0x0100;
-pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101;
 pub const H3_INTERNAL_ERROR: u64 = 0x0102;
 pub const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
 pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
@@ -1190,10 +1185,7 @@ pub const H3_SETTINGS_ERROR: u64 = 0x0109;
 pub const H3_MISSING_SETTINGS: u64 = 0x010A;
 pub const H3_REQUEST_REJECTED: u64 = 0x010B;
 pub const H3_REQUEST_CANCELLED: u64 = 0x010C;
-pub const H3_REQUEST_INCOMPLETE: u64 = 0x010D;
 pub const H3_MESSAGE_ERROR: u64 = 0x010E;
-pub const H3_CONNECT_ERROR: u64 = 0x010F;
-pub const H3_VERSION_FALLBACK: u64 = 0x0110;
 pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
 pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
 pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
@@ -1448,11 +1440,7 @@ pub fn decode_request_headers(
             // names two origins; forwarding one of them routes the request
             // somewhere the client did not ask for. h3 is always https.
             if seen_authority && name == b"host" {
-                if !super::super::wire::route_key::authority_agrees(
-                    out.authority_bytes(),
-                    value,
-                    443,
-                ) {
+                if !super::super::route_key::authority_agrees(out.authority_bytes(), value, 443) {
                     out.host_refused = true;
                     return Err(H3Error::MessageError);
                 }
@@ -1852,49 +1840,6 @@ pub(crate) unsafe fn dispatch_request_bounded(
 // Request-stream ingest
 // ----------------------------------------------------------------------
 
-/// What a chunk of request-stream bytes produced.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum H3Ingest {
-    /// No complete frame yet — the caller buffers and calls again.
-    NeedMore,
-    /// A complete HEADERS section was decoded into the caller's request.
-    Headers,
-    /// DATA payload, as a `(start, end)` range within the buffer passed in.
-    Data(usize, usize),
-    /// Terminal: the stream must be reset with this error.
-    Error(H3Error),
-}
-
-/// Consume one frame from a request stream.
-///
-/// Returns the outcome and the number of bytes consumed. Frame legality is
-/// RFC 9114 §7.1: a request stream carries DATA, HEADERS and grease types
-/// only — a SETTINGS or GOAWAY arriving here is `H3_FRAME_UNEXPECTED`, not
-/// something to skip quietly, because it means the peer has confused a
-/// request stream with the control stream.
-pub fn ingest_request_frame(buf: &[u8], req: &mut H3Request) -> (H3Ingest, usize) {
-    let Some((frame, consumed)) = parse_h3_frame(buf) else {
-        return (H3Ingest::NeedMore, 0);
-    };
-
-    if !is_request_stream_frame(frame.frame_type) {
-        return (H3Ingest::Error(H3Error::FrameUnexpected), consumed);
-    }
-
-    match frame.frame_type {
-        H3_FRAME_HEADERS => match decode_request_headers(frame.payload, req, &mut []) {
-            Ok(_) => (H3Ingest::Headers, consumed),
-            Err(e) => (H3Ingest::Error(e), consumed),
-        },
-        H3_FRAME_DATA => {
-            let start = consumed - frame.payload.len();
-            (H3Ingest::Data(start, consumed), consumed)
-        }
-        // A grease frame is legal and carries no meaning: skip it.
-        _ => (H3Ingest::NeedMore, consumed),
-    }
-}
-
 /// Identify whether `frame` is a request-stream-legal frame type
 /// (RFC 9114 §7 — only DATA, HEADERS, and reserved-grease types are
 /// allowed on request streams).
@@ -1902,17 +1847,6 @@ pub fn is_request_stream_frame(frame_type: u64) -> bool {
     matches!(frame_type, H3_FRAME_DATA | H3_FRAME_HEADERS) ||
         // Reserved frame types per RFC 9114 §7.2.8 (formula: 0x1f * N + 0x21)
         ((frame_type >= 0x21) && (frame_type - 0x21).is_multiple_of(0x1f))
-}
-
-/// Identify whether `frame` is a control-stream-legal frame type.
-pub fn is_control_stream_frame(frame_type: u64) -> bool {
-    matches!(
-        frame_type,
-        H3_FRAME_SETTINGS
-            | super::super::wire::h3::H3_FRAME_GOAWAY
-            | super::super::wire::h3::H3_FRAME_MAX_PUSH_ID
-            | super::super::wire::h3::H3_FRAME_CANCEL_PUSH
-    )
 }
 
 /// The unidirectional-stream type constants and the `H3State` slot table are
@@ -2734,12 +2668,7 @@ pub(crate) unsafe fn pump_stream_in(
         }
     }
 
-    if !st.slots[idx].have_request
-        || !matches!(
-            st.slots[idx].state,
-            H3StreamState::HeadersRecv | H3StreamState::BodyRecv
-        )
-    {
+    if !st.slots[idx].have_request || !matches!(st.slots[idx].state, H3StreamState::HeadersRecv) {
         return H3StreamOutcome::Buffered;
     }
     dispatch_stream(st, s, idx)
@@ -3632,10 +3561,8 @@ pub(crate) unsafe fn pump_mux_frame(
             }) {
                 let sl = &mut st.slots[i];
                 sl.peer_fin = true;
-                let idle = matches!(
-                    sl.state,
-                    H3StreamState::HeadersRecv | H3StreamState::BodyRecv
-                ) && !sl.have_request
+                let idle = sl.state == H3StreamState::HeadersRecv
+                    && !sl.have_request
                     && sl.pending_out() == 0
                     && sl.ack_owed == 0;
                 if idle {
@@ -3769,10 +3696,7 @@ pub(crate) unsafe fn retry_gated_streams(
         let ready = st.slots[k].allocated
             && (st.slots[k].recv_hdr_len > 0 || st.slots[k].have_request)
             && st.slots[k].pending_out() == 0
-            && matches!(
-                st.slots[k].state,
-                H3StreamState::HeadersRecv | H3StreamState::BodyRecv
-            )
+            && st.slots[k].state == H3StreamState::HeadersRecv
             && !st.slots[k].ws_active
             && match session_slot(st, st.slots[k].session_id) {
                 Some(si) => !st.sessions[si].responses_gated(),
@@ -3981,7 +3905,7 @@ fn session_next_out(st: &H3State, out: &mut [u8]) -> Option<(usize, H3Commit)> {
             out[FRAME_HDR + 4] = mux::STATUS_OK;
             // H3_REQUEST_REJECTED (RFC 9114 §8.1): the peer may retry
             // elsewhere; nothing it sent was processed.
-            out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&0x10Bu64.to_le_bytes());
+            out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&H3_REQUEST_REJECTED.to_le_bytes());
             return Some((FRAME_HDR + plen, H3Commit::RefusedCloseSent));
         }
     }

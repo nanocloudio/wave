@@ -34,12 +34,6 @@
 //!         `access_key`, `secret`, `region`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -75,14 +69,6 @@ use abi::contracts::net::net_proto::{
 
 /// The port a dial takes when `authority` names none.
 const DEFAULT_PORT: u16 = 80;
-
-/// Construction refused: `authority` is absent, over [`NAME_BUF`] bytes, or
-/// not `host[:port]`. The connector has one endpoint and signs requests
-/// against it, so an instance that cannot name it is refused rather than
-/// left to sign for nowhere.
-const E_BAD_AUTHORITY: i32 = -22;
-/// Construction refused: a credential parameter past its buffer.
-const E_BAD_PARAM: i32 = -22;
 
 /// One transport frame, read or written: the largest `net_in` accepts.
 const NET_BUF: usize = NET_IN_ACCEPTS_RECORD;
@@ -406,13 +392,12 @@ fluxor_rt::module_facts! {
     records: [in 0 NET_IN_ACCEPTS_RECORD = 2048, out 0 NET_OUT_MAX_RECORD = 1600],
 }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never drains and steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
-pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     if state.is_null() {
         return -1;
     }
@@ -423,9 +408,13 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
     0
 }
 
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -496,14 +485,14 @@ pub extern "C" fn module_new(
             let m = b"[s3] authority must be host[:port], at most 128 bytes";
             // SAFETY: logging a static message through the syscall table.
             unsafe { dev_log(sys, 2, m.as_ptr(), m.len()) };
-            return E_BAD_AUTHORITY;
+            return answer::INVALID;
         }
     }
     if s.credential_over != 0 {
         let m = b"[s3] access_key, secret and region are each at most 128 bytes";
         // SAFETY: logging a static message through the syscall table.
         unsafe { dev_log(sys, 2, m.as_ptr(), m.len()) };
-        return E_BAD_PARAM;
+        return answer::INVALID;
     }
     if s.region_len == 0 {
         s.region[..9].copy_from_slice(b"us-east-1");
@@ -1781,9 +1770,12 @@ fn emit_status(s: &S3State, text: &[u8]) {
     }
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
         return StepReturn::error(-1);
     }

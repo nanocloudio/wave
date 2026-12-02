@@ -21,12 +21,6 @@
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![deny(clippy::unwrap_used)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -56,7 +50,7 @@ use abi::contracts::mesh::capability as cap;
 use abi::contracts::storage::handle::STORAGE_KEY_MAX;
 use abi::contracts::storage::object as obj;
 use abi::fence::{trailer, Fence, WIRE_MAX_LEN};
-use abi::kernel_abi::errno;
+use abi::kernel_abi::answer;
 
 // ── Ceilings ──────────────────────────────────────────────────────────────
 
@@ -80,7 +74,7 @@ pub const CREDS_FILE_MAX: usize = 16 * 1024;
 /// in flight between the client and the provider for one upload.
 pub const BODY_WINDOW: u32 = 64 * 1024;
 /// Body bytes a streamed put holds while the provider pushes back
-/// (`PUT_STREAMED_WRITE` answering `EAGAIN`). Credit is withheld while any
+/// (`PUT_STREAMED_WRITE` answering `RETRY`). Credit is withheld while any
 /// wait, so what arrives meanwhile is at most the credit already out: one
 /// window. The HEAD's inline body spends no credit and arrives before any
 /// is granted, so it fits the same room.
@@ -286,7 +280,7 @@ struct Exchange {
     stash_off: u32,
     stash_len: u32,
     /// Length of the chunk at the stash's front that the provider answered
-    /// `EAGAIN` to: sent again as the same chunk. 0 when none was refused.
+    /// `RETRY` to: sent again as the same chunk. 0 when none was refused.
     stash_retry: u32,
     /// The step (`State::steps`) the provider last refused that chunk in:
     /// it is not asked again within it.
@@ -451,7 +445,7 @@ struct State {
     max_object: u64,
     part_min: u64,
     // Loading.
-    fd: i32,
+    creds_file: i32,
     /// One byte past the ceiling, so a file that fills it exactly is told
     /// apart from one that runs past it.
     file: [u8; CREDS_FILE_MAX + 1],
@@ -482,7 +476,7 @@ struct State {
     reap_len: usize,
     /// Where the walk of the first queued upload's parts resumes: the cursor
     /// the last page returned, empty at the start of a walk. A `LIST` that
-    /// answers `EAGAIN` leaves it as it was, and is asked again from it.
+    /// answers `RETRY` leaves it as it was, and is asked again from it.
     reap_cursor: [u8; NAME_MAX],
     reap_cursor_len: usize,
     /// The walk under way deleted a part, so it ends with another walk from
@@ -627,16 +621,17 @@ const fn arena_bytes() -> usize {
     need + need / 4
 }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// Construction is refused when a parameter is malformed: no credentials
 /// path, roots that do not parse, an object ceiling past 5 TiB. A server that
 /// could not enforce authority must not start rather than start open.
+///
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     _in_chan: i32,
     _out_chan: i32,
     _ctrl_chan: i32,
@@ -661,7 +656,7 @@ pub extern "C" fn module_new(
     s.response_out = unsafe { dev_channel_port(sys, 1, 0) };
     s.max_object = 5120 << 20;
     s.part_min = 5120 << 10;
-    s.fd = -1;
+    s.creds_file = -1;
     s.creds = [CRED_EMPTY; MAX_CREDENTIALS];
     s.uploads = [UPLOAD_EMPTY; MAX_UPLOADS];
     for e in s.ex.iter_mut() {
@@ -719,9 +714,12 @@ pub extern "C" fn module_new(
     0
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
         return StepReturn::error(-1);
     }
@@ -815,8 +813,8 @@ impl cap::CapCrypto for Crypto {
 /// Read the credentials file through the `fs` contract.
 unsafe fn load(s: &mut State) {
     use abi::contracts::storage::fs;
-    if s.fd < 0 {
-        let fd = call(
+    if s.creds_file < 0 {
+        let creds_file = call(
             s.syscalls,
             -1,
             fs::OPEN,
@@ -824,27 +822,33 @@ unsafe fn load(s: &mut State) {
             s.creds_path_len,
         );
         // Mount not up or the entry not cached yet: not an absent file.
-        if fd == errno::EAGAIN {
+        if creds_file == answer::RETRY {
             return;
         }
-        if fd < 0 {
+        if creds_file < 0 {
             log(s, b"[s3_serve] credentials file cannot be opened");
             s.boot = Boot::Failed;
             return;
         }
-        s.fd = fd;
+        s.creds_file = creds_file;
     }
     let room = CREDS_FILE_MAX + 1 - s.file_len;
     if s.file_len > CREDS_FILE_MAX {
         log(s, b"[s3_serve] credentials file is past its ceiling");
-        call(s.syscalls, s.fd, fs::CLOSE, core::ptr::null_mut(), 0);
-        s.fd = -1;
+        call(
+            s.syscalls,
+            s.creds_file,
+            fs::CLOSE,
+            core::ptr::null_mut(),
+            0,
+        );
+        s.creds_file = -1;
         s.boot = Boot::Failed;
         return;
     }
     let n = call_data(
         s.syscalls,
-        s.fd,
+        s.creds_file,
         fs::READ,
         core::ptr::null_mut(),
         0,
@@ -853,13 +857,19 @@ unsafe fn load(s: &mut State) {
     );
     // Not cached yet: nothing moved, the offset is where it was. Re-ask on
     // a later step. A short count is not the end of the file; only 0 is.
-    if n == errno::EAGAIN {
+    if n == answer::RETRY {
         return;
     }
     if n < 0 {
         log(s, b"[s3_serve] credentials file cannot be read");
-        call(s.syscalls, s.fd, fs::CLOSE, core::ptr::null_mut(), 0);
-        s.fd = -1;
+        call(
+            s.syscalls,
+            s.creds_file,
+            fs::CLOSE,
+            core::ptr::null_mut(),
+            0,
+        );
+        s.creds_file = -1;
         s.boot = Boot::Failed;
         return;
     }
@@ -867,8 +877,14 @@ unsafe fn load(s: &mut State) {
         s.file_len += n as usize;
         return;
     }
-    call(s.syscalls, s.fd, fs::CLOSE, core::ptr::null_mut(), 0);
-    s.fd = -1;
+    call(
+        s.syscalls,
+        s.creds_file,
+        fs::CLOSE,
+        core::ptr::null_mut(),
+        0,
+    );
+    s.creds_file = -1;
     if !parse_creds(s) {
         s.boot = Boot::Failed;
         return;
@@ -965,7 +981,7 @@ unsafe fn verify(s: &mut State) {
 }
 
 /// Present each chain to the provider; its grant is what every operation for
-/// that key runs under. A provider that keeps no authority (`ENOSYS`) is
+/// that key runs under. A provider that keeps no authority (`UNKNOWN_OP`) is
 /// refused: the scope would be enforced by nothing.
 unsafe fn present(s: &mut State) {
     while s.present_at < s.cred_count {
@@ -1009,11 +1025,11 @@ unsafe fn present(s: &mut State) {
             c.chain.as_mut_ptr(),
             chain_len,
         );
-        if rc == errno::EAGAIN {
+        if rc == answer::RETRY {
             return;
         }
         if rc < 0 {
-            if rc == errno::ENOSYS {
+            if rc == answer::UNKNOWN_OP {
                 log(
                     s,
                     b"[s3_serve] the storage provider keeps no authority; refusing to serve",
@@ -1062,7 +1078,7 @@ unsafe fn reclaim(s: &mut State) {
             LIST_PAGE_BUF,
         );
         let Ok((page_len, _)) = page else {
-            if page == Err(errno::EAGAIN) {
+            if page == Err(answer::RETRY) {
                 return;
             }
             // A bucket the grant cannot list has nothing of ours to reclaim.
@@ -1146,7 +1162,7 @@ fn encode_put_open(
 /// per request; refusing here states it once.
 ///
 /// The probe opens and aborts, so it stages nothing and commits nothing. Only
-/// `ENOSYS` is fatal: any other refusal is the provider exercising a judgement
+/// `UNKNOWN_OP` is fatal: any other refusal is the provider exercising a judgement
 /// about this key, which is proof enough that it implements the operation.
 unsafe fn probe(s: &mut State) {
     let c = &s.creds[0];
@@ -1176,10 +1192,10 @@ unsafe fn probe(s: &mut State) {
         arg.as_mut_ptr(),
         p,
     );
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         return;
     }
-    if h == errno::ENOSYS {
+    if h == answer::UNKNOWN_OP {
         log(
             s,
             b"[s3_serve] the storage provider cannot take a streamed write; refusing to serve",
@@ -1213,7 +1229,7 @@ fn s3_join_bytes(out: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
     Some(n)
 }
 
-/// One `LIST` page into `s.page`: `(length, fence)` or an errno.
+/// One `LIST` page into `s.page`: `(length, fence)` or an answer.
 unsafe fn list_page(
     s: &mut State,
     grant: i32,
@@ -1229,7 +1245,7 @@ unsafe fn list_page(
     };
     let mut arg = [0u8; obj::list::arg_len(NAME_MAX, NAME_MAX)];
     let Some(n) = obj::list::encode_request(&mut arg, &req) else {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     };
     let rc = call_data(
         s.syscalls,
@@ -2130,7 +2146,7 @@ unsafe fn begin_put(s: &mut State, i: usize, headers: &[u8], part: bool) -> Resu
         arg.as_mut_ptr(),
         p,
     );
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         // Not now, nothing opened: asked again on a later step. No credit
         // goes out until it opens, so only the inline body can arrive.
         s.ex[i].phase = Phase::PutOpen;
@@ -2154,7 +2170,7 @@ unsafe fn put_open(s: &mut State, i: usize) -> bool {
         e.arg.as_mut_ptr(),
         e.arg_len,
     );
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         return false;
     }
     if h < 0 {
@@ -2194,7 +2210,7 @@ struct PutSink {
 
 /// Hand one piece of body to the provider, or keep it in order.
 ///
-/// `PUT_STREAMED_WRITE` is all or nothing: 0 took the whole piece, `EAGAIN`
+/// `PUT_STREAMED_WRITE` is all or nothing: 0 took the whole piece, `RETRY`
 /// took none of it. A refused piece is kept whole and is the first thing
 /// sent again, on a later step: never within this one, where the provider
 /// has had no chance to make room.
@@ -2217,7 +2233,7 @@ unsafe fn put_piece(k: &mut PutSink, d: &[u8]) {
         if rc == 0 {
             return;
         }
-        if rc != errno::EAGAIN {
+        if rc != answer::RETRY {
             k.bad = Some(s3_errno(rc, false));
             return;
         }
@@ -2279,7 +2295,7 @@ unsafe fn put_drain(s: &mut State, i: usize) -> bool {
             e.stash.add(e.stash_off as usize),
             n,
         );
-        if rc == errno::EAGAIN {
+        if rc == answer::RETRY {
             // The same chunk goes again on a later step.
             e.stash_retry = n as u32;
             e.refused_at = steps;
@@ -2425,9 +2441,9 @@ unsafe fn put_commit(s: &mut State, i: usize) -> bool {
         e.arg.as_mut_ptr(),
         e.arg_len,
     )) {
-        // The store takes one write at a time and refuses another (`EBUSY`)
+        // The store takes one write at a time and refuses another (`BUSY`)
         // meanwhile: nothing was taken, and the same request goes again.
-        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(errno::EBUSY) => false,
+        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(answer::BUSY) => false,
         obj::WriteAnswer::Decided(0) => {
             let e = &mut s.ex[i];
             keep_fence(&mut e.fence, &e.arg[..e.arg_len]);
@@ -2461,7 +2477,7 @@ unsafe fn put_commit(s: &mut State, i: usize) -> bool {
 /// The committed object's entity tag, for the answer.
 unsafe fn put_head(s: &mut State, i: usize) -> bool {
     match head_object(s, i) {
-        Err(errno::EAGAIN) => false,
+        Err(answer::RETRY) => false,
         Err(err) => {
             fail(s, i, s3_errno(err, false));
             true
@@ -2520,7 +2536,7 @@ unsafe fn head_object(s: &mut State, i: usize) -> Result<(), i32> {
     // what its answer names.
     let mut arg = [0u8; obj::head::ARG_LEN];
     let Some(p) = obj::head::encode_request(&mut arg, &e.name[..e.name_len]) else {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     };
     let rc = call(s.syscalls, grant, obj::HEAD, arg.as_mut_ptr(), p);
     if rc < 0 {
@@ -2528,13 +2544,13 @@ unsafe fn head_object(s: &mut State, i: usize) -> Result<(), i32> {
     }
     let Some((h, _ct, etag, _kept)) = arg.get(..rc as usize).and_then(obj::range::decode_head)
     else {
-        return Err(errno::ERROR);
+        return Err(answer::FAILED);
     };
     let e = &mut s.ex[i];
     e.size = h.size;
     e.mtime = h.mtime;
     if etag.len() > ETAG_MAX {
-        return Err(errno::ERROR);
+        return Err(answer::FAILED);
     }
     e.etag_len = etag.len();
     e.etag[..e.etag_len].copy_from_slice(etag);
@@ -2550,7 +2566,7 @@ const READ_RANGE_MAX: usize = 64;
 const READ_COND_MAX: usize = 200;
 
 /// The read conditions a GET or HEAD carries, kept in the exchange's `arg`
-/// while the provider may answer `EAGAIN`:
+/// while the provider may answer `RETRY`:
 /// `[range_len u8][range][if_match_len u8][if_match][if_none_len u8][if_none]`,
 /// each length `0xFF` when the header is absent.
 unsafe fn begin_read(s: &mut State, i: usize, headers: &[u8]) -> Result<(), S3Err> {
@@ -2625,11 +2641,11 @@ fn etag_matches(v: &[u8], etag: &[u8]) -> bool {
 }
 
 /// The object's metadata, then the conditions and range it is read under.
-/// Asked again while the provider answers `EAGAIN`.
+/// Asked again while the provider answers `RETRY`.
 unsafe fn read_head(s: &mut State, i: usize) -> bool {
     match head_object(s, i) {
         Ok(()) => {}
-        Err(errno::EAGAIN) => return false,
+        Err(answer::RETRY) => return false,
         Err(rc) => {
             fail(s, i, s3_errno(rc, false));
             return true;
@@ -2671,11 +2687,11 @@ unsafe fn read_head(s: &mut State, i: usize) -> bool {
 }
 
 /// Open the object for ranged reads, then answer the head. Asked again
-/// while the provider answers `EAGAIN`.
+/// while the provider answers `RETRY`.
 unsafe fn read_open(s: &mut State, i: usize) -> bool {
     let grant = s.creds[s.ex[i].cred as usize].grant;
     let h = open_object(s, i, grant);
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         return false;
     }
     if h < 0 {
@@ -2689,12 +2705,12 @@ unsafe fn read_open(s: &mut State, i: usize) -> bool {
 }
 
 /// `GET` the exchange's object `name` for ranged reads: the handle, or an
-/// errno.
+/// answer.
 unsafe fn open_object(s: &mut State, i: usize, grant: i32) -> i32 {
     let e = &s.ex[i];
     let mut arg = [0u8; obj::key::ARG_MAX];
     let Some(n) = obj::key::encode(&mut arg, &e.name[..e.name_len]) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     call(s.syscalls, grant, obj::GET, arg.as_mut_ptr(), n)
 }
@@ -2768,7 +2784,7 @@ unsafe fn get_body(s: &mut State, i: usize) -> bool {
             out.as_mut_ptr().add(data_at + got),
             n - got,
         );
-        if rc == errno::EAGAIN {
+        if rc == answer::RETRY {
             break;
         }
         if rc <= 0 {
@@ -2820,10 +2836,10 @@ unsafe fn delete_step(s: &mut State, i: usize) -> bool {
         s.ex[i].arg.as_mut_ptr(),
         s.ex[i].arg_len,
     )) {
-        // The store takes one write at a time and refuses another (`EBUSY`)
+        // The store takes one write at a time and refuses another (`BUSY`)
         // meanwhile: nothing was taken, and the same request goes again.
-        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(errno::EBUSY) => false,
-        obj::WriteAnswer::Decided(rc) if rc == 0 || rc == errno::ENXIO || rc == errno::ENOENT => {
+        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(answer::BUSY) => false,
+        obj::WriteAnswer::Decided(rc) if rc == 0 || rc == answer::NOT_FOUND => {
             // S3 answers a delete of a missing key as done.
             let e = &mut s.ex[i];
             keep_fence(&mut e.fence, &e.arg[..e.arg_len]);
@@ -2880,12 +2896,12 @@ unsafe fn bucket_probe(s: &mut State, i: usize) -> bool {
     let mut prefix = [0u8; NAME_MAX];
     prefix[..name_len].copy_from_slice(&s.ex[i].name[..name_len]);
     match list_page(s, grant, &prefix[..name_len], &[], 1, LIST_PAGE_BUF) {
-        Err(errno::EAGAIN) => false,
+        Err(answer::RETRY) => false,
         Err(err) => {
             fail(
                 s,
                 i,
-                if err == errno::EACCES {
+                if err == answer::DENIED {
                     S3Err::AccessDenied
                 } else {
                     s3_errno(err, false)
@@ -3015,7 +3031,7 @@ unsafe fn list_step(s: &mut State, i: usize) -> bool {
         LIST_RENDER_CAP,
     );
     let len = match page {
-        Err(errno::EAGAIN) => return false,
+        Err(answer::RETRY) => return false,
         Err(err) => {
             fail(s, i, s3_errno(err, false));
             return true;
@@ -3270,9 +3286,9 @@ unsafe fn upload_create(s: &mut State, i: usize) -> bool {
         e.name.as_mut_ptr(),
         e.name_len,
     )) {
-        // The store takes one write at a time and refuses another (`EBUSY`)
+        // The store takes one write at a time and refuses another (`BUSY`)
         // meanwhile: nothing was taken, and the same request goes again.
-        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(errno::EBUSY) => false,
+        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(answer::BUSY) => false,
         obj::WriteAnswer::Decided(0) => {
             let slot = s.ex[i].upload_slot as usize;
             s.uploads[slot].busy = false;
@@ -3449,7 +3465,7 @@ unsafe fn complete_check(s: &mut State, i: usize) -> bool {
         return true;
     }
     match head_object(s, i) {
-        Err(errno::EAGAIN) => false,
+        Err(answer::RETRY) => false,
         Err(_) => {
             fail(s, i, S3Err::InvalidPart);
             true
@@ -3497,7 +3513,7 @@ unsafe fn complete_open(s: &mut State, i: usize) -> bool {
         arg.as_mut_ptr(),
         p,
     );
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         // Not now, nothing opened: the check stays done, and the open is
         // asked again on a later step.
         return false;
@@ -3565,7 +3581,7 @@ unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
         }
         let grant = s.creds[s.ex[i].cred as usize].grant;
         let h = open_object(s, i, grant);
-        if h == errno::EAGAIN {
+        if h == answer::RETRY {
             return false;
         }
         if h < 0 {
@@ -3587,7 +3603,7 @@ unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
         buf.as_mut_ptr(),
         buf.len(),
     );
-    if n == errno::EAGAIN {
+    if n == answer::RETRY {
         return false;
     }
     if n < 0 {
@@ -3609,7 +3625,7 @@ unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
         buf.as_mut_ptr(),
         n as usize,
     );
-    if rc == errno::EAGAIN {
+    if rc == answer::RETRY {
         // Backpressure: none of the chunk was taken. The offset stays, so a
         // later step reads the same bytes of the part and sends them again.
         return false;
@@ -3665,9 +3681,9 @@ unsafe fn complete_commit(s: &mut State, i: usize) -> bool {
         e.arg.as_mut_ptr(),
         e.arg_len,
     )) {
-        // The store takes one write at a time and refuses another (`EBUSY`)
+        // The store takes one write at a time and refuses another (`BUSY`)
         // meanwhile: nothing was taken, and the same request goes again.
-        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(errno::EBUSY) => false,
+        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(answer::BUSY) => false,
         obj::WriteAnswer::Decided(0) => {
             let e = &mut s.ex[i];
             keep_fence(&mut e.fence, &e.arg[..e.arg_len]);
@@ -3707,10 +3723,10 @@ unsafe fn complete_commit(s: &mut State, i: usize) -> bool {
 }
 
 /// The committed object's ETag for the result. A `HEAD` not answered yet
-/// (`EAGAIN`) holds the result until it is; it never answers an empty tag.
+/// (`RETRY`) holds the result until it is; it never answers an empty tag.
 unsafe fn complete_head(s: &mut State, i: usize) -> bool {
     match head_object(s, i) {
-        Err(errno::EAGAIN) => false,
+        Err(answer::RETRY) => false,
         Err(_) => {
             // The object is committed; a provider that cannot describe it
             // leaves the result without its tag rather than failing it.
@@ -3813,7 +3829,7 @@ unsafe fn sweep(s: &mut State) {
     };
     // The parts under `marker/`, a page per step from the walk's cursor,
     // then the marker. The marker goes only after a whole walk that found no
-    // part: a page not answered yet (`EAGAIN`) decides nothing, so the reap
+    // part: a page not answered yet (`RETRY`) decides nothing, so the reap
     // waits and the page is asked again from the same cursor on a later step.
     let mut prefix = [0u8; NAME_MAX];
     prefix[..ml].copy_from_slice(&marker[..ml]);
@@ -3828,7 +3844,7 @@ unsafe fn sweep(s: &mut State) {
         64,
         LIST_PAGE_BUF,
     );
-    if page == Err(errno::EAGAIN) {
+    if page == Err(answer::RETRY) {
         return;
     }
     if let Ok((len, _)) = page {
@@ -3885,13 +3901,13 @@ unsafe fn sweep(s: &mut State) {
 }
 
 /// A housekeeping delete's answer: false while it is still to be asked
-/// again with the same request — not decided yet, or refused `EBUSY` because
+/// again with the same request — not decided yet, or refused `BUSY` because
 /// the store is deciding another write. Any decision settles it: a key
 /// already gone, or one the grant cannot reach, is not asked again.
 fn delete_settled(a: obj::WriteAnswer) -> bool {
     !matches!(
         a,
-        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(errno::EBUSY)
+        obj::WriteAnswer::Pending | obj::WriteAnswer::Decided(answer::BUSY)
     )
 }
 

@@ -23,19 +23,6 @@
 //!   out[0] `audio_out`  — `AudioEncoded` records, for an audio stream.
 //!   out[1] `video_out`  — `VideoEncoded` records, for a video stream.
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `jitter_core.rs`, `rtp_payload.rs` and \
-              `rtp_wire.rs` from modules/common whole and uses a subset of \
-              each; their other items serve the rtp and rtcp modules and the \
-              host harness"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
@@ -49,7 +36,7 @@ use fluxor_rt::*;
 // vectors (tests/harness/tests/jitter.rs).
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/jitter_core.rs"]
-mod jitter_core;
+pub mod jitter_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/jitter_core.rs"]
 pub mod jitter_core;
@@ -58,7 +45,7 @@ use jitter_core::{JitterBuffer, JitterPacketMeta, JITTER_SLOT_SIZE};
 // RTP payload formats → encoded-media records.
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtp_payload.rs"]
-mod rtp_payload;
+pub mod rtp_payload;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtp_payload.rs"]
 pub mod rtp_payload;
@@ -67,7 +54,7 @@ use rtp_payload::{depacketized_max, Depacketizer, Received};
 // The receive-record seam from `rtp` — one owner for the layout.
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/rtp_wire.rs"]
-mod rtp_wire;
+pub mod rtp_wire;
 #[cfg(feature = "host-test")]
 #[path = "../../common/rtp_wire.rs"]
 pub mod rtp_wire;
@@ -153,13 +140,13 @@ mod params_def {
 
 fluxor_rt::module_facts! { state: JitterState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -197,9 +184,12 @@ pub extern "C" fn module_new(
     }
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
             return StepReturn::error(-1);

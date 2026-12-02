@@ -75,7 +75,7 @@ Each chain is then presented to the provider (`PRESENT`) once, and every
 operation made with that access key runs under the grant the provider answered.
 Whether a key reaches a bucket is the provider's decision on each operation;
 the module keeps no list of what a key may touch. A provider that keeps no
-authority (`PRESENT` answers `ENOSYS`) is refused for the same reason: the
+authority (`PRESENT` answers `UNKNOWN_OP`) is refused for the same reason: the
 scope would be enforced by nothing.
 
 `peer=` binds a key to the mutual-TLS identity `http` reports for the
@@ -175,18 +175,18 @@ S3 errors are XML `<Error>` documents (`Code`, `Message`, `Resource`,
 
 | Provider | S3 | Status |
 |---|---|---|
-| `ENXIO`, `ENOENT` | `NoSuchKey` (`NoSuchUpload` for an upload) | 404 |
-| `EACCES` | `AccessDenied` | 403 |
-| `ERETAINED`: a retention or hold, set through another front to the same store, refuses the overwrite or delete | `AccessDenied` | 403 |
-| `EEXIST`, `EAGAIN` on a write | `PreconditionFailed` | 412 |
-| `EINVAL` | `InvalidArgument` | 400 |
-| `EOVERFLOW` | `KeyTooLongError` | 400 |
-| `ENOSPC` | `InsufficientStorage` | 507 |
-| `ENOMEM`, `EBUSY` | `SlowDown` | 503 |
-| `ENOSYS` | `NotImplemented` | 501 |
+| `NO_UNIT`, `NOT_FOUND` | `NoSuchKey` (`NoSuchUpload` for an upload) | 404 |
+| `DENIED` | `AccessDenied` | 403 |
+| `RETAINED`: a retention or hold, set through another front to the same store, refuses the overwrite or delete | `AccessDenied` | 403 |
+| `EXISTS`, `RETRY` on a write | `PreconditionFailed` | 412 |
+| `INVALID` | `InvalidArgument` | 400 |
+| `OVERFLOW` | `KeyTooLongError` | 400 |
+| `NO_SPACE` | `InsufficientStorage` | 507 |
+| `NO_MEMORY`, `BUSY` | `SlowDown` | 503 |
+| `UNKNOWN_OP` | `NotImplemented` | 501 |
 | anything else | `InternalError` | 500 |
 
-`EINPROGRESS` on a write and `EAGAIN` on a read are not errors: the request is
+`IN_PROGRESS` on a write and `RETRY` on a read are not errors: the request is
 asked again. An error after the response has begun ends it with an abort, which
 `http` turns into a reset or a closed connection; a failed completion, whose
 `200` goes out early, carries its `<Error>` in the body as S3 does.

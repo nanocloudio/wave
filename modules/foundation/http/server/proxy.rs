@@ -15,7 +15,7 @@
 //! and the byte pump.
 
 use super::super::connection;
-use super::super::wire::route_key;
+use super::super::route_key;
 #[cfg(feature = "host-test")]
 use super::find_slot_by_conn_id;
 use super::response::{build_error, put_bytes, put_ipv4_decimal};
@@ -46,7 +46,7 @@ pub(crate) unsafe fn find_slot_by_backend_conn(s: &HttpState, conn: u16) -> Opti
 /// in these phases.
 #[inline(always)]
 pub(crate) fn is_proxy_relay_phase(p: Phase) -> bool {
-    matches!(p, Phase::ProxyRelayHeaders | Phase::ProxyRelayBody)
+    p == Phase::ProxyRelayBody
 }
 
 /// Dial the active slot's selected backend with the same `CMD_CONNECT_TO`

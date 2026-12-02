@@ -70,7 +70,7 @@ trap cleanup EXIT
 # On failure, show the node's own complaints BEFORE the tail: a store that
 # could not be opened is reported once at startup and then never again, while
 # the tail is whatever the last connection did. Answering every object call
-# `ENOSYS` looks like a broken module from the outside, so the line that names
+# `UNKNOWN_OP` looks like a broken module from the outside, so the line that names
 # the real cause must not scroll away.
 # A failure is diagnosed from the graphs' logs, so the run keeps them rather
 # than leaving a tail as the only record: the scratch directory goes at exit,

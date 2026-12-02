@@ -72,6 +72,7 @@ pub fn method_sends_response_body(m: u8) -> bool {
 /// excluded because it is a tunnel request: the server either handles it as an
 /// upgrade (RFC 8441 / 9220 WebSocket) or refuses it, and never resolves it
 /// against the route table's path match.
+#[cfg(feature = "h2")]
 pub fn method_is_dispatchable(m: u8) -> bool {
     m != NONE && m != CONNECT
 }

@@ -16,25 +16,13 @@
 //! behaviour is pinned.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts the shared cores `sip_wire.rs`, `sip_dialog.rs` and \
-              `dg_authority.rs` from modules/common whole and uses a subset of \
-              each; their other items serve their other consumers and the host \
-              harness"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the module ABI entry points take raw state and syscall pointers \
-              whose validity is the runtime's half of the contract, and the \
-              signature is fixed by that contract rather than chosen here"
-)]
 
 use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
+use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
 use fluxor_rt::*;
 
 // Tested logic cores, mounted by `#[path]` so the module and host tests compile
@@ -48,24 +36,24 @@ use fluxor_rt::*;
 // literal: there is no address to write into a header for a name whose
 // resolution lives in the network provider.
 #[path = "../../common/dg_authority.rs"]
-mod dg_authority;
+pub mod dg_authority;
 use dg_authority::DgAuthority;
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/sip_core.rs"]
-mod sip_core;
+pub mod sip_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/sip_core.rs"]
 pub mod sip_core;
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/sip_dialog.rs"]
-mod sip_dialog;
+pub mod sip_dialog;
 #[cfg(feature = "host-test")]
 #[path = "../../common/sip_dialog.rs"]
 pub mod sip_dialog;
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/sip_wire.rs"]
-mod sip_wire;
+pub mod sip_wire;
 #[cfg(feature = "host-test")]
 #[path = "../../common/sip_wire.rs"]
 pub mod sip_wire;
@@ -106,9 +94,8 @@ struct SipModState {
     command_in: i32,   // in[2]: SipCommand records
     event_out: i32,    // out[4]: SipEvent records
 
-    // Datagram endpoint ids (0xFF = unallocated).
-    sip_ep_id: u8,
-    sip_bound: u8,
+    // The SIP datagram endpoint: bind, claim and backoff.
+    sip_ep: DatagramEndpoint,
 
     // Config.
     local_ip: u32,
@@ -199,8 +186,7 @@ impl SipModState {
         self.offer_pending = 0;
         self.event_owed = 0;
         self.event_len = 0;
-        self.sip_ep_id = 0xFF;
-        self.sip_bound = 0;
+        self.sip_ep = DatagramEndpoint::new();
         self.local_ip = 0;
         self.peer_ip = 0;
         self.peer = DgAuthority::empty();
@@ -298,7 +284,7 @@ unsafe fn build_refusal(s: &mut SipModState, code: u16) {
 
 /// Send the staged SIP message to the signalling peer.
 unsafe fn sip_flush(s: &mut SipModState) {
-    if s.sip_tx_pending == 0 || s.sip_tx_len == 0 || s.sip_net_out < 0 || s.sip_ep_id == 0xFF {
+    if s.sip_tx_pending == 0 || s.sip_tx_len == 0 || s.sip_net_out < 0 || !s.sip_ep.is_ready() {
         return;
     }
     let sys = &*s.syscalls;
@@ -311,7 +297,7 @@ unsafe fn sip_flush(s: &mut SipModState) {
     *b = DG_CMD_SEND_TO;
     *b.add(1) = (frame_payload & 0xFF) as u8;
     *b.add(2) = ((frame_payload >> 8) & 0xFF) as u8;
-    *b.add(NET_FRAME_HDR) = s.sip_ep_id;
+    *b.add(NET_FRAME_HDR) = s.sip_ep.ep_id();
     *b.add(NET_FRAME_HDR + 1) = DG_AF_INET;
     let ip = s.peer_ip.to_be_bytes();
     *b.add(NET_FRAME_HDR + 2) = ip[0];
@@ -577,9 +563,9 @@ unsafe fn dbg_beat(s: &mut SipModState) {
     line[20..25].copy_from_slice(b" sip=");
     write_hex16(&mut line[25..29], s.dbg_sip);
     line[29..32].copy_from_slice(b" b=");
-    line[32] = b'0' + s.sip_bound;
+    line[32] = b'0' + s.sip_ep.phase as u8;
     line[33..37].copy_from_slice(b" ep=");
-    write_hex16(&mut line[37..41], s.sip_ep_id as u16);
+    write_hex16(&mut line[37..41], s.sip_ep.ep_id() as u16);
     dev_log(sys, 3, line.as_ptr(), 41);
 }
 
@@ -587,24 +573,19 @@ unsafe fn step_sip(s: &mut SipModState) {
     let sys = &*s.syscalls;
     dbg_beat(s);
 
-    // Bind the SIP endpoint once.
-    if s.sip_bound == 0 {
-        if s.sip_net_out < 0 {
-            return;
-        }
-        let port = s.local_sip_port.to_le_bytes();
-        let payload = [port[0], port[1], 0u8];
-        let wrote = net_write_frame(
+    // Bind the SIP endpoint, tagged with this module's requester tag; the
+    // outcome is claimed by that tag and the port, and a refused bind backs
+    // off and is asked again.
+    if !s.sip_ep.is_ready() {
+        let attempts = s.sip_ep.bind_attempts;
+        s.sip_ep.poll_bind(
             sys,
             s.sip_net_out,
-            DG_CMD_BIND,
-            payload.as_ptr(),
-            3,
+            s.local_sip_port,
             s.net_buf.as_mut_ptr(),
             NET_BUF_SIZE,
         );
-        if wrote != 0 {
-            s.sip_bound = 1;
+        if s.sip_ep.bind_attempts != attempts {
             // Bind evidence: the request left this module.
             // Its absence isolates a wiring/backpressure fault before the IP
             // module; the `ep=` line below isolates one after it.
@@ -613,33 +594,32 @@ unsafe fn step_sip(s: &mut SipModState) {
             write_hex16(&mut l[15..19], s.local_sip_port);
             dev_log(sys, 3, l.as_ptr(), 19);
         }
-        return;
-    }
-    if s.sip_ep_id == 0xFF {
-        if s.sip_net_in < 0 {
+        if s.sip_net_in < 0 || !net_in_readable(sys, s.sip_net_in) {
             return;
         }
-        let poll = (sys.channel_poll)(s.sip_net_in, POLL_IN);
-        if poll > 0 && (poll as u32) & POLL_IN != 0 {
-            let (msg_type, plen) =
-                net_read_frame(sys, s.sip_net_in, s.net_buf.as_mut_ptr(), NET_BUF_SIZE);
-            if msg_type == DG_MSG_BOUND {
-                // A fanned provider output delivers every BOUND to every
-                // leg. Claim ONLY the bind we asked for, by port — grabbing
-                // the first BOUND polled claims another module's endpoint
-                // and then filters every later datagram against the wrong
-                // identity (Pi 5 rig, 2026-08-26).
-                let bound = abi::contracts::net::datagram::dg_bound_parts(
-                    core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), plen),
-                );
-                if let Some((ep, _)) = bound.filter(|&(_, port)| port == s.local_sip_port) {
-                    s.sip_ep_id = ep;
+        // A fanned provider output delivers every BOUND and every refusal
+        // to every leg; the endpoint claims only its own bind's.
+        match dg_recv(sys, s.sip_net_in, s.net_buf.as_mut_ptr(), NET_BUF_SIZE) {
+            Some(DgEvent::Bound {
+                ep_id,
+                local_port,
+                requester_tag,
+            }) => {
+                if s.sip_ep.on_bound(ep_id, local_port, requester_tag) {
                     let mut l = [0u8; 18];
                     l[..13].copy_from_slice(b"[sip] sip ep=");
-                    write_hex16(&mut l[13..17], s.sip_ep_id as u16);
+                    write_hex16(&mut l[13..17], s.sip_ep.ep_id() as u16);
                     dev_log(sys, 3, l.as_ptr(), 17);
                 }
             }
+            Some(DgEvent::Err {
+                ep_id,
+                requester_tag,
+                ..
+            }) => {
+                s.sip_ep.on_error(sys, ep_id, requester_tag);
+            }
+            _ => {}
         }
         return;
     }
@@ -723,7 +703,7 @@ unsafe fn step_sip(s: &mut SipModState) {
                 // Filter by endpoint id BEFORE parsing: media bytes are not
                 // SIP, and `dbg_rx` counts signalling-endpoint traffic only,
                 // so the beat's evidence names this endpoint unambiguously.
-                if *s.net_buf.as_ptr().add(NET_FRAME_HDR) == s.sip_ep_id {
+                if s.sip_ep.owns(*s.net_buf.as_ptr().add(NET_FRAME_HDR)) {
                     let data_len = (plen - DG_V4_PREFIX).min(SIP_RX_BUF_SIZE);
                     core::ptr::copy_nonoverlapping(
                         s.net_buf.as_ptr().add(NET_FRAME_HDR + DG_V4_PREFIX),
@@ -861,13 +841,13 @@ mod params_def {
 
 fluxor_rt::module_facts! { state: SipModState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
+/// # Safety
+/// `state` is the loader-owned instance block of `state_size` bytes,
+/// `syscalls` the kernel's syscall table and `params` the config TLV
+/// blob of `params_len` bytes, each valid for the whole call.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     ctrl_chan: i32,
@@ -943,9 +923,12 @@ pub extern "C" fn module_new(
     }
 }
 
+/// # Safety
+/// `state` is the instance block `module_new` initialised; the
+/// scheduler never steps one instance concurrently.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
             return StepReturn::error(-1);

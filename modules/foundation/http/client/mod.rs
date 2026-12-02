@@ -39,7 +39,7 @@ use super::connection::{
 use super::wire;
 use super::HttpState;
 use super::{
-    dev_channel_port, dev_log, dev_requester_tag, net_read_frame, net_write_frame, E_AGAIN,
+    answer, dev_channel_port, dev_log, dev_requester_tag, net_read_frame, net_write_frame,
     NET_FRAME_HDR,
 };
 
@@ -98,15 +98,16 @@ pub(crate) const REQUEST_BODY_SIZE: usize = super::exchange::PAYLOAD_MAX;
 
 pub(crate) const CONNECT_TIMEOUT_MS: u64 = 10_000;
 
-// ── Error codes returned from step ─────────────────────────────────────────
-
-pub(crate) const E_NET_FAILED: i32 = -30;
-pub(crate) const E_CONNECT_FAILED: i32 = -31;
-pub(crate) const E_SEND_FAILED: i32 = -32;
-pub(crate) const E_WRITE_FAILED: i32 = -34;
-/// Construction refused: the `authority` parameter is unusable — not
-/// `host[:port]`, or longer than [`AUTHORITY_MAX`].
-pub(crate) const E_BAD_AUTHORITY: i32 = -22;
+/// The answer a dial's `MSG_ERROR` carries, as the step's answer, passed
+/// through as given: the byte is the network layer's (negative) answer. A
+/// zero byte names none and reads as `FAILED`.
+pub(crate) fn dial_answer(e: i8) -> i32 {
+    if e == 0 {
+        answer::FAILED
+    } else {
+        i32::from(e)
+    }
+}
 
 // ── Why an exchange failed ────────────────────────────────────────────────
 //
@@ -149,6 +150,7 @@ pub(crate) fn generation_for(configured: u8, alpn: &[u8]) -> u8 {
 
 /// The generation this client's next connection is expected to speak: the
 /// one its origin last negotiated, else the configured one.
+#[cfg(feature = "exchange")]
 pub(crate) fn preferred_generation(s: &HttpState) -> u8 {
     match s.client.negotiated {
         0 => s.client.protocol,
@@ -179,7 +181,6 @@ pub(crate) enum Phase {
     Connecting = 1,
     WaitConnect = 2,
     SendRequest = 3,
-    WaitSend = 4,
     RecvHeaders = 5,
     RecvBody = 6,
     Writing = 7,
@@ -410,13 +411,13 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) -> i32 {
             s,
             b"[http] authority is longer than the 128 bytes held for it",
         );
-        return E_BAD_AUTHORITY;
+        return answer::INVALID;
     }
     let n = s.client.authority_len as usize;
     if n > 0 {
         if net_proto::Target::parse(&s.client.authority[..n]).is_none() {
             log(s, b"[http] authority is not host[:port]");
-            return E_BAD_AUTHORITY;
+            return answer::INVALID;
         }
         set_conn_authority(s, n);
     }
@@ -642,6 +643,7 @@ pub(crate) unsafe fn close_parked(s: &mut HttpState) -> bool {
 /// unsolicited frame means — for h1 [`h1::idle`], which knows that data
 /// between exchanges makes a connection unreusable; for h2 the server's
 /// SETTINGS and PING are ordinary, so this must not touch it.
+#[cfg(feature = "exchange")]
 pub(crate) unsafe fn drain_unowned(s: &mut HttpState) {
     if s.client.conn_present != 0 || s.net_in_chan < 0 {
         return;
