@@ -22,7 +22,12 @@
 #   * the header blocks that are refused — a header block decides where the
 #     request head ends and what the origin reads as framing, so one carrying a
 #     blank line, a bare LF, or a field this client frames with is answered 400
-#     before a connection is opened.
+#     before a connection is opened;
+#   * the default port — an OPEN client (`wave_http_exchange_open.yaml`) given
+#     `default_port` dials it for a `host` naming no port and still sends that
+#     `host` as written, so a requester passes a URL's authority verbatim and
+#     an `https://` origin sees `Host: example.com`, not `example.com:443`. A
+#     `host` naming a port is dialled on it and sent with it.
 #
 # Answers are decoded rather than searched. A substring match on the hex would
 # accept a status or a body landing anywhere in the record, including in a
@@ -43,13 +48,17 @@ else
   RUNTIME="$FLUXOR_ROOT/target/aarch64-unknown-linux-gnu/debug/fluxor-linux"
 fi
 
-# Fixed, because the graph names it: `examples/linux/wave_http_exchange.yaml`
-# dials 127.0.0.1 on this port.
+# Fixed, because the graphs name them: `examples/linux/wave_http_exchange.yaml`
+# dials 127.0.0.1 on PORT, and `wave_http_exchange_open.yaml` takes
+# DEFAULT_PORT as its `default_port`.
 PORT=18084
+DEFAULT_PORT=18085
 WORK=""
 ORIGIN=""
+ORIGIN2=""
 cleanup() {
   [ -n "$ORIGIN" ] && kill "$ORIGIN" 2>/dev/null || true
+  [ -n "$ORIGIN2" ] && kill "$ORIGIN2" 2>/dev/null || true
   [ -n "$WORK" ] && rm -rf "$WORK" || true
 }
 trap cleanup EXIT
@@ -236,6 +245,61 @@ refused "a value splitting a line on a bare LF" \
         'X-A: 1\x0aX-B: 2' 13
 refused "a host other than the pinned authority" \
         'Host: elsewhere.example' 14
+
+# ── The default port ──
+#
+# An open client with `default_port` set. The second origin, on DEFAULT_PORT,
+# records to req2.txt, so which origin a request reached is read from which
+# file holds it, not inferred from the answer.
+echo "── building examples/linux/wave_http_exchange_open.yaml ──"
+( cd "$ROOT" && fluxor build examples/linux/wave_http_exchange_open.yaml ) >/dev/null \
+  || fail "fluxor build (open)"
+OUT="$ROOT/target/linux/wave_http_exchange_open"
+[ -s "$OUT/node.img" ] || fail "$OUT/node.img missing or empty"
+
+echo "── starting the second origin on :$DEFAULT_PORT ──"
+python3 "$ROOT/tools/peers/http_origin.py" "$WORK/req2.txt" "$DEFAULT_PORT" >"$WORK/origin2.log" 2>&1 &
+ORIGIN2=$!
+for _ in $(seq 1 40); do ss -ltn 2>/dev/null | grep -q ":$DEFAULT_PORT " && break; sleep 0.25; done
+ss -ltn 2>/dev/null | grep -q ":$DEFAULT_PORT " || fail "origin never bound :$DEFAULT_PORT"
+
+# host_line <file>: the request's one `Host` value, or nothing.
+host_line() {
+  python3 - "$1" <<'INNER'
+import sys
+try:
+    head = open(sys.argv[1], "rb").read()
+except FileNotFoundError:
+    sys.exit(0)
+hosts = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n")[1:]
+         if l.lower().startswith(b"host:")]
+assert len(hosts) == 1, f"host lines {hosts!r}"
+print(hosts[0].decode())
+INNER
+}
+
+# default_case <label> <host> <file it must reach> <file it must not> <xid>
+default_case() {
+  local label="$1" host="$2" want="$3" other="$4" xid="$5"
+  echo "── $label ──"
+  rm -f "$WORK/req2.txt"
+  local rec
+  rec="$(request 1 /port "Host: $host\r\n" '' "$xid")"
+  run_one "$rec" "$label"
+  [ ! -s "$WORK/$other" ] || fail "$label: the request reached the wrong origin ($other)"
+  [ -s "$WORK/$want" ] || fail "$label: no request reached the origin recording $want"
+  local saw
+  saw="$(host_line "$WORK/$want")" || fail "$label: the request head did not parse"
+  [ "$saw" = "$host" ] || fail "$label: origin saw Host '$saw', wanted '$host'"
+  decode_answer "$xid" 200 "assert body == b'echo:/port', f'body {body!r}'" \
+    || fail "$label: the answer did not decode"
+  echo "   ok  dialled the right port and sent Host: $saw"
+}
+
+default_case "a host naming no port: dialled on default_port, sent as written" \
+             "127.0.0.1" req2.txt req.txt 21
+default_case "a host naming a port: dialled on it, sent with it" \
+             "127.0.0.1:$PORT" req.txt req2.txt 22
 
 echo
 echo "PASS: exchange client end to end — request in, request on the wire, answer out."

@@ -106,12 +106,21 @@ another (`platform`), or the composer refuses it. A name longer than 64 bytes
 refuses the module at construction.
 
 `authority` (parameter 112) is the client's one address: `host[:port]` — a
-DNS name, a dotted quad or a bracketed IPv6 literal, port 80 when it names
-none. It is where the client connects (a name goes to the network provider
-as a name, for it to resolve), what a `tls` node in front verifies, and what
-every request carries verbatim as `Host:` / `:authority`. An authority that
-is not `host[:port]` refuses construction. Left empty, the client is OPEN:
-each request's `host` header names the authority it is for (below).
+DNS name, a dotted quad or a bracketed IPv6 literal. It is where the client
+connects (a name goes to the network provider as a name, for it to resolve),
+what a `tls` node in front verifies, and what every request carries verbatim
+as `Host:` / `:authority`. An authority that is not `host[:port]` refuses
+construction. Left empty, the client is OPEN: each request's `host` header
+names the authority it is for (below).
+
+`default_port` (parameter 132, default 80) is the port dialled for an
+authority — the client's own or a request's `host` — that names none. It
+changes only the dial: the authority still goes on the wire as written. A
+client behind `tls` sets it to 443, so a request for `https://example.com/`
+writes `host: example.com`, dials 443, and sends `Host: example.com` — the
+URL's authority with its default port left out, as a browser sends it and
+RFC 9110 §7.2 asks. An authority naming a port (`example.com:8443`) is dialled
+on that port and sent with it. 0 refuses construction.
 
 ## Connection lifetime
 
@@ -370,7 +379,9 @@ full; in short:
   whose `host` header names anything else (compared case-insensitively) is
   answered 400. With `authority` empty the client is OPEN: each request's
   `host` header names the `host[:port]` dialled and sent; a request without one
-  is 400, one past 128 bytes 413.
+  is 400, one past 128 bytes 413. An authority naming no port is dialled on
+  `default_port` and sent as written, so a requester puts the URL's authority
+  in `host` verbatim.
 - **The answer.** A response HEAD with the origin's status verbatim, its
   `content-type` in the content-type field, and its header block without the
   fields that framed it on the wire (`connection`, `keep-alive`,

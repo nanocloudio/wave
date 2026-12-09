@@ -37,8 +37,12 @@
 //! there and carries it as `Host` / `:authority`; a request whose `host`
 //! names anything else is 400. A client with no `authority` is OPEN: each
 //! request's `host` header names the `host[:port]` to dial and to send, and a
-//! request without one is 400. An open client keeps one connection and parks
-//! one more, so alternating between two origins does not redial each time.
+//! request without one is 400. Either way an authority naming no port is
+//! dialled on `default_port` (80 unless set; 443 behind `tls`) and sent as
+//! written, so a requester writes the URL's authority verbatim and the origin
+//! sees the `Host` a browser would send. An open client keeps one connection
+//! and parks one more, so alternating between two origins does not redial
+//! each time.
 //!
 //! # The answer
 //!

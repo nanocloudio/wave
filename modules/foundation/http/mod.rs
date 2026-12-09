@@ -116,7 +116,7 @@
 //! | 109   | client_header_ms | u32 | 15000 | Client: request sent to final response head (0 = off) |
 //! | 110   | client_stall_ms | u32 | 15000 | Client: no byte progress (0 = off)                  |
 //! | 111   | client_total_ms | u32 | 60000 | Client: whole request, connect included (0 = off)   |
-//! | 112   | authority   | str  | (none)  | Client: `host[:port]` — dialled, verified, sent as Host / `:authority`; empty = open |
+//! | 112   | authority   | str  | (none)  | Client: `host[:port]` — dialled (`default_port` when it names none), verified, sent verbatim as Host / `:authority`; empty = open |
 //! | 113   | method      | u8   | 1 (GET) | Client: request verb                                |
 //! | 114   | client_keep_alive | u8 | 0   | Client: reuse one connection across exchanges       |
 //! | 115   | ws_multi_client | u8 | 0     | WebSocket fan-out: addressed clients, no displacement |
@@ -126,6 +126,7 @@
 //! | 119   | sessions_prefix | str | (none) | Session anchor: store prefix whose `active` row picks the worker |
 //! | 130   | table_volume | str | (none) | The store the tables follow: a keyed volume or `platform`; empty, the default |
 //! | 131   | fs_root     | str  | (none)  | Server: serve `<fs_root><path>` for a request no route matches; a directory serves its `index.html` (`full`, `exchange`) |
+//! | 132   | default_port | u16 | 80      | Client: the port dialled for an authority naming none; `Host` stays as written (443 behind `tls`) |
 //! | 120-121 | —         | —    | —       | retired                                             |
 //! | 122-129 | route_N_max_body_kib | u32 | 0 | Route N's request-body ceiling in KiB (0 = 64 KiB); at most 1 TiB |
 
@@ -415,7 +416,7 @@ mod params_def {
 
     // `host[:port]`: where the client connects, what the transport in front
     // verifies, and what goes on the wire as `Host:` / `:authority`, all one
-    // value. Port 80 when it names none. Empty leaves the client OPEN to the
+    // value. `default_port` (132) when it names none. Empty leaves the client OPEN to the
     // authority each request's `host` header names.
     112, authority, str, 0 => |s, d, len| {
         // Held whole or not at all. An over-long one is marked and refused at
@@ -490,6 +491,15 @@ mod params_def {
             #[cfg(not(feature = "fs_root"))]
             let _ = (s, d, len);
         };
+
+    // The port the client dials for an authority — its own `authority`, or
+    // an open client's request `host` — that names none. Only the dial: the
+    // authority still goes on the wire as written, so a client on a TLS leg
+    // set to 443 sends `Host: example.com` for `example.com`, as a browser
+    // does, rather than making the requester write `example.com:443`. 0 is
+    // refused at construction.
+    132, default_port, u16, 80
+        => |s, d, len| { s.client.default_port = p_u16(d, len, 0, 80); };
 
     9, grpc, u8, 0
             => |s, d, len| { s.client.grpc = p_u8(d, len, 0, 0); };

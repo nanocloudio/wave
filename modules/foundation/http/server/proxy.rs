@@ -65,7 +65,14 @@ pub(crate) unsafe fn proxy_dial(s: &mut HttpState) -> bool {
     let sys = &*s.syscalls;
     let chan = s.net_out_chan;
     let tag = dev_requester_tag(sys);
-    connection::dial(sys, chan, s.net_buf.as_mut_ptr(), &authority[..n], tag) == Some(true)
+    connection::dial(
+        sys,
+        chan,
+        s.net_buf.as_mut_ptr(),
+        &authority[..n],
+        connection::DEFAULT_PORT,
+        tag,
+    ) == Some(true)
 }
 
 /// Enter the proxy relay for the active slot against a chosen backend,

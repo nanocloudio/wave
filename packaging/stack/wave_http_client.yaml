@@ -4,6 +4,11 @@
 # and the client dials that one, so the policy over which origins may be
 # reached belongs to whatever writes the records. `net_in` / `net_out` go to
 # the network, or to a `tls` client's cleartext side for an `https://` leg.
+#
+# A record's `host` is the URL's authority verbatim: one naming no port is
+# dialled on `default_port` and sent as written. Set it to 443 on an
+# `https://` leg, so `https://example.com/` is `host: example.com`, dials
+# 443, and reaches the origin as `Host: example.com`.
 stack: wave_http_client
 version: 0.1.0
 
@@ -14,6 +19,12 @@ params:
     min: 0
     max: 1
     description: 0 = HTTP/1.1, 1 = HTTP/2
+  default_port:
+    type: integer
+    default: 80
+    min: 1
+    max: 65535
+    description: Port dialled for a host naming none (443 on an https leg); Host is sent as written
 
 exports:
   request_in: http.request_in
@@ -26,3 +37,4 @@ modules:
     variant: exchange
     mode: 1
     protocol: ${param:protocol}
+    default_port: ${param:default_port}

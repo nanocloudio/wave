@@ -248,6 +248,12 @@ pub(crate) struct ClientState {
     /// connection stale so the next dial goes where that request asked.
     pub(crate) conn_authority: [u8; AUTHORITY_MAX],
     pub(crate) conn_authority_len: u16,
+    /// The port dialled for an authority that names none — 80 unless the
+    /// `default_port` parameter says otherwise (443 on a leg behind `tls`).
+    /// Only the dial reads it: `Host` / `:authority` stay the authority as
+    /// written, so `example.com` on a TLS leg is sent as `example.com`, the
+    /// default port left out as RFC 9110 §7.2 has it.
+    pub(crate) default_port: u16,
     pub(crate) request_invalid: u8,
     pub(crate) keep_alive: u8,
     pub(crate) idle_since_ms: u64,
@@ -377,6 +383,7 @@ pub(crate) unsafe fn init(s: &mut HttpState) {
     s.client.data_in_chan = -1;
     s.client.authority_len = 0;
     s.client.conn_authority_len = 0;
+    s.client.default_port = super::connection::DEFAULT_PORT;
     s.client.conn_stale = 0;
     s.client.parked_present = 0;
     s.client.parked_authority_len = 0;
@@ -411,6 +418,12 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) -> i32 {
             s,
             b"[http] authority is longer than the 128 bytes held for it",
         );
+        return answer::INVALID;
+    }
+    // Port 0 is no port a dial can reach, so a graph naming it fails to load
+    // rather than failing every request whose authority names none.
+    if s.client.default_port == 0 {
+        log(s, b"[http] default_port is 0");
         return answer::INVALID;
     }
     let n = s.client.authority_len as usize;
@@ -466,6 +479,7 @@ pub(crate) unsafe fn dial(s: &mut HttpState) -> Option<bool> {
         chan,
         s.net_buf.as_mut_ptr(),
         &s.client.conn_authority[..n],
+        s.client.default_port,
         tag,
     )
 }

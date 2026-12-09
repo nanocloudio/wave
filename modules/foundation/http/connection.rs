@@ -31,11 +31,13 @@ pub(crate) use net_proto::{
 };
 pub(crate) use stream_trace::MSG_TRACE_CTX as NET_MSG_TRACE_CTX;
 
-/// The port a dial takes when its authority names none.
+/// The port a dial takes when its authority names none and its caller names
+/// no other: the proxy's always, and the client's unless its `default_port`
+/// says otherwise.
 pub(crate) const DEFAULT_PORT: u16 = 80;
 
-/// Open a stream to `authority` (`host[:port]`; [`DEFAULT_PORT`] when it
-/// names none) with one `CMD_CONNECT_TO` on `chan`, tagged `tag`.
+/// Open a stream to `authority` (`host[:port]`; `default_port` when it names
+/// none) with one `CMD_CONNECT_TO` on `chan`, tagged `tag`.
 ///
 /// `Some(true)` when the transport took the frame, `Some(false)` when the
 /// channel refused it — offer it again next step, nothing has been asked of
@@ -51,6 +53,7 @@ pub(crate) unsafe fn dial(
     chan: i32,
     scratch: *mut u8,
     authority: &[u8],
+    default_port: u16,
     tag: net_proto::RequesterTag,
 ) -> Option<bool> {
     let (target, port) = net_proto::Target::parse(authority)?;
@@ -60,7 +63,7 @@ pub(crate) unsafe fn dial(
         &net_proto::ConnectTo {
             sock_type: net_proto::SOCK_TYPE_STREAM,
             flags: 0,
-            port: port.unwrap_or(DEFAULT_PORT),
+            port: port.unwrap_or(default_port),
             target,
             requester_tag: tag,
         },
