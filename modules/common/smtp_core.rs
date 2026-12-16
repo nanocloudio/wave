@@ -206,7 +206,7 @@ fn zero(bytes: &mut [u8]) {
 /// bare-metal PIC link has no symbol for (the same reason `h1` scans by hand).
 /// The explicit scan also runs to the end rather than returning early, so how
 /// long it takes says nothing about where in a password the byte sat.
-fn contains_nul(bytes: &[u8]) -> bool {
+pub fn contains_nul(bytes: &[u8]) -> bool {
     let mut found = false;
     let mut i = 0;
     while i < bytes.len() {

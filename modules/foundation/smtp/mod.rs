@@ -34,9 +34,18 @@
 //! translates acceptance into human delivery or presentation — that meaning
 //! belongs above this module.
 //!
+//! **Accounts.** A submission may name the mail account it is sent from, in a
+//! `mail-account` meta field: the name of an item the graph's `secret`
+//! provider keeps, holding `host`, `username`, `password` and, when it is not
+//! 465, `port`. The module reads the item itself, dials the item's `host` and
+//! no other, and forgets the credentials with the submission. The requester
+//! never handles a password, and no name it can write sends one to a server
+//! the item does not name.
+//!
 //! Ports:  net_in/net_out (transport), status_out (human-readable status),
 //!         request_in (ExchangeRequest), response_out (ExchangeResponse).
-//! Params: `authority` (`host[:port]`, port 25 when it names none), `helo`
+//! Params: `authority` (`host[:port]`, port 25 when it names none; absent in a
+//!         graph whose every submission names an account), `helo`
 //!         (EHLO domain),
 //!         `mail_from`, `rcpt_to`, `body` (message headers+body),
 //!         `auth_user`/`auth_pass` (SASL PLAIN credentials),
@@ -80,9 +89,10 @@ pub mod smtp_core;
 #[path = "../../common/smtp_core.rs"]
 pub mod smtp_core;
 use smtp_core::{
-    smtp_auth_plain, smtp_body_chunk, smtp_body_end, smtp_data, smtp_ehlo, smtp_mail_from,
-    smtp_offers_auth_plain, smtp_on_reply, smtp_phase_code, smtp_quit, smtp_rcpt_to,
-    smtp_reply_accepts, smtp_reply_line, smtp_reply_text, SmtpAuthPlan, SmtpCmd, SmtpPhase,
+    contains_nul, smtp_auth_plain, smtp_body_chunk, smtp_body_end, smtp_data, smtp_ehlo,
+    smtp_mail_from, smtp_offers_auth_plain, smtp_on_reply, smtp_phase_code, smtp_quit,
+    smtp_rcpt_to, smtp_reply_accepts, smtp_reply_line, smtp_reply_text, SmtpAuthPlan, SmtpCmd,
+    SmtpPhase,
 };
 
 #[cfg(not(feature = "host-test"))]
@@ -93,8 +103,9 @@ pub mod smtp_wire;
 pub mod smtp_wire;
 use smtp_wire::{
     smtp_classify_code, smtp_enhanced_status, write_smtp_result, SmtpResultHead, SMTP_OUT_ACCEPTED,
-    SMTP_OUT_AUTH_UNAVAILABLE, SMTP_OUT_CLOSED, SMTP_OUT_CONNECT_FAILED, SMTP_OUT_TIMEOUT,
-    SMTP_RES_HDR,
+    SMTP_OUT_ACCOUNT_ABSENT, SMTP_OUT_ACCOUNT_DENIED, SMTP_OUT_ACCOUNT_UNAVAILABLE,
+    SMTP_OUT_ACCOUNT_UNUSABLE, SMTP_OUT_AUTH_UNAVAILABLE, SMTP_OUT_CLOSED, SMTP_OUT_CONNECT_FAILED,
+    SMTP_OUT_TIMEOUT, SMTP_RES_HDR,
 };
 
 // The exchange records submissions arrive in and are answered with.
@@ -103,6 +114,9 @@ use abi::contracts::exchange::{
     write_response_head, ExchangeId, Record, BODY_MAX, RECORD_MAX,
 };
 use abi::contracts::exchange_http::{self as http, method, status, Http};
+
+// Where an account's server and credentials are kept.
+use abi::contracts::secret;
 
 // The NetProto opcodes and identity accessors come from the owning contract,
 // never redeclared locally, so a change to the wire is a compile error here
@@ -116,6 +130,26 @@ use abi::contracts::net::net_proto::{
 /// The port a dial takes when `authority` names none: SMTP submission's
 /// classic port, the one a relay on a LAN listens on.
 const DEFAULT_PORT: u16 = 25;
+/// The port of an account that names none: submission over implicit TLS
+/// (RFC 8314), the one shape credentials travel in here.
+const ACCOUNT_PORT: u16 = 465;
+
+// An account's fields, in the order they are read.
+fluxor_rt::name_table!(ACCOUNT_FIELDS = [b"host", b"port", b"username", b"password"]);
+/// How many [`ACCOUNT_FIELDS`] there are.
+const ACCOUNT_FIELD_COUNT: u8 = 4;
+
+// The status line of a submission that ended before its dial, from
+// [`SMTP_OUT_AUTH_UNAVAILABLE`] up in outcome order.
+fluxor_rt::name_table!(
+    UNDIALLED_STATUS = [
+        b"smtp: auth unavailable\n",
+        b"smtp: no such account\n",
+        b"smtp: account not allowed\n",
+        b"smtp: account unavailable\n",
+        b"smtp: account unusable\n",
+    ]
+);
 
 const NET_BUF: usize = 2048;
 /// Raw body bytes held between arriving on `request_in` and reaching the wire.
@@ -162,6 +196,8 @@ struct SmtpState {
     /// construction, so a dial never meets an authority it cannot carry.
     authority: [u8; NAME_BUF],
     authority_len: u16,
+    /// An `authority` was given that could not be held whole.
+    authority_over: u8,
     /// The authority's port, or [`DEFAULT_PORT`] when it names none.
     port: u16,
     /// The authority's address when it is a v4 literal, for the result's
@@ -186,6 +222,26 @@ struct SmtpState {
     /// submission someone investigates, proceeding is a password on the wire
     /// nobody notices.
     channel_confidential: u32,
+
+    // ── the account the submission in flight names ────────────────────────
+    /// Its item's name; empty when the submission names none and the params
+    /// say where it goes and as whom.
+    account: [u8; secret::NAME_MAX],
+    account_len: u8,
+    /// How many of [`ACCOUNT_FIELDS`] have been read.
+    account_read: u8,
+    /// What they held. Cleared with the submission.
+    account_host: [u8; net_proto::MAX_NAME_LEN],
+    account_host_len: u8,
+    account_user: [u8; CRED_BUF],
+    account_user_len: u8,
+    account_pass: [u8; CRED_BUF],
+    account_pass_len: u8,
+    /// Where this submission is dialled, for the result: the account's server
+    /// or the params'.
+    dial_port: u16,
+    dial_ip: [u8; 4],
+
     /// Set while draining the EHLO reply, when a line offered `AUTH PLAIN`.
     /// Cleared with the rest of the submission, because it describes the
     /// greeting of one connection and each submission opens its own.
@@ -346,6 +402,7 @@ fluxor_rt::define_params! {
         let room = NAME_BUF - (s.authority_len as usize);
         if len > room {
             s.authority_len = 0;
+            s.authority_over = 1;
         } else {
             let mut i = 0usize;
             while i < len {
@@ -401,8 +458,10 @@ pub unsafe extern "C" fn module_new(
         s.request_in = dev_channel_port(sys, 0, 1);
         s.response_out = dev_channel_port(sys, 1, 2);
         s.authority_len = 0;
+        s.authority_over = 0;
         s.port = 0;
         s.peer_ip = [0u8; 4];
+        clear_account(s);
         s.helo_len = 0;
         s.auth_user_len = 0;
         s.auth_pass_len = 0;
@@ -454,7 +513,14 @@ pub unsafe extern "C" fn module_new(
         // The one address this module has. Refused here rather than at the
         // dial: a submission to nowhere would time out and blame the relay
         // for a fault in the graph.
+        // Absent is not malformed: a graph whose submissions each name an
+        // account has no relay of its own, and one that names neither is
+        // refused as it arrives. A submission described by params names no
+        // account, so it needs one.
+        let described = s.mail_from_len > 0 && s.rcpt_to_len > 0;
+        let absent = s.authority_len == 0 && s.authority_over == 0 && !described;
         match net_proto::Target::parse(&s.authority[..s.authority_len as usize]) {
+            None if absent => {}
             Some((target, port)) => {
                 s.port = port.unwrap_or(DEFAULT_PORT);
                 if let net_proto::Target::V4(a) = target {
@@ -462,9 +528,8 @@ pub unsafe extern "C" fn module_new(
                 }
             }
             None => {
-                // Every path here reads the same from outside — nothing was
-                // stored — so the message names all three rather than
-                // asserting the one that happens to be commonest.
+                // Too long, malformed, or missing from a graph that describes
+                // a submission: the message names the rule they all break.
                 let m = b"[smtp] authority must be host[:port], at most 128 bytes";
                 dev_log(sys, 2, m.as_ptr(), m.len());
                 return answer::INVALID;
@@ -480,7 +545,8 @@ pub unsafe extern "C" fn module_new(
         // had arrived on `request_in` — with nobody to answer, so its outcome
         // is the status line alone. A statically configured graph keeps
         // working and there is only one path through the pump.
-        if s.mail_from_len > 0 && s.rcpt_to_len > 0 {
+        if described {
+            (s.dial_port, s.dial_ip) = (s.port, s.peer_ip);
             s.op_active = 1;
             s.more_body = 0;
         }
@@ -594,8 +660,8 @@ unsafe fn flush_result(s: &mut SmtpState) {
         },
         // The result names the peer as an address: a v4 literal's bytes, or
         // zero when the authority is a name the layout cannot carry.
-        peer_ip: s.peer_ip,
-        peer_port: s.port,
+        peer_ip: s.dial_ip,
+        peer_port: s.dial_port,
         text_len,
     };
     let mut res = [0u8; SMTP_RES_HDR + TEXT_BUF];
@@ -705,12 +771,14 @@ unsafe fn stage_cmd(s: &mut SmtpState, cmd: SmtpCmd, now: u64) {
             smtp_rcpt_to(&r[..rl], &mut out)
         }
         SmtpCmd::SendAuth => {
-            let ul = s.auth_user_len as usize;
-            let pl = s.auth_pass_len as usize;
             let mut u = [0u8; CRED_BUF];
             let mut w = [0u8; CRED_BUF];
-            u[..ul].copy_from_slice(&s.auth_user[..ul]);
-            w[..pl].copy_from_slice(&s.auth_pass[..pl]);
+            let (ul, pl) = {
+                let (user, pass) = credentials(s);
+                u[..user.len()].copy_from_slice(user);
+                w[..pass.len()].copy_from_slice(pass);
+                (user.len(), pass.len())
+            };
             let built = smtp_auth_plain(&u[..ul], &w[..pl], &mut out);
             // Every stack copy of the credential dies with the command it
             // built. `out` is included and is not optional: it holds the
@@ -778,6 +846,168 @@ unsafe fn pump_body(s: &mut SmtpState, now: u64) {
     }
 }
 
+// ── the account ───────────────────────────────────────────────────────────
+
+/// The username and password this submission authenticates with: its
+/// account's when it names one, and never the params' in their place.
+fn credentials(s: &SmtpState) -> (&[u8], &[u8]) {
+    if s.account_len > 0 {
+        (
+            &s.account_user[..usize::from(s.account_user_len)],
+            &s.account_pass[..usize::from(s.account_pass_len)],
+        )
+    } else {
+        (
+            &s.auth_user[..s.auth_user_len as usize],
+            &s.auth_pass[..s.auth_pass_len as usize],
+        )
+    }
+}
+
+/// Where this submission is dialled: its account's server when it names one,
+/// and never the params' in its place.
+fn dial_target(s: &SmtpState) -> Option<net_proto::Target<'_>> {
+    let host = if s.account_len > 0 {
+        &s.account_host[..usize::from(s.account_host_len)]
+    } else {
+        &s.authority[..s.authority_len as usize]
+    };
+    net_proto::Target::parse(host).map(|(target, _)| target)
+}
+
+/// Forget the account and everything read from it.
+fn clear_account(s: &mut SmtpState) {
+    zero_bytes(&mut s.account_user);
+    zero_bytes(&mut s.account_pass);
+    s.account_host_len = 0;
+    s.account_user_len = 0;
+    s.account_pass_len = 0;
+    s.account_len = 0;
+    s.account_read = 0;
+}
+
+/// The port an account's `port` field names.
+fn parse_port(digits: &[u8]) -> Option<u16> {
+    if digits.is_empty() || digits.len() > 5 {
+        return None;
+    }
+    let mut port = 0u32;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        port = port * 10 + u32::from(d - b'0');
+    }
+    u16::try_from(port).ok().filter(|&p| p != 0)
+}
+
+/// Read field `name` of the account's item into `out`: its length, or the
+/// provider's answer.
+unsafe fn read_account_field(s: &SmtpState, name: &[u8], out: &mut [u8]) -> i32 {
+    let mut arg = [0u8; secret::reference::ARG_MAX];
+    let item = &s.account[..usize::from(s.account_len)];
+    let Some(n) = secret::reference::encode(&mut arg, item, name) else {
+        return answer::INVALID;
+    };
+    let sys = &*s.syscalls;
+    (sys.provider_call)(
+        -1,
+        secret::GET,
+        arg.as_mut_ptr(),
+        n,
+        out.as_mut_ptr(),
+        out.len(),
+    )
+}
+
+/// What an account that could not be read is reported as.
+fn account_outcome(rc: i32) -> u8 {
+    match rc {
+        answer::NOT_FOUND => SMTP_OUT_ACCOUNT_ABSENT,
+        answer::DENIED => SMTP_OUT_ACCOUNT_DENIED,
+        // A value longer than its place here.
+        answer::SHORT_BUFFER => SMTP_OUT_ACCOUNT_UNUSABLE,
+        _ => SMTP_OUT_ACCOUNT_UNAVAILABLE,
+    }
+}
+
+/// Read what is still to be read of the submission's account. `Ok(false)`
+/// while the provider is working; `Err` with the outcome when the submission
+/// cannot go.
+unsafe fn read_account(s: &mut SmtpState) -> Result<bool, u8> {
+    if s.account_len == 0 {
+        return Ok(true);
+    }
+    // Asked before the item is: credentials that could not be sent are not
+    // taken out of the keychain to find that out.
+    if s.channel_confidential == 0 {
+        return Err(SMTP_OUT_AUTH_UNAVAILABLE);
+    }
+    while s.account_read < ACCOUNT_FIELD_COUNT {
+        let name = ACCOUNT_FIELDS.get(usize::from(s.account_read));
+        let mut value = [0u8; net_proto::MAX_NAME_LEN];
+        // A credential is bounded by its own place, so one too long is
+        // refused by the provider rather than cut here.
+        let room = if s.account_read < 2 {
+            value.len()
+        } else {
+            CRED_BUF
+        };
+        let rc = read_account_field(s, name, &mut value[..room]);
+        if matches!(rc, answer::RETRY | answer::BUSY | answer::IN_PROGRESS) {
+            return Ok(false);
+        }
+        let kept = match usize::try_from(rc) {
+            Ok(n) if n <= room => keep_account_field(s, &value[..n]),
+            // `port` is the one field an account may leave out.
+            _ if s.account_read == 1 && rc == answer::NOT_FOUND => {
+                s.dial_port = ACCOUNT_PORT;
+                Ok(())
+            }
+            _ => Err(account_outcome(rc)),
+        };
+        zero_bytes(&mut value);
+        kept?;
+        s.account_read += 1;
+    }
+    Ok(true)
+}
+
+/// Keep the field [`SmtpState::account_read`] is at, held to what a dial and a
+/// login can carry.
+fn keep_account_field(s: &mut SmtpState, value: &[u8]) -> Result<(), u8> {
+    let unusable = Err(SMTP_OUT_ACCOUNT_UNUSABLE);
+    // NUL is the login mechanism's own separator, and belongs in no field.
+    if value.is_empty() || contains_nul(value) {
+        return unusable;
+    }
+    match s.account_read {
+        0 => {
+            // A host alone: the port is a field of its own.
+            s.dial_ip = match net_proto::Target::parse(value) {
+                Some((net_proto::Target::V4(a), None)) => a,
+                Some((_, None)) => [0u8; 4],
+                _ => return unusable,
+            };
+            s.account_host[..value.len()].copy_from_slice(value);
+            s.account_host_len = value.len() as u8;
+        }
+        1 => match parse_port(value) {
+            Some(port) => s.dial_port = port,
+            None => return unusable,
+        },
+        2 => {
+            s.account_user[..value.len()].copy_from_slice(value);
+            s.account_user_len = value.len() as u8;
+        }
+        _ => {
+            s.account_pass[..value.len()].copy_from_slice(value);
+            s.account_pass_len = value.len() as u8;
+        }
+    }
+    Ok(())
+}
+
 // ── reply handling ────────────────────────────────────────────────────────
 
 /// What this session must do about credentials, once EHLO has been answered.
@@ -788,7 +1018,7 @@ unsafe fn pump_body(s: &mut SmtpState, now: u64) {
 /// which would surface as a rejected submission rather than the configuration
 /// error it is.
 fn auth_plan(s: &SmtpState) -> SmtpAuthPlan {
-    if s.auth_user_len == 0 {
+    if credentials(s).0.is_empty() {
         return SmtpAuthPlan::None;
     }
     // Either refusal fails the submission rather than falling back to an
@@ -936,7 +1166,11 @@ unsafe fn finish_op(s: &mut SmtpState) {
     // would have credentials sent to it on a later greeting that offered
     // nothing.
     s.saw_auth_plain = 0;
+    clear_account(s);
     s.phase = SmtpPhase::Disconnected;
+    // A conversation that ended inside its AUTH left the command staged.
+    let staged = s.req_len as usize;
+    zero_bytes(&mut s.req[..staged]);
     s.req_len = 0;
     s.req_sent = 0;
     s.acc_len = 0;
@@ -1039,11 +1273,20 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
                 return;
             }
             let from = meta_get(h.meta, b"mail-from").unwrap_or(&[]);
+            let named = meta_get(h.meta, b"mail-account");
+            let account = named.unwrap_or(&[]);
             if h.op != op::CALL
                 || h.verb != method::POST
                 || h.flags & flag::BROADCAST != 0
                 || from.is_empty()
                 || h.target.is_empty()
+                // Somewhere to send it: the account's server, or the graph's.
+                // A field naming nothing is a malformed account, not a request
+                // to be sent as the graph.
+                || match named {
+                    Some(name) => !secret::name_ok(name),
+                    None => s.authority_len == 0,
+                }
             {
                 refuse(s, h.id, status::BAD_REQUEST);
                 return;
@@ -1057,6 +1300,11 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
             s.abandoned = 0;
             s.resp_credit = h.resp_credit;
             s.head_sent = 0;
+            clear_account(s);
+            s.account[..account.len()].copy_from_slice(account);
+            s.account_len = account.len() as u8;
+            (s.dial_port, s.dial_ip) = (s.port, s.peer_ip);
+            s.started_ms = now;
             s.mail_from_len = from.len() as u16;
             s.mail_from[..from.len()].copy_from_slice(from);
             s.rcpt_to_len = h.target.len() as u16;
@@ -1077,7 +1325,6 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
             s.body_terminated = 0;
             s.op_active = 1;
             s.admitted = s.admitted.wrapping_add(1);
-            let _ = now;
         }
         Record::Body { id, flags, data } if live(&id) => {
             if s.more_body == 0 || data.len() > s.credit_out as usize {
@@ -1131,20 +1378,42 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         pump_requests(s, now);
 
+        // A submission that names an account reads it before it dials: where
+        // to dial is part of what it reads.
+        let mut ready = false;
+        if s.op_active != 0 && s.phase == SmtpPhase::Disconnected && s.res_produced == 0 {
+            let read = match read_account(s) {
+                Ok(false) if now.wrapping_sub(s.started_ms) > REPLY_TIMEOUT_MS => {
+                    Err(SMTP_OUT_ACCOUNT_UNAVAILABLE)
+                }
+                read => read,
+            };
+            match read {
+                Ok(done) => ready = done,
+                Err(outcome) => {
+                    emit_result(s, outcome, s.phase);
+                    let line = usize::from(outcome.wrapping_sub(SMTP_OUT_AUTH_UNAVAILABLE));
+                    emit_status(s, UNDIALLED_STATUS.get(line));
+                    s.phase = SmtpPhase::Failed;
+                    s.errors = s.errors.wrapping_add(1);
+                }
+            }
+        }
+
         // Connect once a submission is in hand. Nothing to send yet — the
         // server speaks first (220 greeting), which flips us to Greet.
-        if s.op_active != 0 && s.phase == SmtpPhase::Disconnected && s.res_produced == 0 {
-            // The authority was parsed at construction, so this always
-            // composes; the tag is what lets a fanned `net_out` hand this
-            // module only its own connection.
+        if ready {
+            // The authority was parsed at construction, or the account's host
+            // as it was read, so this always composes; the tag is what lets a
+            // fanned `net_out` hand this module only its own connection.
             let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
-            let n = match net_proto::Target::parse(&s.authority[..s.authority_len as usize]) {
-                Some((target, _)) => net_proto::write_connect_to(
+            let n = match dial_target(s) {
+                Some(target) => net_proto::write_connect_to(
                     &mut payload,
                     &net_proto::ConnectTo {
                         sock_type: SOCK_TYPE_STREAM,
                         flags: 0,
-                        port: s.port,
+                        port: s.dial_port,
                         target,
                         requester_tag: s.tag,
                     },
@@ -1303,6 +1572,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     break;
                 }
                 s.req_sent += chunk as u32;
+            }
+            // The AUTH command is the password in another alphabet: nothing
+            // here holds it once it has gone.
+            if s.req_sent == s.req_len && s.phase == SmtpPhase::Auth {
+                let staged = s.req_len as usize;
+                zero_bytes(&mut s.req[..staged]);
+                zero_bytes(&mut s.nbuf);
             }
         }
 

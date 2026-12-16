@@ -4,7 +4,8 @@
 // The connector is an exchange provider (`abi::contracts::exchange`) speaking
 // its HTTP binding: a submission arrives as a request — a CALL with the verb
 // POST, `target` the one recipient, a `mail-from` meta field naming the
-// envelope sender, the message (headers and body) as the request body — and is
+// envelope sender, optionally a `mail-account` one naming the account it is
+// sent from, the message (headers and body) as the request body — and is
 // answered once. The answer's body is the
 // `SmtpResult` below.
 //
@@ -67,6 +68,22 @@ pub const SMTP_OUT_CLOSED: u8 = 6;
 /// retry policy should not repeat the submission; an operator should read the
 /// graph.
 pub const SMTP_OUT_AUTH_UNAVAILABLE: u8 = 9;
+
+// A submission that names an account and could not be sent from it. Nothing was
+// dialled: the account is what needs attention, and each says who can give it.
+
+/// There is no such account, or its item has no `host`, `username` or
+/// `password`. Its owner has to store one.
+pub const SMTP_OUT_ACCOUNT_ABSENT: u8 = 10;
+/// The account is not this application's to read. Its owner has to allow it.
+pub const SMTP_OUT_ACCOUNT_DENIED: u8 = 11;
+/// The account could not be read: no secret provider is composed, the platform
+/// has no root key, or the item does not open. A retry alone will not help.
+pub const SMTP_OUT_ACCOUNT_UNAVAILABLE: u8 = 12;
+/// The account was read and cannot be used: its `host` is not a host, its
+/// `port` not a port, or a credential is empty, holds a NUL, or is longer than
+/// one login carries.
+pub const SMTP_OUT_ACCOUNT_UNUSABLE: u8 = 13;
 
 /// Classify a final reply code for a caller's retry policy.
 ///

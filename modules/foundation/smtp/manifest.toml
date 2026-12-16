@@ -32,7 +32,8 @@ content_type = "OctetStream"
 # Submissions (in[1]): exchange request records — the module is a PROVIDER of
 # the exchange contract, speaking its HTTP binding. A CALL with the verb POST,
 # `target` the one recipient, a `mail-from` meta field naming the envelope
-# sender, and the message (headers and body) as its body, inline and in BODY
+# sender, optionally a `mail-account` one naming the account to send from, and
+# the message (headers and body) as its body, inline and in BODY
 # records under the credit this module grants.
 [[ports]]
 name         = "request_in"
@@ -58,6 +59,14 @@ direction    = "output"
 content_type = "ExchangeResponse"
 max_record   = 8192
 buffer_size  = 4096
+
+# A submission may name the mail account it is sent from (`mail-account`): an
+# item of the graph's secret provider, whose server and credentials this module
+# reads for that one submission. A graph that names none composes no provider.
+[[resources]]
+requires_contract = "secret"
+access            = "read"
+optional          = true
 
 [observability]
 exempt = "outbound mail-submission connector — throughput is the transport's (net) concern; this module runs one lockstep delivery conversation at a time"

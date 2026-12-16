@@ -394,7 +394,9 @@ the connect and reply deadlines. Message meaning belongs to
 Conclave; Wave owns the wire mechanics. Driven, it is a provider of
 fluxor's exchange contract: a submission is a POST whose target is
 the recipient, with a `mail-from` header and the message as the body,
-answered once with an `SmtpResult` body.
+answered once with an `SmtpResult` body. A `mail-account` header names
+an item of the graph's `secret` provider to send from: the module dials
+that item's host, and no other, with that item's credentials.
 
 Submission may be authenticated: `AUTH PLAIN` (RFC 4616) only, and
 only on a channel the graph has declared confidential, since the

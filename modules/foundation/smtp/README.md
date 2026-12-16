@@ -42,7 +42,9 @@ A submission is an exchange request:
 
 - **HEAD** — method `POST`; `target` the one recipient mailbox
   (`rcpt@example.test`, at most 256 bytes); a `mail-from: <sender>` header
-  naming the envelope sender (at most 256 bytes); the message — its header
+  naming the envelope sender (at most 256 bytes); optionally a
+  `mail-account: <name>` header naming the account to send from
+  ([Accounts](#accounts)); the message — its header
   block and body, as they go after `DATA` — as the body. The body rides inline
   when it fits; MORE says BODY records follow.
 - **BODY** — more of the message, never past the credit this module grants:
@@ -63,7 +65,8 @@ accepted, or refused permanently or for now, or a reply out of sequence, or
 credentials that could not be sent; `502` when the relay could not be reached
 or dropped the connection before deciding; `504` when it stopped answering. A
 request this module will not perform is answered `400` (not POST, no
-recipient or no `mail-from`) or `413` (a recipient or sender past 256 bytes)
+recipient or no `mail-from`, a `mail-account` that is not an item's name, or
+neither an account nor an `authority` to send through) or `413` (a recipient or sender past 256 bytes)
 with no body, before any connection opens.
 
 The body of every other answer is an `SmtpResult` (multi-byte fields
@@ -86,7 +89,12 @@ little-endian; offsets in bytes):
 `outcome` is `0` accepted, `1` refused permanently (5xx), `2` refused for now
 (4xx), `3` a protocol error, `4` the connection could not be opened, `5` a
 deadline passed, `6` the connection closed before a terminal reply, `9`
-credentials configured but not sendable. The answer's body goes only as far
+credentials configured but not sendable. A submission that could not be sent
+from the account it names ends before any dial, with `10` no such account, or
+one lacking `host`, `username` or `password`; `11` an account this application
+may not read; `12` an account that could not be read (no provider, no root key,
+an item that does not open); `13` an account whose host, port or credentials
+cannot be used. Each is answered `200`, like `9`. The answer's body goes only as far
 as the requester's response credit: whole in the HEAD when the credit covers
 it, and otherwise the HEAD first with MORE and the result once credit arrives.
 An answer the channel cannot take yet is retained and offered again, so
@@ -117,7 +125,7 @@ reads.
 | 6 | `auth_user` | SASL PLAIN username; its presence is what configures authentication |
 | 7 | `auth_pass` | SASL PLAIN password |
 | 8 | `channel_confidential` | u32 LE; non-zero asserts a `tls` node sits in front. Anything else, including absent, reads as zero |
-| 9 | `authority` | `host[:port]`, port 25 when it names none: the relay to dial. A name goes to the network provider as a name, for it to resolve. At most 128 bytes; absent, longer, or not `host[:port]` refuses construction |
+| 9 | `authority` | `host[:port]`, port 25 when it names none: the relay to dial. A name goes to the network provider as a name, for it to resolve. At most 128 bytes; longer, or not `host[:port]`, refuses construction. Absent, only submissions naming an account are taken, and params may not describe one |
 
 Params describe a single submission. When an envelope is configured, that
 submission is performed once at startup as if its request had arrived — with
@@ -130,6 +138,33 @@ drives `request_in` instead.
 `timer_class = "wall_clock"`. Two deadlines, both `dev_millis`:
 `CONNECT_TIMEOUT_MS` (10 s) and `REPLY_TIMEOUT_MS` (15 s). A stalled server
 produces `smtp: timeout` and a closed connection, never an indefinite wait.
+
+## Accounts
+
+A submission with a `mail-account` header is sent from the account it names: an
+item of the graph's `secret` provider, with the fields
+
+| Field | Meaning |
+| --- | --- |
+| `host` | The submission server: a name or an address, no port |
+| `port` | Its port; 465 when the item has none |
+| `username`, `password` | SASL PLAIN credentials, at most 120 bytes each, with no NUL |
+
+The module reads the item itself, once per submission, so a requester handles a
+name and never a password, and a changed password is used from the next
+submission on. The credentials are cleared when the submission ends, and the
+staged `AUTH` command as soon as it has gone.
+
+**The item decides where its credentials go.** An account's submission is
+dialled to the item's `host`, whatever `authority` says, and logs in with the
+item's credentials, never `auth_user`. So a requester that names the wrong
+account sends mail from it, and cannot send its password anywhere else. Which
+items an application may read is the provider's to decide.
+
+Accounts need `channel_confidential`, and it is asked before the item is read.
+Compose `tls` with `peer_auth: ca_dns` and no `verify_hostname`: it then checks
+each server's certificate against the host that was dialled, which is the
+account's. A `verify_hostname` would hold every account's server to one name.
 
 ## Authentication
 
