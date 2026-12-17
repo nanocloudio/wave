@@ -52,7 +52,7 @@ shared request path — so it is worth doing against a specific flash target the
 | --- | --- | --- | --- | --- |
 | `net_in` / `net_out` | 0 | in / out | `NetProto` | Transport events and commands |
 | `variables` | 1 | input | `FmpMessage` | Template variable updates |
-| `file_data` | 2 | input | `OctetStream` | Body bytes for file-backed routes; the producer serves `stream_select` here |
+| `file_data` | 2 | input | `OctetStream` | Body bytes for file-backed routes; the producer serves `stream_select` here. An item it ends with ERR is a 500, or a reset once its body is under way, and is never cached |
 | `body_out` | 1 | output | `OctetStream` | Client mode: the response body |
 | `ws_out` / `ws_in` | 2 / 3 | out / in | `WsFrame` | WebSocket fan-out (handler 5) |
 | `request_out` / `response_in` | 6 | out / in | `ExchangeRequest` / `ExchangeResponse` | Application fan-out (handler 11): the server as exchange requester |

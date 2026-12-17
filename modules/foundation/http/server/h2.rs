@@ -583,6 +583,10 @@ unsafe fn drive_cache_fetch(s: &mut HttpState) -> bool {
                 // Lock still held by another slot; try next tick.
                 return false;
             }
+            CacheLookup::Failed => {
+                source_failed(s, slot_idx);
+                return true;
+            }
         }
     }
     match cache_fetch_step(s) {
@@ -600,14 +604,25 @@ unsafe fn drive_cache_fetch(s: &mut HttpState) -> bool {
             false
         }
         CacheStepResult::Error => {
-            let stream_id = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).id;
-            emit_response(s, stream_id, b"500", b"text/plain", b"cache fetch failed\n");
-            free_slot(s, slot_idx);
-            cur_h2_mut(s).file_owner = -1;
-            super::release_file_chan_external(s);
+            source_failed(s, slot_idx);
             true
         }
     }
+}
+
+/// Stream `slot_idx`'s source could not be read whole, and nothing of the
+/// response is on the wire: answer 500 and free the stream.
+#[inline(never)]
+unsafe fn source_failed(s: &mut HttpState, slot_idx: i8) {
+    let stream_id = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).id;
+    emit_response(
+        s,
+        stream_id,
+        b"500",
+        b"text/plain",
+        b"The content source failed\n",
+    );
+    free_slot(s, slot_idx);
 }
 
 // ── Public entry from server.rs ───────────────────────────────────────────
@@ -829,6 +844,24 @@ unsafe fn step_sending_body(s: &mut HttpState) -> StepReturn {
     let slot_tmpl_pos = (*slot_ptr).tmpl_pos;
     let slot_file_index = (*slot_ptr).file_index;
 
+    // A file is streamed as its source yields it. Its head waits for the
+    // first byte or the end, so a source that fails at once is a 500; one that
+    // fails later resets the stream, which an END_STREAM would call whole.
+    if body_handler == HANDLER_FILE && slot_file_index >= 0 {
+        match super::source_state(s) {
+            super::SourceState::Failed if headers_sent == 0 => {
+                source_failed(s, emit_idx);
+                return StepReturn::Burst;
+            }
+            super::SourceState::Failed => {
+                reset_stream(s, emit_idx, h2w::ERR_INTERNAL_ERROR);
+                return StepReturn::Burst;
+            }
+            super::SourceState::Waiting if headers_sent == 0 => return StepReturn::Continue,
+            _ => {}
+        }
+    }
+
     if headers_sent == 0 {
         emit_slot_headers(s, emit_idx, body_handler, slot_file_index, slot_id);
         let slot_mut = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(emit_idx as usize);
@@ -923,15 +956,10 @@ unsafe fn step_sending_body(s: &mut HttpState) -> StepReturn {
     } else {
         // END_STREAM emitted — release the slot now so a peer can
         // open a fresh stream in this position before we tick
-        // again. If this stream owned the file context, also
-        // release the server-level lock so other connections can
-        // claim file_chan for their own fetches.
-        let was_owner = cur_h2_mut(s).file_owner == emit_idx;
+        // again. If this stream owned the file context, `free_slot`
+        // also releases the server-level lock so other connections
+        // can claim file_chan for their own fetches.
         free_slot(s, emit_idx);
-        if was_owner {
-            cur_h2_mut(s).file_owner = -1;
-            super::release_file_chan_external(s);
-        }
     }
     StepReturn::Burst
 }
@@ -2970,6 +2998,7 @@ unsafe fn begin_cached_response(s: &mut HttpState, slot_idx: i8, handler: u8) {
         CacheLookup::Hit | CacheLookup::NoSource => {
             arm_slot_for_emission(s, slot_idx, handler, -1, matched);
         }
+        CacheLookup::Failed => source_failed(s, slot_idx),
         CacheLookup::Pending | CacheLookup::Busy => {
             // Pending — fetch issued, drive_cache_fetch will pump
             //   bytes until cache is full.

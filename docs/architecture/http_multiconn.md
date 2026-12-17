@@ -121,7 +121,7 @@ by per-stream and per-connection send windows.
 
 `file_chan` is shared across slots — `HANDLER_FILE`,
 `HANDLER_STREAM`, and `HANDLER_TEMPLATE`'s cache-fill path all
-issue `IOCTL_FLUSH` + `IOCTL_NOTIFY` against it. To prevent two
+issue `FLUSH` + `SELECT` against it. To prevent two
 concurrent slots racing on the channel state, `ServerState` carries
 a `file_chan_owner: i16` slot-index lock:
 
@@ -135,6 +135,22 @@ a `file_chan_owner: i16` slot-index lock:
 `HANDLER_FS_FILE` (handler 7) bypasses this entirely via a per-slot
 `fs_file` through the FS contract, and is the recommended path for
 new deployments.
+
+### A source that fails
+
+A producer ends an item it could not give whole with ERR beside the HUP,
+as does a producer that faults. `source_state` reads both bits in one
+poll, and a failed item fails the requests for it alone:
+
+- **Nothing on the wire yet.** The answer is a 500. `HANDLER_FILE` and
+  `HANDLER_STREAM` hold their 200 head until the source yields a byte or
+  ends (`Phase::AwaitSource`; h2 holds its HEADERS), so a file that cannot
+  be opened is never a 200.
+- **A cache fill.** The partial fill is dropped, so the next request
+  selects the item again.
+- **A body under way.** h1 resets the connection, since an orderly close
+  is what ends a close-delimited body; h2 resets the stream with
+  `INTERNAL_ERROR`. `HANDLER_FS_FILE` does the same when `FS_READ` fails.
 
 ## Body cache retention
 

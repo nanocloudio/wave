@@ -27,8 +27,8 @@ use super::{
     cur_fs_file, cur_fs_sent, cur_fs_total, cur_matched_route, cur_recv_buf_mut_ptr,
     cur_send_buf_mut_ptr, cur_send_buf_ptr, cur_send_len, cur_send_offset, cur_slot, cur_slot_mut,
     dev_csprng_fill, dev_micros, dev_self_index, dev_telemetry_enabled, dev_telemetry_span,
-    file_select, fmt_u32_raw, net_send, try_acquire_file_chan, ConnSlot, HttpState, Phase,
-    POLL_HUP, POLL_IN, SEND_BUF_SIZE,
+    file_select, fmt_u32_raw, net_send, source_state, try_acquire_file_chan, ConnSlot, HttpState,
+    Phase, SourceState, SEND_BUF_SIZE,
 };
 use fluxor_rt::StepReturn;
 
@@ -157,8 +157,9 @@ pub(crate) unsafe fn render_template_route_into(
 
 /// Pull the next chunk of file bytes from `file_chan`. Returns
 /// `(0, true)` when no data is available yet but the channel hasn't
-/// hung up — callers should yield and retry. Returns `(0, false)` once
-/// HUP is observed with no payload.
+/// ended the item — callers should yield and retry. Returns `(0, false)` only
+/// once the item is whole: a failed source stays `(0, true)`, and the caller
+/// reads [`source_state`] before it renders.
 #[cfg(feature = "h2")]
 pub(crate) unsafe fn render_file_into(
     s: &mut HttpState,
@@ -173,9 +174,7 @@ pub(crate) unsafe fn render_file_into(
         s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(n as u32);
         return (n as usize, true);
     }
-    let poll = ((*s.syscalls).channel_poll)(s.server.file_chan, POLL_IN | POLL_HUP);
-    let hup = poll > 0 && (poll as u32 & POLL_HUP) != 0;
-    (0, !hup)
+    (0, source_state(s) != SourceState::Whole)
 }
 
 /// Render the directory-index listing (decimal indices, one per line)
@@ -329,7 +328,7 @@ pub(crate) unsafe fn step_unrouted_file_dispatch(s: &mut HttpState) -> bool {
             return true;
         }
         if let Some(cur) = cur_slot_mut(s) {
-            cur.phase = Phase::SendHeaders;
+            cur.phase = Phase::AwaitSource;
         }
     } else {
         build_error(s, b"400 Bad Request", b"Bad Request\n");
@@ -629,9 +628,10 @@ pub(crate) unsafe fn step_send_file(s: &mut HttpState) -> StepReturn {
                 cur.send_len = n as u16;
             }
         } else {
-            let chan_poll = ((*s.syscalls).channel_poll)(s.server.file_chan, POLL_IN | POLL_HUP);
-            if chan_poll > 0 && (chan_poll as u32 & POLL_HUP) != 0 {
+            let state = source_state(s);
+            if matches!(state, SourceState::Whole | SourceState::Failed) {
                 if let Some(cur) = cur_slot_mut(s) {
+                    cur.cut_short = u8::from(state == SourceState::Failed);
                     cur.phase = Phase::CloseConn;
                 }
             }
@@ -654,7 +654,7 @@ pub(crate) unsafe fn step_send_file(s: &mut HttpState) -> StepReturn {
 /// HANDLER_FS_FILE body streamer. Drains `send_buf` to net_out;
 /// when empty, calls `FS_READ` for the next chunk. Closes the file and
 /// transitions to `CloseConn` when `fs_sent == fs_total` (or FS_READ
-/// returns ≤ 0).
+/// returns 0), and resets the connection when `FS_READ` fails.
 ///
 /// Runs up to `FS_SEND_ROUNDS` fill+send cycles per step — a single
 /// 4 KiB round per step caps serving around 2 MB/s under the
@@ -748,8 +748,7 @@ pub(crate) unsafe fn step_send_fs_file(s: &mut HttpState) -> StepReturn {
                 );
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.fs_file = -1;
-                }
-                if let Some(cur) = cur_slot_mut(s) {
+                    cur.cut_short = u8::from(n < 0);
                     cur.phase = Phase::CloseConn;
                 }
                 return StepReturn::Continue;

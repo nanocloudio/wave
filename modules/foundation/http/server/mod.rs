@@ -174,7 +174,7 @@ use super::{
     dev_bind_port, dev_channel_flush, dev_channel_port, dev_csprng_fill, dev_input_flow_budget,
     dev_log, dev_micros, dev_millis, dev_requester_tag, dev_self_index, dev_telemetry_enabled,
     dev_telemetry_span, fmt_u32_raw, heap_alloc, heap_free, heap_realloc, msg_read, net_read_frame,
-    net_write_frame, p_u16, p_u32, p_u8, MSG_HDR_SIZE, NET_FRAME_HDR, POLL_HUP, POLL_IN,
+    net_write_frame, p_u16, p_u32, p_u8, MSG_HDR_SIZE, NET_FRAME_HDR, POLL_ERR, POLL_HUP, POLL_IN,
 };
 
 // ── Sizes / capacities ─────────────────────────────────────────────────────
@@ -282,6 +282,10 @@ pub(crate) enum Phase {
     DrainSend = 9,
     CloseConn = 10,
     FetchContent = 11,
+    /// `HANDLER_FILE` / `HANDLER_STREAM`: the item is selected and the 200
+    /// head composed, held until the source yields a byte, ends or fails, so
+    /// an item that cannot be read is answered 500 and never a 200.
+    AwaitSource = 28,
     CacheStream = 12,
     ProxyConnect = 13,
     ProxyWaitConnect = 14,
@@ -444,6 +448,10 @@ pub(crate) struct ConnSlot {
     /// so over- or under-release can't happen if the slot enters
     /// DrainSend more than once.
     pub(crate) cache_retained: u8,
+    /// 1 once a close-delimited body has ended short of its whole: the
+    /// connection is reset rather than closed, since an orderly close is what
+    /// tells the peer such a body is complete.
+    pub(crate) cut_short: u8,
 
     pub(crate) recv_len: u16,
     /// Offset in `recv_buf` of the first byte after `\r\n\r\n` (or
@@ -1653,8 +1661,8 @@ pub(crate) unsafe fn slot_deadline_limit(s: &HttpState) -> (u32, DeadlineKind) {
                 (s.server.header_timeout_ms, DeadlineKind::Header)
             }
         }
-        // `FetchContent` is deliberately absent: it waits on the file
-        // provider, which is this server's wait, not the peer's. `CacheStream`
+        // `FetchContent` and `AwaitSource` are deliberately absent: they wait
+        // on the file provider, which is this server's wait, not the peer's. `CacheStream`
         // stays — bytes are moving to the client there, and a client that
         // stops taking them is what the stall limit is for.
         Phase::RecvBody
@@ -2258,6 +2266,37 @@ pub(crate) unsafe fn file_select(s: &mut HttpState, pos: u32) -> i32 {
     )
 }
 
+/// What the `file_data` stream says of the item selected on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceState {
+    /// Nothing to read yet.
+    Waiting,
+    /// Bytes are buffered.
+    Data,
+    /// The producer ended the item and every byte of it has been read.
+    Whole,
+    /// The producer failed, or ended the item short: what was read is not the
+    /// whole of it, and neither is what is still buffered.
+    Failed,
+}
+
+/// Read [`SourceState`] in one poll, so an end is never seen without the
+/// failure stated beside it.
+#[inline(never)]
+pub(crate) unsafe fn source_state(s: &HttpState) -> SourceState {
+    let poll = ((*s.syscalls).channel_poll)(s.server.file_chan, POLL_IN | POLL_HUP | POLL_ERR);
+    let ready = if poll > 0 { poll as u32 } else { 0 };
+    if ready & POLL_ERR != 0 {
+        SourceState::Failed
+    } else if ready & POLL_IN != 0 {
+        SourceState::Data
+    } else if ready & POLL_HUP != 0 {
+        SourceState::Whole
+    } else {
+        SourceState::Waiting
+    }
+}
+
 /// Try to claim exclusive use of `file_chan` for the active slot.
 /// Returns `true` if the channel is now ours (either freshly claimed
 /// or already held by us). Returns `false` if another slot owns it —
@@ -2327,7 +2366,8 @@ pub(crate) unsafe fn reset_connection(s: &mut HttpState) {
     // and a burst of them fills the TCP table while this module's own table
     // reads empty.
     if cur_phase(s) as u8 > Phase::WaitAccept as u8 && s.net_out_chan >= 0 {
-        close_net_conn(s, cur_conn_id(s));
+        let abort = cur_slot(s).is_some_and(|c| c.cut_short != 0);
+        close_net_conn_how(s, cur_conn_id(s), abort);
     }
     // Close any FS_CONTRACT file left open by a previous response. The
     // FS dispatch handles CLOSE on a mid-stream slot, so this is safe
@@ -2383,13 +2423,19 @@ pub(crate) unsafe fn current_slot_index(s: &HttpState) -> Option<usize> {
 }
 
 pub(crate) unsafe fn close_net_conn(s: &mut HttpState, conn_id: u16) {
+    close_net_conn_how(s, conn_id, false);
+}
+
+/// Close `conn_id`: in order, or reset when `abort`.
+#[inline(never)]
+unsafe fn close_net_conn_how(s: &mut HttpState, conn_id: u16, abort: bool) {
     if s.net_out_chan < 0 {
         return;
     }
     let sys = &*s.syscalls;
     let chan = s.net_out_chan;
     let buf = s.net_buf.as_mut_ptr();
-    let payload = net_proto::close(conn_id, false);
+    let payload = net_proto::close(conn_id, abort);
     net_write_frame(
         sys,
         chan,

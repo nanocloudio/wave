@@ -35,8 +35,8 @@ use super::body::{
     step_send_static, step_send_template, step_unrouted_file_dispatch,
 };
 use super::cache::{
-    cache_alloc, cache_lookup, cache_refuse_oversize, cache_release_for_route, drain_variables,
-    CACHE_COMPLETE,
+    cache_alloc, cache_lookup, cache_refuse_oversize, cache_refuse_unread, cache_release_for_route,
+    drain_variables, CACHE_COMPLETE,
 };
 use super::listeners::bind_payload;
 use super::proxy::{
@@ -74,8 +74,8 @@ use super::{
     cur_send_len, cur_send_offset, cur_slot, cur_slot_mut, cur_ws_fan_out, current_slot_index,
     dev_micros, dev_millis, dev_telemetry_enabled, file_select, find_slot_by_conn_id, hex_val, log,
     net_read_frame, net_send, net_send_conn, net_write_frame, ready_clear, release_file_chan,
-    reset_connection, try_acquire_file_chan, HttpState, Phase, MAX_CONTENT_TYPE, MAX_FS_PATH,
-    MAX_PATH, NET_FRAME_HDR, POLL_HUP, POLL_IN, RECV_BUF_SIZE, SEND_BUF_SIZE,
+    reset_connection, source_state, try_acquire_file_chan, HttpState, Phase, SourceState,
+    MAX_CONTENT_TYPE, MAX_FS_PATH, MAX_PATH, NET_FRAME_HDR, POLL_IN, RECV_BUF_SIZE, SEND_BUF_SIZE,
 };
 #[cfg(feature = "h2")]
 use super::{cur_h2_mut, ensure_h2_state};
@@ -93,6 +93,20 @@ pub(crate) const FS_WAIT_TIMEOUT_TICKS: u16 = 1500;
 pub(crate) fn fs_pending(rc: i32) -> bool {
     use super::super::abi::kernel_abi::answer;
     rc == answer::RETRY || rc == answer::IN_PROGRESS
+}
+
+/// The route's source could not be read whole, and nothing of the response is
+/// on the wire: answer 500.
+#[inline(never)]
+unsafe fn source_failed(s: &mut HttpState) {
+    build_error(
+        s,
+        b"500 Internal Server Error",
+        b"The content source failed\n",
+    );
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.phase = Phase::DrainSend;
+    }
 }
 
 /// Count one pending answer against the current fs wait. True once the
@@ -708,6 +722,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     | Phase::SendBody
                     | Phase::DrainSend
                     | Phase::FetchContent
+                    | Phase::AwaitSource
                     | Phase::CacheStream
                     | Phase::WsHandshake
                     | Phase::WsClose
@@ -1428,7 +1443,11 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                                 release_file_chan(s);
                                 return StepReturn::Continue;
                             }
-                            file_select(s, src_idx as u32);
+                            if file_select(s, src_idx as u32) < 0 {
+                                cache_refuse_unread(s);
+                                source_failed(s);
+                                return StepReturn::Continue;
+                            }
                             if let Some(cur) = cur_slot_mut(s) {
                                 cur.phase = Phase::FetchContent;
                             }
@@ -1500,7 +1519,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             return StepReturn::Continue;
                         }
                         if let Some(cur) = cur_slot_mut(s) {
-                            cur.phase = Phase::SendHeaders;
+                            cur.phase = Phase::AwaitSource;
                         }
                     } else {
                         build_error(s, b"400 Bad Request", b"Bad Request\n");
@@ -1553,7 +1572,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                     build_header(s, b"200 OK", ct_slice);
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.phase = Phase::SendHeaders;
+                        cur.phase = Phase::AwaitSource;
                     }
                 }
                 HANDLER_FS_FILE => {
@@ -2457,14 +2476,28 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 }
                 return StepReturn::Continue;
             }
-            let poll = ((*s.syscalls).channel_poll)(s.server.file_chan, POLL_IN | POLL_HUP);
-            if poll > 0 && ((poll as u32 & POLL_IN) != 0 || (poll as u32 & POLL_HUP) != 0) {
+            match source_state(s) {
+                SourceState::Waiting => {}
+                // `CacheStream` refuses a failed source itself.
+                _ => {
+                    if let Some(cur) = cur_slot_mut(s) {
+                        cur.phase = Phase::CacheStream;
+                    }
+                    return StepReturn::Burst;
+                }
+            }
+        }
+
+        Phase::AwaitSource => match source_state(s) {
+            SourceState::Waiting => {}
+            SourceState::Failed => source_failed(s),
+            SourceState::Data | SourceState::Whole => {
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.phase = Phase::CacheStream;
+                    cur.phase = Phase::SendHeaders;
                 }
                 return StepReturn::Burst;
             }
-        }
+        },
 
         Phase::CacheStream => {
             if s.server.cache_count == 0 || s.server.file_chan < 0 {
@@ -2489,9 +2522,14 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 }
             }
 
-            let poll = ((*s.syscalls).channel_poll)(s.server.file_chan, POLL_IN | POLL_HUP);
-            let eof = poll > 0 && (poll as u32 & POLL_HUP) != 0 && (poll as u32 & POLL_IN) == 0;
-            let more = poll > 0 && (poll as u32 & POLL_IN) != 0;
+            let state = source_state(s);
+            if state == SourceState::Failed {
+                cache_refuse_unread(s);
+                source_failed(s);
+                return StepReturn::Continue;
+            }
+            let eof = state == SourceState::Whole;
+            let more = state == SourceState::Data;
             let full = (arena_off + ce.length as usize) >= pool_cap;
 
             if full && !eof {

@@ -183,7 +183,8 @@ buffer_size = 256
 # Body bytes for file-backed routes (HANDLER_FILE / HANDLER_STREAM and the
 # template cache fill). The producer serves `stream_select` here: the server
 # binds it through this port and `SELECT`s the item a route names
-# (`source_index`); each item ends with the stream's HUP.
+# (`source_index`); each item ends with the stream's HUP. ERR beside it says
+# the item is not whole: it is answered 500, or cut off if already under way.
 [[ports]]
 name = "file_data"
 index = 2

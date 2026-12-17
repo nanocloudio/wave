@@ -197,7 +197,8 @@ pub(crate) unsafe fn refuse_unallocated_pool(s: &HttpState, pool_bytes: u32) {
 }
 
 /// A fixed log line built without a panic path: bytes past the end are
-/// dropped, a number is written only when it fits whole.
+/// dropped, a number is written only when it fits whole. Its steps stay out of
+/// line: every line is cold, and an unrolled copy loop per piece is not small.
 pub(crate) struct LogLine {
     buf: [u8; 256],
     len: usize,
@@ -211,6 +212,7 @@ impl LogLine {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn push(&mut self, b: &[u8]) {
         let mut i = 0;
         while i < b.len() {
@@ -222,6 +224,7 @@ impl LogLine {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn num(&mut self, v: u64) {
         if self.len + 10 > self.buf.len() {
             return;
