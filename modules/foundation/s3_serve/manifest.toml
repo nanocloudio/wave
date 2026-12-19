@@ -41,6 +41,18 @@ selector_param    = "object_volume"
 requires_contract = "fs"
 access            = "read"
 
+# The heap: `base` is `arena_bytes()` in mod.rs, the arena `module_facts!`
+# declares — every exchange's response record and put stash (32 x
+# (8 KiB + 64 KiB)) with a quarter again for block headers and rounding.
+# Each work area (`work_areas`, tag 7) adds `WORK_AREA_BYTES`: its state
+# (a listing's cursors, a completion's part-list reader) and its buffer (a
+# listing's document, or a completion's 10000 part numbers and entity tags),
+# taken as one block at construction. Defaults: 2949120 + 4 x 371440.
+[capacities]
+heap_per_param = { base = 2949120, params = [
+    { tag = 7, default = 4, bytes_each = 371440 },
+] }
+
 [observability]
 # id 0 = bytes_in: request-body bytes received from `http`.
 # id 1 = bytes_out: response record bytes written to `http`.

@@ -119,11 +119,27 @@ pub(crate) unsafe fn scan_declared_bodies(p: *const u8, len: usize) -> DeclaredB
 
 /// The inline-body bytes an instance with heap cap `heap_cap` can hold: its
 /// cap, less what the arena keeps for everything else
-/// (`arena_non_body_reserve`), less the file-cache region.
-pub(crate) fn inline_body_limit(heap_cap: u32) -> u32 {
+/// (`arena_non_body_reserve`, plus `wired` for the wired-port surfaces the
+/// composer added to this instance's cap), less the file-cache region.
+pub(crate) fn inline_body_limit(heap_cap: u32, wired: u32) -> u32 {
     heap_cap
         .saturating_sub(super::super::arena_non_body_reserve())
+        .saturating_sub(wired)
         .saturating_sub(CACHE_REGION)
+}
+
+/// What the composer added to this instance's cap for wired surfaces: the
+/// retention buffer when `ws_in` is bound. Read before `server::init` binds
+/// the channels, so it asks the kernel directly.
+///
+/// # Safety
+/// `s.syscalls` is bound.
+unsafe fn wired_reserve(s: &HttpState) -> u32 {
+    if super::super::dev_channel_port(&*s.syscalls, 0, 3) >= 0 {
+        super::super::ws_wired_reserve()
+    } else {
+        0
+    }
 }
 
 /// Size the body pool from what the params declare, or refuse the config.
@@ -147,7 +163,8 @@ pub(crate) unsafe fn admit_body_pool(s: &HttpState, d: &DeclaredBodies) -> Resul
     } else {
         super::super::MODULE_ARENA_BYTES as u32
     };
-    let limit = inline_body_limit(cap) as u64;
+    let wired = wired_reserve(s);
+    let limit = inline_body_limit(cap, wired) as u64;
     let pool = d.total + CACHE_REGION as u64;
     if d.total <= limit && pool <= u32::MAX as u64 {
         return Ok(pool as u32);
@@ -166,8 +183,8 @@ pub(crate) unsafe fn admit_body_pool(s: &HttpState, d: &DeclaredBodies) -> Resul
         }
         i += 1;
     }
-    let need_cap =
-        (pool + super::super::arena_non_body_reserve() as u64).min(u32::MAX as u64) as u32;
+    let need_cap = (pool + super::super::arena_non_body_reserve() as u64 + wired as u64)
+        .min(u32::MAX as u64) as u32;
     let mut m = LogLine::new();
     m.push(b"[http] refused: route ");
     m.num(route as u64);
@@ -256,6 +273,19 @@ pub(crate) unsafe fn set_table_volume(s: &mut HttpState, d: *const u8, len: usiz
 }
 
 pub(crate) unsafe fn set_routes_prefix(s: &mut HttpState, d: *const u8, len: usize) {
+    #[cfg(not(feature = "dyn_tables"))]
+    {
+        let _ = d;
+        if len > 0 {
+            s.server.dyn_tables_refused = 1;
+        }
+    }
+    #[cfg(feature = "dyn_tables")]
+    set_routes_prefix_on(s, d, len);
+}
+
+#[cfg(feature = "dyn_tables")]
+unsafe fn set_routes_prefix_on(s: &mut HttpState, d: *const u8, len: usize) {
     let n = len.min(MAX_DYN_PREFIX);
     let dst = s.server.routes_prefix.as_mut_ptr();
     let mut i = 0;
@@ -534,7 +564,7 @@ pub unsafe fn test_route_body_extent(state: *mut u8, idx: usize) -> (u32, u32, u
 /// The inline-body bytes an instance with heap cap `heap_cap` admits —
 /// [`inline_body_limit`] for tests that probe the boundary.
 pub fn test_inline_body_limit(heap_cap: u32) -> u32 {
-    inline_body_limit(heap_cap)
+    inline_body_limit(heap_cap, 0)
 }
 
 #[cfg(feature = "host-test")]

@@ -53,7 +53,6 @@ use super::{send_close_frame, Phase as H1Phase, RECV_BUF_SIZE, REQUEST_BUF_SIZE}
 use fluxor_rt::StepReturn;
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const CONNECT_TIMEOUT_MS: u64 = 10_000;
 const STREAM_ID: u32 = 1;
 /// Spec default initial recv window (RFC 7540 §6.9.2).
 const RECV_WINDOW_INITIAL: i32 = 65535;
@@ -172,6 +171,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
         match phase(s) {
             H2Phase::Init => {
                 log(s, b"[http] connecting (h2c)");
+                super::dial_settled(s);
                 set_phase(s, H2Phase::Connecting);
                 continue;
             }
@@ -180,6 +180,11 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 if s.net_out_chan < 0 {
                     set_phase(s, H2Phase::Error);
                     return StepReturn::error(answer::NOT_CONNECTED);
+                }
+                // A redial waits out its back-off.
+                let now = dev_millis(&*s.syscalls);
+                if !super::dial_due(s, now) {
+                    return StepReturn::Continue;
                 }
                 // Tagged with our module index (see
                 // modules/foundation/http/client/mod.rs), so a
@@ -194,7 +199,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         return StepReturn::error(answer::INVALID);
                     }
                 }
-                s.client.connect_start_ms = dev_millis(&*s.syscalls);
+                s.client.connect_start_ms = super::dial_anchor(s, s.client.connect_start_ms, now);
                 set_phase(s, H2Phase::WaitConnect);
                 return StepReturn::Continue;
             }
@@ -227,6 +232,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         s.client.conn_id = c.conn_id;
                         s.client.conn_present = 1;
                         s.client.peer_closed = 0;
+                        super::dial_settled(s);
                         log(s, b"[http] connected (h2c)");
                         // A session stage that negotiated HTTP/1.1 has
                         // promised the origin that, not h2.
@@ -244,23 +250,30 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     } else if msg_type == NET_MSG_ERROR {
                         // A connect failure carries our requester tag; ignore
                         // another consumer's error on a fanned net_in.
-                        let (eanswer, etag) = net_proto::error_parts(core::slice::from_raw_parts(
+                        let (e, etag) = net_proto::error_parts(core::slice::from_raw_parts(
                             buf.add(NET_FRAME_HDR),
                             payload_len,
                         ))
-                        .map_or(
-                            (answer::FAILED, net_proto::REQUESTER_TAG_NONE),
-                            |(_, e, tag)| (super::dial_answer(e), tag),
-                        );
+                        .map_or((0, net_proto::REQUESTER_TAG_NONE), |(_, e, tag)| (e, tag));
                         if etag == 0 || etag == dev_requester_tag(sys) {
+                            // A busy transport is waited out and dialled
+                            // again (see `h1`).
+                            let anchor = s.client.connect_start_ms;
+                            if super::dial_retry(s, e, anchor, dev_millis(sys)) {
+                                set_phase(s, H2Phase::Connecting);
+                                return StepReturn::Continue;
+                            }
                             log(s, b"[http] connect error");
                             s.client.fail_cause = super::CAUSE_CONNECT;
                             set_phase(s, H2Phase::Error);
-                            return StepReturn::error(eanswer);
+                            return StepReturn::error(super::dial_answer(e));
                         }
                     }
                 }
-                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms) >= CONNECT_TIMEOUT_MS {
+                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms)
+                    >= super::connect_timeout(s)
+                {
+                    super::dial_settled(s);
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = super::CAUSE_CONNECT;
                     set_phase(s, H2Phase::Error);

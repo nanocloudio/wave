@@ -40,20 +40,14 @@ use fluxor_abi as abi;
 use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
 use fluxor_rt::*;
 
-// SHA-1 for MESSAGE-INTEGRITY. Mounted before the core, which calls it by
-// bare name — the same arrangement `modules/foundation/http/wire/ws.rs` uses for the WebSocket accept
-// value, and for the same reason: the SDK is the repo set's one crypto owner.
-use fluxor_sdk::crypto::sha1::sha1;
-
-// The message mechanics, included FLAT rather than mounted as a submodule.
-// The core computes MESSAGE-INTEGRITY and calls `sha1` by bare name, which is
-// how `modules/foundation/http/wire/ws.rs` mounts the WebSocket frame core: a
-// submodule would put the
-// SDK's crypto out of the core's scope.
+// The message mechanics, included FLAT rather than mounted as a submodule, so
+// the client and the module share one scope with the core. MESSAGE-INTEGRITY's
+// HMAC-SHA-1 comes with it: the core names the SDK's `crypto::hmac_sha1` by
+// full path — the SDK stays the repo set's one crypto owner.
 include!("../../common/stun_core.rs");
 
 // The client's transaction schedule. A plain submodule, unlike `stun_core`:
-// it computes no MESSAGE-INTEGRITY and so needs nothing in scope by bare name.
+// it names nothing from the core and so needs none of its scope.
 // Where the client sends, named once as `host[:port]` — the same core the
 // other datagram connectors take their peer from.
 #[path = "../../common/dg_authority.rs"]

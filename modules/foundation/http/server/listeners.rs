@@ -32,20 +32,26 @@ use super::{
 
 /// Additional listeners beyond the static `port`, bound from the
 /// pre-leased pool. Small: listener churn is operator-rate.
+#[cfg(feature = "dyn_tables")]
 pub(crate) const MAX_DYN_LISTENERS: usize = 8;
 
 // Reconciler bind states for one pooled listener.
 /// Desired, CMD_BIND not yet issued.
+#[cfg(feature = "dyn_tables")]
 const LISTENER_IDLE: u8 = 0;
 /// CMD_BIND issued; awaiting MSG_BOUND or the bind's refusal.
+#[cfg(feature = "dyn_tables")]
 const LISTENER_BINDING: u8 = 1;
 /// MSG_BOUND seen — accepts on this port are claimed.
+#[cfg(feature = "dyn_tables")]
 const LISTENER_BOUND: u8 = 2;
 /// The bind was refused (port not leased) — not retried, never accepts.
+#[cfg(feature = "dyn_tables")]
 const LISTENER_REFUSED: u8 = 3;
 
 /// One desired listener row (table-consumer half). `tls=1` is recorded
 /// but not bound in P3 (see the module comment).
+#[cfg(feature = "dyn_tables")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ListenerRow {
@@ -56,6 +62,7 @@ pub(crate) struct ListenerRow {
     pub(crate) used: u8,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl ListenerRow {
     const fn new() -> Self {
         Self {
@@ -73,6 +80,7 @@ impl ListenerRow {
 
 /// One runtime bind record (reconciler half). NOT part of the table, so
 /// it survives a LOST shadow-swap of the desired set.
+#[cfg(feature = "dyn_tables")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BoundListener {
@@ -83,6 +91,7 @@ pub(crate) struct BoundListener {
     pub(crate) conn_id: i32,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl BoundListener {
     const fn new() -> Self {
         Self {
@@ -98,6 +107,7 @@ impl BoundListener {
 /// driven) plus the reconciler's runtime bind records. Default-off: an
 /// unconfigured `listeners_prefix` leaves every field zero-init and the
 /// pump a no-op, so the server is byte-identical.
+#[cfg(feature = "dyn_tables")]
 #[repr(C)]
 pub struct DynListeners {
     pub(crate) live: [ListenerRow; MAX_DYN_LISTENERS],
@@ -109,6 +119,7 @@ pub struct DynListeners {
     pub(crate) dropped: u32,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl DynListeners {
     fn arena(&mut self, shadow: bool) -> &mut [ListenerRow; MAX_DYN_LISTENERS] {
         if shadow {
@@ -121,6 +132,7 @@ impl DynListeners {
 
 /// The `<port>` tail of a `/dataplane/edge-listeners/<port>` key: the last
 /// '/'-delimited segment parsed as a u16. 0 (unparseable) is ignored.
+#[cfg(feature = "dyn_tables")]
 fn listener_port_of_key(key: &[u8]) -> u16 {
     let seg = match key.iter().rposition(|&b| b == b'/') {
         Some(i) => &key[i + 1..],
@@ -129,6 +141,7 @@ fn listener_port_of_key(key: &[u8]) -> u16 {
     (dyn_u32(seg) & 0xFFFF) as u16
 }
 
+#[cfg(feature = "dyn_tables")]
 impl TableSink for DynListeners {
     fn upsert(&mut self, key: &[u8], value: &[u8], shadow: bool) {
         let port = listener_port_of_key(key);
@@ -188,6 +201,7 @@ impl TableSink for DynListeners {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 impl DynListeners {
     /// A bound (accepting) dynamic listener owns `port`?
     fn port_is_bound(&self, port: u16) -> bool {
@@ -239,6 +253,7 @@ impl DynListeners {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 #[cfg(feature = "host-test")]
 impl DynListeners {
     pub fn test_new() -> Self {
@@ -267,7 +282,7 @@ impl DynListeners {
     pub const LISTENER_REFUSED: u8 = LISTENER_REFUSED;
 }
 
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 /// Enable the dynamic-listener subsystem on a booted module (as if
 /// `listeners_prefix` were configured), so `pump_listeners` reconciles
 /// injected desired rows. The consumer is marked subscribed and idle, so it
@@ -282,7 +297,7 @@ pub unsafe fn test_enable_listeners(state: *mut u8) {
     s.server.ltc.sub = super::table_consumer::SUB_OPEN; // skip SUBSCRIBE/relist
 }
 
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 /// Program one desired listener row (`/dataplane/edge-listeners/<port>` +
 /// `proto=tcp;tls=<0|1>`) directly, as if the listener table_consumer
 /// applied it.
@@ -294,7 +309,7 @@ pub unsafe fn test_inject_listener(state: *mut u8, key: &[u8], value: &[u8]) {
     s.server.listeners.upsert(key, value, false);
 }
 
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 /// Withdraw a desired listener row by key.
 ///
 /// # Safety
@@ -304,7 +319,7 @@ pub unsafe fn test_remove_listener(state: *mut u8, key: &[u8]) {
     s.server.listeners.remove(key, false);
 }
 
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 /// `(state, conn_id)` of the runtime bind record for `port`, if tracked.
 ///
 /// # Safety
@@ -315,11 +330,11 @@ pub unsafe fn test_listener_state(state: *mut u8, port: u16) -> Option<(u8, i32)
 }
 
 /// Listener bind-state discriminants for harness assertions.
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 pub const LISTENER_STATE_BINDING: u8 = LISTENER_BINDING;
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 pub const LISTENER_STATE_BOUND: u8 = LISTENER_BOUND;
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", feature = "dyn_tables"))]
 pub const LISTENER_STATE_REFUSED: u8 = LISTENER_REFUSED;
 
 /// Param setter for `listeners_prefix` (TLV tag 91). Empty leaves the
@@ -329,6 +344,19 @@ pub const LISTENER_STATE_REFUSED: u8 = LISTENER_REFUSED;
 /// # Safety
 /// `d` points at `len` readable bytes (the TLV value).
 pub(crate) unsafe fn set_listeners_prefix(s: &mut HttpState, d: *const u8, len: usize) {
+    #[cfg(not(feature = "dyn_tables"))]
+    {
+        let _ = d;
+        if len > 0 {
+            s.server.dyn_tables_refused = 1;
+        }
+    }
+    #[cfg(feature = "dyn_tables")]
+    set_listeners_prefix_on(s, d, len);
+}
+
+#[cfg(feature = "dyn_tables")]
+unsafe fn set_listeners_prefix_on(s: &mut HttpState, d: *const u8, len: usize) {
     let n = len.min(MAX_DYN_PREFIX);
     let dst = s.server.listeners_prefix.as_mut_ptr();
     let mut i = 0;
@@ -350,6 +378,14 @@ pub(crate) unsafe fn set_listeners_prefix(s: &mut HttpState, d: *const u8, len: 
 /// bind first, and its `MSG_BOUND` or refusal for a dynamic port
 /// then arrives through `demux_inbound` (which runs post-`bound`).
 pub(crate) unsafe fn pump_listeners(s: &mut HttpState) {
+    #[cfg(not(feature = "dyn_tables"))]
+    let _ = s;
+    #[cfg(feature = "dyn_tables")]
+    pump_listeners_on(s);
+}
+
+#[cfg(feature = "dyn_tables")]
+unsafe fn pump_listeners_on(s: &mut HttpState) {
     let prefix_len = s.server.listeners_prefix_len as usize;
     if prefix_len == 0 {
         return;
@@ -382,6 +418,7 @@ pub(crate) unsafe fn pump_listeners(s: &mut HttpState) {
 /// an unleased port and the refusal surfaces as an untagged `MSG_ERROR` in
 /// the demux (which flips the record to `LISTENER_REFUSED`, never retried).
 /// One bind is outstanding at a time, so that refusal names its bind.
+#[cfg(feature = "dyn_tables")]
 unsafe fn reconcile_listeners(s: &mut HttpState) {
     // 1. Bind newly-desired ports. Skip `tls=1` (P3 scope: cleartext).
     for li in 0..MAX_DYN_LISTENERS {
@@ -444,16 +481,20 @@ unsafe fn reconcile_listeners(s: &mut HttpState) {
 }
 
 /// The `NET_CMD_BIND` payload for `port`: `[port u16][flags]`, asking for
-/// the trace-context sideband on every connection the listener accepts. The
+/// the trace-context and send-credit sidebands on every connection the
+/// listener accepts. Each accepted connection's own grant arrives on its
+/// `MSG_ACCEPTED`, and only that is believed: a loopback half or a TLS
+/// session is not granted credit even under a listener that was. The
 /// transport makes the bind as the owner the kernel attests for `net_out`,
 /// so a workload instance binds its own address without naming it.
 #[inline]
 pub(crate) fn bind_payload(port: u16) -> [u8; net_proto::BIND_LEN] {
-    net_proto::bind(port, net_proto::flag::TRACE)
+    net_proto::bind(port, net_proto::flag::TRACE | net_proto::flag::CREDIT)
 }
 
 /// Issue a mid-life `CMD_BIND [port:u16 LE]` on `net_out` for a pooled
 /// listener. Returns false when the channel is unwired or full.
+#[cfg(feature = "dyn_tables")]
 unsafe fn listener_send_bind(s: &mut HttpState, port: u16) -> bool {
     if s.net_out_chan < 0 {
         return false;
@@ -478,5 +519,8 @@ unsafe fn listener_send_bind(s: &mut HttpState, port: u16) -> bool {
 /// to claim only accepts on a port this anchor owns.
 #[inline]
 pub(crate) unsafe fn is_listen_port(s: &HttpState, port: u16) -> bool {
-    port == s.server.port || s.server.listeners.port_is_bound(port)
+    #[cfg(feature = "dyn_tables")]
+    return port == s.server.port || s.server.listeners.port_is_bound(port);
+    #[cfg(not(feature = "dyn_tables"))]
+    return port == s.server.port;
 }

@@ -349,12 +349,14 @@ pub(crate) unsafe fn content_type_from_path(path: *const u8, plen: usize) -> &'s
 // selected backend and streams both ways; this table
 // is its runtime backend source.
 
+#[cfg_attr(not(feature = "dyn_tables"), allow(dead_code))]
 /// Host buffer per dynamic route, holding the CANONICAL `host[:port]`
 /// (`route_key::canonical_authority`): lowercased, one trailing dot
 /// stripped, the default port removed. A `host=` whose canonical form is
 /// longer, or that does not canonicalise, refuses the whole route and counts
 /// it dropped — never stored clipped, because half a name is another name.
 pub(crate) const MAX_DYN_HOST: usize = 64;
+#[cfg_attr(not(feature = "dyn_tables"), allow(dead_code))]
 /// The port a dynamic-route host is canonicalised against. This module
 /// speaks plaintext HTTP/1.1 on its listener, and a TLS terminator in front
 /// of it hands over the same bytes; a client that spells the default port
@@ -364,6 +366,7 @@ pub(crate) const DYN_ROUTE_DEFAULT_PORT: u16 = 80;
 /// refused at parse and counted as dropped, never truncated: half a name is
 /// another name.
 pub(crate) const MAX_BACKEND_AUTHORITY: usize = 64;
+#[cfg(feature = "dyn_tables")]
 /// One backend of a dynamic route.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -374,6 +377,7 @@ pub struct Backend {
     pub(crate) ready: bool,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl Backend {
     const fn new() -> Self {
         Self {
@@ -390,6 +394,7 @@ impl Backend {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 /// A runtime-programmed proxy route: host + path prefix + a weighted,
 /// readiness-gated backend set, plus a round-robin cursor.
 #[repr(C)]
@@ -410,6 +415,7 @@ pub struct DynRoute {
     pub(crate) used: u8,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl DynRoute {
     pub(crate) const fn new() -> Self {
         Self {
@@ -476,6 +482,7 @@ impl DynRoute {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 /// The dynamic-route arena plus its rebuild shadow. The
 /// table_consumer helper fills `shadow` during a relist and
 /// `swap_shadow` promotes it atomically; live requests only ever see a
@@ -490,6 +497,7 @@ pub struct DynRoutes {
     pub(crate) dropped: u32,
 }
 
+#[cfg(feature = "dyn_tables")]
 impl DynRoutes {
     fn arena(&mut self, shadow: bool) -> &mut [DynRoute; MAX_DYN_ROUTES] {
         if shadow {
@@ -500,6 +508,7 @@ impl DynRoutes {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 /// Split one `be=` entry into its parts from the right:
 /// `(<authority>, <w>, <r>)`. `None` for an entry with fewer than two
 /// colon-separated fields after the authority, an authority over
@@ -516,6 +525,7 @@ pub(crate) fn parse_backend(seg: &[u8]) -> Option<(&[u8], u32, u32)> {
     Some((authority, weight, ready))
 }
 
+#[cfg(feature = "dyn_tables")]
 /// Fill a `DynRoute` slot from `key` + compact `value`
 /// (`host=…;path=…;be=<authority>:<w>:<r>,…`). Returns the number of
 /// backends dropped: past `MAX_ROUTE_BACKENDS`, or refused by
@@ -576,6 +586,7 @@ fn dyn_fill(dst: &mut DynRoute, key: &[u8], value: &[u8]) -> Option<u32> {
     Some(dropped)
 }
 
+#[cfg(feature = "dyn_tables")]
 impl TableSink for DynRoutes {
     fn upsert(&mut self, key: &[u8], value: &[u8], shadow: bool) {
         // Reuse an existing slot with this key, else the first free one.
@@ -642,6 +653,7 @@ impl TableSink for DynRoutes {
 // arena directly to exercise matching / selection / overflow without a
 // full HttpState. No firmware symbol surface (the module is private
 // off `host-test`).
+#[cfg(feature = "dyn_tables")]
 #[cfg(feature = "host-test")]
 impl DynRoutes {
     pub fn test_new() -> Self {
@@ -676,6 +688,7 @@ impl DynRoutes {
     }
 }
 
+#[cfg(feature = "dyn_tables")]
 /// Match a request `host`/`path` against the dynamic-route table: host
 /// must match exactly (byte-wise, both sides already in the canonical
 /// `host[:port]` spelling `dyn_fill` stores and `proxy` derives), then the
@@ -698,6 +711,7 @@ pub fn match_dyn_route(dyn_routes: &DynRoutes, host: &[u8], path: &[u8]) -> i32 
     best
 }
 
+#[cfg(feature = "dyn_tables")]
 #[cfg(feature = "host-test")]
 /// Program one live dynamic route (`key` + compact `value`) directly
 /// into a booted http module's arena, as if the table-consumer applied

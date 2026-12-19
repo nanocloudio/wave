@@ -660,6 +660,19 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             }
         }
         if cur_send_offset(s) < cur_send_len(s) {
+            // A peer that stopped reading leaves the bytes here, inside its
+            // send credit, rather than on the lane. Past the stall limit
+            // with nothing taken, reset it: a GOAWAY could only queue behind
+            // the same unread bytes.
+            let limit = s.server.stall_ms;
+            let progress = cur_slot(s).map(|c| c.progress_ms).unwrap_or(0);
+            if sent <= 0 && limit != 0 && s.server.now_ms.saturating_sub(progress) >= limit as u64 {
+                super::count_deadline(s, super::DeadlineKind::Stall);
+                if let Some(cur) = cur_slot_mut(s) {
+                    cur.cut_short = 1;
+                }
+                return StepReturn::Done;
+            }
             return StepReturn::Continue;
         }
         if let Some(cur) = cur_slot_mut(s) {
@@ -2446,7 +2459,7 @@ unsafe fn emit_app_request(s: &mut HttpState, idx: i8) -> super::app::Emit {
         held,
         slot.end_stream_in != 0,
         super::app::declared_request_length(headers),
-        super::app::inline_room(target, headers, peer),
+        super::app::inline_room(s, target, headers, peer),
         slot.method_kind == super::super::wire::method::CONNECT
             || super::app::wants_continue(headers),
     );
@@ -2747,7 +2760,7 @@ unsafe fn forward_rx(s: &mut HttpState, i: usize) -> bool {
     }
     let n = (st.rx_len as usize)
         .min(st.app.req_credit as usize)
-        .min(super::super::exchange::BODY_MAX);
+        .min(super::app::body_max(s));
     let last = st.end_stream_in != 0 && n == st.rx_len as usize;
     if n == 0 && !last {
         return false;
@@ -3304,39 +3317,11 @@ unsafe fn queue_goaway(s: &mut HttpState, code: u32) {
     cur_h2_mut(s).sub = Sub::Closing;
 }
 
-// ── Outbound CMD_SEND helper (mirrors server.rs::net_send) ───────────────
-
-unsafe fn net_send(s: &mut HttpState, data: *const u8, len: usize) -> i32 {
-    if s.net_out_chan < 0 {
-        return 0;
-    }
-    let max_data = NET_BUF_SIZE - NET_FRAME_HDR - 2;
-    let to_send = len.min(max_data);
-    if to_send == 0 {
-        return 0;
-    }
-
-    let sys = &*s.syscalls;
-    let chan = s.net_out_chan;
-    let conn_id = cur_conn_id(s);
-    let scratch = s.net_buf.as_mut_ptr();
-    let payload_len = 2 + to_send;
-    let mut cb = [0u8; 2];
-    net_proto::put_conn_id(&mut cb, conn_id);
-    *scratch = NET_CMD_SEND;
-    *scratch.add(1) = (payload_len & 0xFF) as u8;
-    *scratch.add(2) = ((payload_len >> 8) & 0xFF) as u8;
-    *scratch.add(3) = cb[0];
-    *scratch.add(4) = cb[1];
-    core::ptr::copy_nonoverlapping(data, scratch.add(5), to_send);
-    let total = NET_FRAME_HDR + payload_len;
-    let written = (sys.channel_write)(chan, scratch, total);
-    if written >= total as i32 {
-        to_send as i32
-    } else {
-        0
-    }
-}
+// ── Outbound CMD_SEND ────────────────────────────────────────────────────
+//
+// The server's own: the per-send cap, the connection's send credit and the
+// byte and progress accounting are one path for h1, h2 and the proxy.
+use super::net_send;
 
 #[inline(always)]
 unsafe fn log(s: &HttpState, msg: &[u8]) {

@@ -5,20 +5,24 @@ compile the path; `fluxor ci` fails when this file and the constants
 disagree. Do not edit the tables by hand.
 
 The effective envelope is the SMALLEST ceiling on the path, which is rarely
-the layer being asked about. On aarch64 the HTTP slot and arena tables bound
-HTTPS concurrency, far below the transport underneath them. On rp2350 the TLS
-session table bounds it alone, at one: the HTTP tables there hold four, so a
-plaintext listener serves four connections while an HTTPS one serves a single
-connection at a time.
+the layer being asked about. The TLS row is the ceiling on the tls module's
+`sessions` parameter, not what an instance seats: an instance seats
+8 sessions on aarch64 and 1 on rp2350 unless its graph sets
+`sessions`, and each seat is module heap the graph pays for. So by default
+the tls instance bounds HTTPS concurrency on both targets, at 8 on aarch64
+and 1 on rp2350, while the HTTP tables there hold
+256 and 4. A plaintext rp2350 listener serves
+4 connections; an HTTPS one serves 1 at a time, or
+2 with `sessions: 2` (about 39 KiB of heap per seat).
 
 ## Per target
 
 | Layer | Constant | aarch64 (Pi 5, Linux host) | rp2350 | Owner | One past it |
 |---|---|---|---|---|---|
 | TCP connections | `ip::MAX_TCP_CONNS` | 65536 | 8 | Fluxor profile constant | SYN unanswered |
-| TLS sessions | `tls::MAX_SESSIONS` | 512 | 1 | Fluxor profile constant | accepted conn closed, `[tls] no session slot` |
-| HTTP slots | `http::MAX_CONCURRENT_CONNS` | 256 | 4 | Fluxor profile constant | idle keepalive evicted, else accept closed (`conns_refused_slots`) |
-| HTTP arena working set | `http::ARENA_WORKING_SET_CONNS` | 256 | 4 | Fluxor profile constant | accept closed (`conns_refused_arena`) |
+| TLS sessions | `tls::MAX_SESSIONS` | 512 | 2 | Fluxor profile constant | accepted conn closed, `[tls] no session slot` |
+| HTTP slots | `http::MAX_CONCURRENT_CONNS` | 256 | 4 | Wave, from the Fluxor profile (floor 2: rp2040 holds 2) | idle keepalive evicted, else accept closed (`conns_refused_slots`) |
+| HTTP arena working set | `http::ARENA_WORKING_SET_CONNS` | 256 | 4 | Wave, from the Fluxor profile (with the slots on an MCU) | accept closed (`conns_refused_arena`) |
 | HTTP receive buffer / conn | `http::RECV_BUF_SIZE` | 8192 | 2048 | Fluxor profile constant | demux stalls (`demux_stalls`) |
 | h2 streams / connection | `h2::MAX_STREAMS` | 16 | 16 | Wave | REFUSED_STREAM (`h2_streams_refused`) |
 | QUIC connections | `quic::MAX_CONNS` | 64 | 2 | Fluxor profile constant | stateless CONNECTION_REFUSED |

@@ -533,16 +533,42 @@ fn client_ingest(c: &mut H3Client, mut bytes: &[u8]) {
     }
 }
 
+/// This instance's HTTP/3 client state, or `None` when it holds none.
+///
+/// The state is a heap block taken at construction only by a client whose
+/// `h3` param is set (`alloc_h3` in the module root); every other instance
+/// leaves the pointer null. Every path here reaches the state through this or
+/// [`state_ptr`], so an instance without it finds every HTTP/3 path inert
+/// rather than reading through a null pointer.
+#[cfg(feature = "exchange")]
+pub(crate) fn state(s: &mut super::super::HttpState) -> Option<&mut H3Client> {
+    // SAFETY: null, or the block `alloc_h3` initialised and never frees; the
+    // borrow of `s` keeps this the only reference taken through it.
+    unsafe { s.h3_client.as_mut() }
+}
+
+/// [`state`] as a raw pointer, for the paths that hand `s` on to the
+/// provider and the transport while the exchange state is in use. The block
+/// lives beside the module state, not inside it, so reading and writing
+/// through the pointer between those calls aliases nothing in `s`; each
+/// access is a place expression, never a reference held across a call.
+fn state_ptr(s: &super::super::HttpState) -> Option<*mut H3Client> {
+    (!s.h3_client.is_null()).then_some(s.h3_client)
+}
+
 /// Retain the session identity until the transport accepts cancellation.
 pub(crate) unsafe fn close_session(s: &mut super::super::HttpState) -> bool {
-    if !s.h3_client.session.allocated {
+    let Some(c) = state_ptr(s) else {
+        return true;
+    };
+    if !(*c).session.allocated {
         return true;
     }
     let mut frame = [0u8; FRAME_HDR + mux::SESSION_ID_BYTES + 1 + mux::APP_ERROR_BYTES];
     frame[0] = mux::CMD_MUX_SESSION_CLOSE;
     let plen = (frame.len() - FRAME_HDR) as u16;
     frame[1..3].copy_from_slice(&plen.to_le_bytes());
-    mux::put_session_id(&mut frame[FRAME_HDR..], s.h3_client.session_id);
+    mux::put_session_id(&mut frame[FRAME_HDR..], (*c).session_id);
     frame[FRAME_HDR + 4] = mux::STATUS_OK;
     frame[FRAME_HDR + 5..].copy_from_slice(&0x10Cu64.to_le_bytes());
     if ((*s.syscalls).channel_write)(s.net_out_chan, frame.as_ptr(), frame.len())
@@ -550,14 +576,17 @@ pub(crate) unsafe fn close_session(s: &mut super::super::HttpState) -> bool {
     {
         return false;
     }
-    s.h3_client.session.allocated = false;
+    (*c).session.allocated = false;
     true
 }
 
 /// Reset exchange-local state while preserving the negotiated connection.
 #[cfg(feature = "exchange")]
 pub(crate) fn next_request(s: &mut super::super::HttpState) {
-    let c = &mut s.h3_client;
+    let head_only = s.client.method == super::exchange_http::method::HEAD;
+    let Some(c) = state(s) else {
+        return;
+    };
     c.state = if c.session.allocated {
         H3ClientState::Preamble
     } else {
@@ -574,7 +603,7 @@ pub(crate) fn next_request(s: &mut super::super::HttpState) {
     c.expected_len = None;
     c.trailers = false;
     c.informational = 0;
-    c.head_only = s.client.method == super::exchange_http::method::HEAD;
+    c.head_only = head_only;
     c.request_sent = false;
     c.request_offset = 0;
     c.fin_sent = false;
@@ -587,11 +616,14 @@ pub(crate) fn next_request(s: &mut super::super::HttpState) {
 /// End the exchange in flight where it stands: the requester aborted it.
 #[cfg(feature = "exchange")]
 pub(crate) fn abandon(s: &mut super::super::HttpState) {
+    let Some(c) = state(s) else {
+        return;
+    };
     if matches!(
-        s.h3_client.state,
+        c.state,
         H3ClientState::Opening | H3ClientState::AwaitingResponse
     ) {
-        s.h3_client.state = H3ClientState::Failed;
+        c.state = H3ClientState::Failed;
     }
 }
 
@@ -602,6 +634,9 @@ pub(crate) fn abandon(s: &mut super::super::HttpState) {
 ///
 /// `s` must be a live `HttpState` with its channels resolved.
 pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepReturn {
+    let Some(c) = state_ptr(s) else {
+        return StepReturn::error(-1);
+    };
     let sys = &*s.syscalls;
     let (in_chan, out_chan) = (s.net_in_chan, s.net_out_chan);
     if in_chan < 0 || out_chan < 0 {
@@ -613,24 +648,24 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
         s.client.phase = super::Phase::SendRequest;
         s.client.request_start_ms = now;
         s.client.progress_ms = now;
-        s.h3_client.head_only = s.client.method == super::exchange_http::method::HEAD;
+        (*c).head_only = s.client.method == super::exchange_http::method::HEAD;
     }
     let expired = |start, budget: u32| budget != 0 && now.wrapping_sub(start) >= u64::from(budget);
     if s.client.draining != 0
         || s.client.request_invalid != 0
-        || (!s.h3_client.body_emitted
+        || (!(*c).body_emitted
             && (expired(s.client.request_start_ms, s.client.client_total_ms)
                 || expired(s.client.progress_ms, s.client.client_stall_ms)
-                || (s.h3_client.fin_sent
-                    && s.h3_client.status == 0
+                || ((*c).fin_sent
+                    && (*c).status == 0
                     && expired(s.client.response_start_ms, s.client.client_header_ms))))
     {
-        if s.h3_client.state != H3ClientState::Failed {
+        if (*c).state != H3ClientState::Failed {
             s.client.fail_cause = super::CAUSE_TIMEOUT;
         }
-        s.h3_client.state = H3ClientState::Failed;
+        (*c).state = H3ClientState::Failed;
     }
-    if s.h3_client.state == H3ClientState::Failed {
+    if (*c).state == H3ClientState::Failed {
         #[cfg(feature = "exchange")]
         if super::provider::armed(s) {
             // The session outlives one failed request: the next request on
@@ -656,43 +691,43 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
     // A graph-driven response: its head goes once the status is known, and
     // its body as far as the requester's credit reaches.
     #[cfg(feature = "exchange")]
-    if driven && s.h3_client.status >= 200 && super::provider::answering(s) {
+    if driven && (*c).status >= 200 && super::provider::answering(s) {
         if !super::provider::head_given(s) {
-            let n = s.h3_client.head_block_len;
+            let n = (*c).head_block_len;
             let sp = s as *mut super::super::HttpState;
-            let block = core::slice::from_raw_parts(s.h3_client.head_block.as_ptr(), n);
+            let block = core::slice::from_raw_parts((*c).head_block.as_ptr(), n);
             response_head_fields(block, |name, value| {
                 super::provider::note_field(&mut *sp, name, value);
             });
-            if !super::provider::head_from_fields(s, s.h3_client.status) {
-                s.h3_client.state = H3ClientState::Failed;
+            if !super::provider::head_from_fields(s, (*c).status) {
+                (*c).state = H3ClientState::Failed;
                 return StepReturn::Continue;
             }
         }
-        if s.h3_client.body_len != 0 {
-            let src = s.h3_client.body.as_ptr();
-            let taken = super::provider::body(s, src, s.h3_client.body_len);
-            let c = &mut s.h3_client;
+        if (*c).body_len != 0 {
+            let src = (*c).body.as_ptr();
+            let taken = super::provider::body(s, src, (*c).body_len);
+            let c = &mut *c;
             c.body.copy_within(taken..c.body_len, 0);
             c.body_len -= taken;
             if taken > 0 {
                 s.client.progress_ms = now;
             }
-            if s.h3_client.body_len != 0 {
+            if c.body_len != 0 {
                 return StepReturn::Continue;
             }
         }
-        if s.h3_client.state == H3ClientState::Complete {
+        if (*c).state == H3ClientState::Complete {
             if super::provider::end(s) {
-                s.h3_client.body_emitted = true;
+                (*c).body_emitted = true;
                 s.client.phase = super::Phase::Done;
             }
             return StepReturn::Continue;
         }
     }
     let streaming = !driven;
-    if streaming && s.h3_client.body_len != 0 {
-        let c = &mut s.h3_client;
+    if streaming && (*c).body_len != 0 {
+        let c = &mut *c;
         if s.client.out_chan < 0 {
             c.body_len = 0;
         } else {
@@ -721,9 +756,9 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
     // Preamble means a session exists and its control and QPACK streams
     // are being opened. RFC 9114 §6.2.1 makes SETTINGS the first frame an
     // endpoint sends, so the request stream waits for that to finish.
-    if s.h3_client.state == H3ClientState::Preamble {
+    if (*c).state == H3ClientState::Preamble {
         let mut frame = [0u8; FRAME_HDR + mux::STREAM_DATA_PREFIX + 64];
-        if let Some((n, what)) = session_preamble_out(&s.h3_client.session, &mut frame) {
+        if let Some((n, what)) = session_preamble_out(&(*c).session, &mut frame) {
             let poll = (sys.channel_poll)(out_chan, super::super::POLL_OUT);
             // All-or-nothing: a partial mux frame would desync the
             // transport's reader. The preamble advances only once the whole
@@ -733,23 +768,23 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
                 && (poll as u32) & super::super::POLL_OUT != 0
                 && (sys.channel_write)(out_chan, frame.as_ptr(), n) == n as i32
             {
-                commit_session(&mut s.h3_client.session, what);
+                commit_session(&mut (*c).session, what);
             }
-        } else if preamble_done(&s.h3_client.session) {
+        } else if preamble_done(&(*c).session) {
             // Preamble handed over: ask for the request stream, on the
             // session the transport named.
             let plen = mux::SESSION_ID_BYTES + 1;
             let mut open = [0u8; FRAME_HDR + mux::SESSION_ID_BYTES + 1];
             open[0] = mux::CMD_MUX_STREAM_OPEN;
             open[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-            mux::put_session_id(&mut open[FRAME_HDR..], s.h3_client.session_id);
+            mux::put_session_id(&mut open[FRAME_HDR..], (*c).session_id);
             open[FRAME_HDR + 4] = mux::STREAM_FLAG_BIDI;
             let poll = (sys.channel_poll)(out_chan, super::super::POLL_OUT);
             if poll > 0
                 && (poll as u32) & super::super::POLL_OUT != 0
                 && (sys.channel_write)(out_chan, open.as_ptr(), open.len()) == open.len() as i32
             {
-                s.h3_client.state = H3ClientState::Opening;
+                (*c).state = H3ClientState::Opening;
             }
         }
         // Either way, fall through: the answer to whatever was just sent
@@ -760,12 +795,12 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
 
     // The stream is granted: send the request on it, then FIN the request
     // half. Each is retried until the transport takes it whole.
-    if s.h3_client.state == H3ClientState::AwaitingResponse {
+    if (*c).state == H3ClientState::AwaitingResponse {
         client_send_request(s);
     }
 
     // Hand the body onward, once, the way the h1 client does (out[1]).
-    if s.h3_client.state == H3ClientState::Complete && !s.h3_client.body_emitted {
+    if (*c).state == H3ClientState::Complete && !(*c).body_emitted {
         {
             // One line per exchange, so a graph without out[1] wired still
             // shows whether the request completed and with what.
@@ -776,7 +811,7 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
                 lb[p] = c;
                 p += 1;
             }
-            let st = s.h3_client.status;
+            let st = (*c).status;
             lb[p] = b'0' + ((st / 100) % 10) as u8;
             lb[p + 1] = b'0' + ((st / 10) % 10) as u8;
             lb[p + 2] = b'0' + (st % 10) as u8;
@@ -786,15 +821,15 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
                 lb[p] = c;
                 p += 1;
             }
-            let n = s.h3_client.body_len.min(999);
+            let n = (*c).body_len.min(999);
             lb[p] = b'0' + ((n / 100) % 10) as u8;
             lb[p + 1] = b'0' + ((n / 10) % 10) as u8;
             lb[p + 2] = b'0' + (n % 10) as u8;
             p += 3;
             super::super::dev_log(sys, 3, lb.as_ptr(), p);
         }
-        if s.h3_client.body_len == 0 {
-            s.h3_client.body_emitted = true;
+        if (*c).body_len == 0 {
+            (*c).body_emitted = true;
         }
     }
     StepReturn::Continue
@@ -803,12 +838,15 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
 /// Read what the transport delivered — session events, the server's control
 /// and QPACK streams, and the response — bounded per step.
 unsafe fn ingress(s: &mut super::super::HttpState, now: u64) {
+    let Some(c) = state_ptr(s) else {
+        return;
+    };
     let sys = &*s.syscalls;
     let in_chan = s.net_in_chan;
     // The session is the link to the backend: its loss and its return are
     // reported to a requester as LINK.
     #[cfg(feature = "exchange")]
-    let had_session = s.h3_client.session.allocated;
+    let had_session = (*c).session.allocated;
     for _ in 0..8 {
         let poll = (sys.channel_poll)(in_chan, super::super::POLL_IN);
         if poll <= 0 || (poll as u32) & super::super::POLL_IN == 0 {
@@ -828,7 +866,7 @@ unsafe fn ingress(s: &mut super::super::HttpState, now: u64) {
         if plen > frame.len() {
             // A conforming provider cannot exceed its own bound. Fail the
             // exchange rather than decode a prefix as if it were whole.
-            s.h3_client.state = H3ClientState::Failed;
+            (*c).state = H3ClientState::Failed;
             continue;
         }
         let n = plen;
@@ -837,28 +875,18 @@ unsafe fn ingress(s: &mut super::super::HttpState, now: u64) {
             frame.as_mut_ptr(),
             n,
         );
-        let before = (
-            s.h3_client.state,
-            s.h3_client.recv_len,
-            s.h3_client.body_len,
-        );
-        client_mux_frame(&mut s.h3_client, msg_type, &frame[..n]);
-        if before
-            != (
-                s.h3_client.state,
-                s.h3_client.recv_len,
-                s.h3_client.body_len,
-            )
-        {
+        let before = ((*c).state, (*c).recv_len, (*c).body_len);
+        client_mux_frame(&mut *c, msg_type, &frame[..n]);
+        if before != ((*c).state, (*c).recv_len, (*c).body_len) {
             s.client.progress_ms = now;
         }
-        if s.h3_client.state == H3ClientState::Failed || s.h3_client.body_len != 0 {
+        if (*c).state == H3ClientState::Failed || (*c).body_len != 0 {
             break;
         }
     }
     #[cfg(feature = "exchange")]
     if super::provider::armed(s) {
-        let has_session = s.h3_client.session.allocated;
+        let has_session = (*c).session.allocated;
         if had_session && !has_session {
             s.client.fail_cause = super::CAUSE_LINK;
             if !super::provider::busy(s) {
@@ -875,15 +903,15 @@ unsafe fn ingress(s: &mut super::super::HttpState, now: u64) {
 /// when they happen rather than when the next request does.
 #[cfg(feature = "exchange")]
 pub(crate) unsafe fn idle(s: &mut super::super::HttpState) {
+    let Some(c) = state_ptr(s) else {
+        return;
+    };
     if s.net_in_chan < 0 {
         return;
     }
     // A finished exchange's state stands down, so a session the transport
     // announces now is adopted rather than ignored.
-    if matches!(
-        s.h3_client.state,
-        H3ClientState::Complete | H3ClientState::Failed
-    ) {
+    if matches!((*c).state, H3ClientState::Complete | H3ClientState::Failed) {
         next_request(s);
     }
     let now = super::super::dev_millis(&*s.syscalls);
@@ -965,6 +993,9 @@ pub fn configured_request(head: &RequestHead<'_>, out: &mut [u8]) -> usize {
 }
 
 unsafe fn send_stream_bytes(s: &mut super::super::HttpState, bytes: &[u8]) -> bool {
+    let Some(c) = state_ptr(s) else {
+        return false;
+    };
     if bytes.len() > mux::MUX_QUIC_STREAM_SEND_MAX {
         return false;
     }
@@ -972,8 +1003,8 @@ unsafe fn send_stream_bytes(s: &mut super::super::HttpState, bytes: &[u8]) -> bo
     let plen = mux::STREAM_DATA_PREFIX + bytes.len();
     frame[0] = mux::CMD_MUX_STREAM_SEND;
     frame[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-    mux::put_session_id(&mut frame[FRAME_HDR..], s.h3_client.session_id);
-    mux::put_stream_id(&mut frame[FRAME_HDR..], s.h3_client.stream_id);
+    mux::put_session_id(&mut frame[FRAME_HDR..], (*c).session_id);
+    mux::put_stream_id(&mut frame[FRAME_HDR..], (*c).stream_id);
     frame[FRAME_HDR + mux::STREAM_DATA_PREFIX..FRAME_HDR + plen].copy_from_slice(bytes);
     ((*s.syscalls).channel_write)(s.net_out_chan, frame.as_ptr(), FRAME_HDR + plen)
         == (FRAME_HDR + plen) as i32
@@ -982,14 +1013,17 @@ unsafe fn send_stream_bytes(s: &mut super::super::HttpState, bytes: &[u8]) -> bo
 /// Bound each send to the transport's maximum. Offsets advance only when the
 /// complete mux record was accepted, including headers larger than one record.
 unsafe fn client_send_request(s: &mut super::super::HttpState) {
-    if s.h3_client.fin_sent {
+    let Some(c) = state_ptr(s) else {
+        return;
+    };
+    if (*c).fin_sent {
         return;
     }
     if s.client.request_invalid != 0 {
-        s.h3_client.state = H3ClientState::Failed;
+        (*c).state = H3ClientState::Failed;
         return;
     }
-    if !s.h3_client.request_sent {
+    if !(*c).request_sent {
         let method = super::exchange_http::method_name(s.client.method);
         // The authority of the connection in hand: the module's, or the
         // record's on an open client. `configured_request` refuses an empty
@@ -1005,20 +1039,20 @@ unsafe fn client_send_request(s: &mut super::super::HttpState) {
         let mut req = [0u8; super::REQUEST_BUF_SIZE];
         let len = configured_request(&head, &mut req);
         if len == 0 {
-            s.h3_client.state = H3ClientState::Failed;
+            (*c).state = H3ClientState::Failed;
             return;
         }
-        let at = s.h3_client.request_offset;
+        let at = (*c).request_offset;
         let end = (at + mux::MUX_QUIC_STREAM_SEND_MAX).min(len);
         if !send_stream_bytes(s, &req[at..end]) {
             return;
         }
         s.client.progress_ms = super::super::dev_millis(&*s.syscalls);
-        s.h3_client.request_offset = end;
+        (*c).request_offset = end;
         if end < len {
             return;
         }
-        s.h3_client.request_sent = true;
+        (*c).request_sent = true;
     }
     if s.client.request_body_sent < s.client.request_body_len {
         let at = s.client.request_body_sent as usize;
@@ -1039,13 +1073,13 @@ unsafe fn client_send_request(s: &mut super::super::HttpState) {
     let mut close = [0u8; FRAME_HDR + mux::STREAM_DATA_PREFIX + 1];
     close[0] = mux::CMD_MUX_STREAM_CLOSE;
     close[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-    mux::put_session_id(&mut close[FRAME_HDR..], s.h3_client.session_id);
-    mux::put_stream_id(&mut close[FRAME_HDR..], s.h3_client.stream_id);
+    mux::put_session_id(&mut close[FRAME_HDR..], (*c).session_id);
+    mux::put_stream_id(&mut close[FRAME_HDR..], (*c).stream_id);
     close[FRAME_HDR + mux::STREAM_DATA_PREFIX] = mux::STATUS_OK;
     if ((*s.syscalls).channel_write)(s.net_out_chan, close.as_ptr(), close.len())
         == close.len() as i32
     {
-        s.h3_client.fin_sent = true;
+        (*c).fin_sent = true;
         s.client.response_start_ms = super::super::dev_millis(&*s.syscalls);
     }
 }

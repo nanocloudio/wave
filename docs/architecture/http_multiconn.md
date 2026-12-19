@@ -30,23 +30,30 @@ handlers and their helpers (`cur_slot`, `cur_slot_mut`,
 
 ## Per-target sizing
 
-The capacity tunables live in the `abi::config::http` profile of the
-SDK the modules build against, one profile per target class:
+The buffer sizes live in the `abi::config::http` profile of the SDK the
+modules build against, one profile per target class. The slot count and
+the working set are the server's own (`modules/foundation/http/server/mod.rs` "Connection
+slots"): the profile figure, floored at two wherever the TCP table has
+room for two connections beside the listener and one other (a broker
+session, an outbound dial):
 
 | Profile | `MAX_CONCURRENT_CONNS` | `ARENA_WORKING_SET_CONNS` | `RECV_BUF_SIZE` | `SEND_BUF_SIZE` |
 |---|---|---|---|---|
 | aarch64 (bcm2712, Linux host) | 256 | 256 | 8192 | 4100 |
 | wasm32 | 256 | 64 | 4096 | 4100 |
 | embedded (rp2350) | 4 | 4 | 2048 | 4100 |
-| embedded (rp2040) | 1 | 1 | 2048 | 4100 |
+| embedded (rp2040) | 2 | 2 | 2048 | 4100 |
 
 The two embedded rows are one profile that reads the silicon it is
 building for: four slots cost about 24 KiB, which is a tenth of the
-RP2350's arena and over a third of the RP2040's, so the smaller die
-serves one connection — a single-page local UI rather than a browser
-opening parallel sockets.
+RP2350's arena and over a third of the RP2040's. The SDK gives the smaller
+die one, and the server's floor lifts it to two: rp2040's four-connection
+TCP table holds the listener, a broker session and two HTTP connections,
+and the 12 KiB the second slot's buffers cost comes out of the 16 KiB the
+WebSocket retention buffer no longer commits on a graph that does not wire
+`ws_in`.
 
-`MAX_CONCURRENT_CONNS` matches fluxor's IP-module TCP connection
+`MAX_CONCURRENT_CONNS` sits under fluxor's IP-module TCP connection
 ceiling on host platforms. The slot table is the parallelism bound;
 an idle slot costs only its table entry, because its heap
 allocations are released on close. Per-slot `recv_buf`, `send_buf`,
@@ -233,14 +240,29 @@ headers a gateway cannot know in advance — and a block past
 
 ### Bodies in the HEAD
 
-A request body already received whole that fits the record rides inline in
-the HEAD, with no `MORE`, and the application grants nothing for it. One whose
-declared length (`Content-Length`) fits the record and `recv_buf` but which is
-still arriving is waited for — under the stall deadline — and then sent the
-same way; a chunked body goes inline only if it is already whole. A client
-that asked for `100 Continue`, a tunnel (`CONNECT`), and a body longer than
-one record get a HEAD with `MORE` at once, and their body follows on the
-application's credit.
+How much body a HEAD may carry is the application's to say: its
+`request_in` declares `inline_body` (the contract's `PAYLOAD_MAX` when it
+declares none) and `accepts_record`, and the composer writes the smallest of
+each among the applications `request_out` feeds into `app_inline_body`
+(param 135) and `app_record_limit` (param 136). `modules/foundation/http/server/app.rs` reads them
+through `inline_max`, `record_limit` and `body_max`, which every generation's
+HEAD and BODY writer goes through.
+
+A request body already received whole that fits the inline room — what the
+application takes inline, within the record bound beside the head's fields —
+rides in the HEAD, with no `MORE`, and the application grants nothing for it.
+One whose declared length (`Content-Length`) fits that room and `recv_buf`
+but which is still arriving is waited for — under the stall deadline — and
+then sent the same way; a chunked body goes inline only if it is already
+whole. A client that asked for `100 Continue`, a tunnel (`CONNECT`), and a
+body longer than the room get a HEAD with `MORE` at once, and their body
+follows on the application's credit, in BODY records no larger than the
+bound. An application declaring `inline_body = 0` (smtp does) hears of every
+body before a byte of it arrives. A request whose head — target, header
+fields, peer — cannot fit the bound with no body is answered 431 and never
+reaches the application; the composer refuses an application accepting
+records below `APP_RECORD_FLOOR` (1024), where that would turn away ordinary
+requests.
 
 ### Correlation
 

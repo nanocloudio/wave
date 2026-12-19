@@ -12,7 +12,8 @@
 #     type's default cap holds, carry params tag 0xEF (the instance's heap
 #     cap) with VB - VA == TB - TA: the cap grows by exactly the excess, so
 #     a chunked body counts every chunk;
-#   * a graph whose bodies the default holds carries no tag;
+#   * two graphs whose bodies the default holds, of different sizes, carry
+#     the same cap, below VA: within the default nothing grows it;
 #   * an explicit `heap.arena_bytes` is the tag's value, whatever the bodies;
 #   * the TA graph boots on the Linux runtime and serves the whole body.
 #
@@ -99,22 +100,27 @@ PY
 TA=$((300 * 1024))
 TB=$((300 * 1024 + 12345))
 SMALL=2
+SMALL_B=$((64 * 1024))
 EXPLICIT=$((40 * 1024 * 1024))
 
 CFG_A=$(graph sizing_a "$TA")
 CFG_B=$(graph sizing_b "$TB")
 CFG_SMALL=$(graph sizing_small "$SMALL")
+CFG_SMALL_B=$(graph sizing_small_b "$SMALL_B")
 CFG_EXPLICIT=$(graph sizing_explicit "$TA" "$EXPLICIT")
 
 VA=$(cap_of "$CFG_A")
 VB=$(cap_of "$CFG_B")
 VS=$(cap_of "$CFG_SMALL")
+VSB=$(cap_of "$CFG_SMALL_B")
 VE=$(cap_of "$CFG_EXPLICIT")
 [[ "$VA" =~ ^[0-9]+$ && "$VB" =~ ^[0-9]+$ ]] || fail "no single 0xEF cap in the packed params (A=$VA B=$VB)"
 (( VB - VA == TB - TA )) || fail "the cap grew by $((VB - VA)) for $((TB - TA)) more body bytes"
-[[ "$VS" == none ]] || fail "a $SMALL-byte body carries a cap ($VS); the type's default holds it"
+[[ "$VS" =~ ^[0-9]+$ ]] || fail "no single 0xEF cap for a $SMALL-byte body (S=$VS)"
+[[ "$VS" == "$VSB" ]] || fail "the cap moved from $VS to $VSB between a $SMALL-byte and a $SMALL_B-byte body; the type's default holds both"
+(( VS < VA )) || fail "a body the default holds carries $VS, not below the $VA a larger one needs"
 [[ "$VE" == "$EXPLICIT" ]] || fail "an explicit heap.arena_bytes of $EXPLICIT was packed as $VE"
-echo "  0xEF: $VA for $TA body bytes, +$((VB - VA)) for +$((TB - TA)); none within the default; explicit wins"
+echo "  0xEF: $VA for $TA body bytes, +$((VB - VA)) for +$((TB - TA)); $VS flat within the default; explicit wins"
 
 "$RUNTIME" --image "$WORK/sizing_a.img" \
     > "$WORK/run.log" 2>&1 < /dev/null &

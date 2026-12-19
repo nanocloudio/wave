@@ -14,7 +14,7 @@ use super::super::{
 };
 use super::{
     answer, build_request, is_foreign_frame, log, send_close_frame, HttpState, Phase,
-    CAUSE_CONNECT, CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT, CONNECT_TIMEOUT_MS,
+    CAUSE_CONNECT, CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT,
 };
 use fluxor_rt::StepReturn;
 
@@ -101,6 +101,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     return StepReturn::error(answer::INVALID);
                 }
                 log(s, b"[http] connecting");
+                super::dial_settled(s);
                 s.client.phase = Phase::Connecting;
                 continue;
             }
@@ -109,6 +110,11 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 if s.net_out_chan < 0 {
                     s.client.phase = Phase::Error;
                     return StepReturn::error(answer::NOT_CONNECTED);
+                }
+                // A redial waits out its back-off.
+                let now = dev_millis(&*s.syscalls);
+                if !super::dial_due(s, now) {
+                    return StepReturn::Continue;
                 }
                 // The tag (our module index) is echoed in MSG_CONNECTED so that
                 // when ip.net_out is fanned to another stream consumer (e.g. an
@@ -123,7 +129,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         return StepReturn::error(answer::INVALID);
                     }
                 }
-                s.client.connect_start_ms = dev_millis(&*s.syscalls);
+                s.client.connect_start_ms = super::dial_anchor(s, s.client.connect_start_ms, now);
                 s.client.phase = Phase::WaitConnect;
                 return StepReturn::Continue;
             }
@@ -159,6 +165,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         s.client.conn_id = c.conn_id;
                         s.client.conn_present = 1;
                         s.client.progress_ms = now;
+                        super::dial_settled(s);
                         log(s, b"[http] connected");
                         // The generation is the connection's: a session
                         // stage that negotiated h2 has promised the origin
@@ -200,23 +207,31 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     } else if msg_type == NET_MSG_ERROR {
                         // A connect failure carries our requester tag; ignore
                         // another consumer's.
-                        let (eanswer, etag) = net_proto::error_parts(core::slice::from_raw_parts(
+                        let (e, etag) = net_proto::error_parts(core::slice::from_raw_parts(
                             buf.add(NET_FRAME_HDR),
                             payload_len,
                         ))
-                        .map_or(
-                            (answer::FAILED, net_proto::REQUESTER_TAG_NONE),
-                            |(_, e, tag)| (super::dial_answer(e), tag),
-                        );
+                        .map_or((0, net_proto::REQUESTER_TAG_NONE), |(_, e, tag)| (e, tag));
                         if etag == 0 || etag == dev_requester_tag(sys) {
+                            // A busy transport (a full table, a session stage
+                            // mid-dial for someone else) is waited out and
+                            // dialled again: nothing of the request has gone.
+                            let anchor = s.client.connect_start_ms;
+                            if super::dial_retry(s, e, anchor, dev_millis(sys)) {
+                                s.client.phase = Phase::Connecting;
+                                return StepReturn::Continue;
+                            }
                             log(s, b"[http] connect error");
                             s.client.fail_cause = CAUSE_CONNECT;
                             s.client.phase = Phase::Error;
-                            return StepReturn::error(eanswer);
+                            return StepReturn::error(super::dial_answer(e));
                         }
                     }
                 }
-                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms) >= CONNECT_TIMEOUT_MS {
+                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms)
+                    >= super::connect_timeout(s)
+                {
+                    super::dial_settled(s);
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = CAUSE_CONNECT;
                     s.client.phase = Phase::Error;

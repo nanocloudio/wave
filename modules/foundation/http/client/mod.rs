@@ -96,7 +96,52 @@ pub(crate) const REQUEST_BODY_SIZE: usize = 256;
 #[cfg(feature = "exchange")]
 pub(crate) const REQUEST_BODY_SIZE: usize = super::exchange::PAYLOAD_MAX;
 
-pub(crate) const CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// The connect timeout in force, in the client's clock unit.
+pub(crate) fn connect_timeout(s: &HttpState) -> u64 {
+    u64::from(super::connect_timeout_ms(s))
+}
+
+/// Whether a dial may go now: no back-off is pending, or it has run out.
+pub(crate) fn dial_due(s: &HttpState, now: u64) -> bool {
+    s.client.dial_retries == 0 || now >= s.client.dial_due_ms
+}
+
+/// The clock a dial's connect timeout runs from: the first attempt's, kept
+/// across redials so a busy transport cannot stretch the timeout.
+pub(crate) fn dial_anchor(s: &HttpState, anchor: u64, now: u64) -> u64 {
+    if s.client.dial_retries == 0 {
+        now
+    } else {
+        anchor
+    }
+}
+
+/// A dial started at `anchor` was refused with `e`. True when it is to be
+/// tried again, the back-off armed: `e` is transient and the wait still ends
+/// inside the connect timeout. False, the refusal is final and the back-off
+/// is cleared for the next dial.
+///
+/// # Safety
+///
+/// `s.syscalls` is the live syscall table (for the log line).
+pub(crate) unsafe fn dial_retry(s: &mut HttpState, e: i8, anchor: u64, now: u64) -> bool {
+    let wait = u64::from(super::connection::dial_retry_wait_ms(s.client.dial_retries));
+    if !super::connection::dial_transient(e)
+        || now.wrapping_sub(anchor).saturating_add(wait) >= connect_timeout(s)
+    {
+        s.client.dial_retries = 0;
+        return false;
+    }
+    s.client.dial_retries = s.client.dial_retries.saturating_add(1);
+    s.client.dial_due_ms = now.saturating_add(wait);
+    log(s, b"[http] dial refused as busy; redialling");
+    true
+}
+
+/// The dial resolved (connected, or failed for good): the next starts fresh.
+pub(crate) fn dial_settled(s: &mut HttpState) {
+    s.client.dial_retries = 0;
+}
 
 /// The answer a dial's `MSG_ERROR` carries, as the step's answer, passed
 /// through as given: the byte is the network layer's (negative) answer. A
@@ -309,6 +354,10 @@ pub(crate) struct ClientState {
     pub(crate) window_update_pending: u8,
 
     pub(crate) connect_start_ms: u64,
+    /// Redials of the dial in flight that the transport refused as busy, and
+    /// when the next may go (`dial_retry`).
+    pub(crate) dial_retries: u8,
+    pub(crate) dial_due_ms: u64,
     pub(crate) request_start_ms: u64,
     pub(crate) response_start_ms: u64,
     pub(crate) progress_ms: u64,
@@ -374,6 +423,24 @@ pub(crate) unsafe fn parse_request_body(s: &mut HttpState, d: *const u8, len: us
         i += 1;
     }
     s.client.request_body_len = n as u16;
+}
+
+/// `request_queue`'s default, for the param schema: the exchange client's
+/// own, and the same figure in a build without it, where the param is inert.
+#[cfg(feature = "exchange")]
+pub(crate) const REQUEST_QUEUE_DEFAULT: u16 = provider::REQUEST_QUEUE_DEFAULT;
+#[cfg(not(feature = "exchange"))]
+pub(crate) const REQUEST_QUEUE_DEFAULT: u16 = if cfg!(target_arch = "aarch64") { 64 } else { 4 };
+
+/// The `request_queue` param: held for the exchange provider, which checks
+/// it at construction; inert in a build without one.
+pub(crate) fn set_request_queue(s: &mut HttpState, n: u16) {
+    #[cfg(feature = "exchange")]
+    {
+        s.client.ex.queue_max = n;
+    }
+    #[cfg(not(feature = "exchange"))]
+    let _ = (s, n);
 }
 
 // ── Init / post-params ────────────────────────────────────────────────────
@@ -446,7 +513,12 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) -> i32 {
     }
 
     #[cfg(feature = "exchange")]
-    provider::init(s);
+    {
+        let rc = provider::init(s);
+        if rc != 0 {
+            return rc;
+        }
+    }
 
     log(s, b"[http] client configured");
     0
@@ -481,6 +553,8 @@ pub(crate) unsafe fn dial(s: &mut HttpState) -> Option<bool> {
         &s.client.conn_authority[..n],
         s.client.default_port,
         tag,
+        // The client owns its lane alone, so a held send holds only itself.
+        0,
     )
 }
 

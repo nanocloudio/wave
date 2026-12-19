@@ -4,9 +4,9 @@
 //! A graph-driven client speaking HTTP/2 keeps one connection to its origin
 //! and opens a stream per exchange, so a requester holding several watches
 //! open and making calls beside them needs one connection rather than one
-//! module instance per request. Each exchange is collected by the provider
-//! (`provider.rs`) exactly as for HTTP/1.1, handed here once it is whole, and
-//! answered from its stream.
+//! module instance per request. Each exchange waits in the provider's queue
+//! (`provider.rs`) and has its body collected exactly as for HTTP/1.1, is
+//! handed here once it is whole, and is answered from its stream.
 //!
 //! # Streams
 //!
@@ -16,10 +16,11 @@
 //!   streams; it closes once the ones it carries have ended, and the next
 //!   request dials anew.
 //! - Up to [`STREAMS`] at once, fewer when the origin's
-//!   `SETTINGS_MAX_CONCURRENT_STREAMS` says so. One more request is
-//!   collected behind them; past that a request is answered 503, as on
-//!   HTTP/1.1. While no stream is open, requests wait in the channel instead,
-//!   so the burst a requester opens with reaches the connection whole.
+//!   `SETTINGS_MAX_CONCURRENT_STREAMS` says so. Up to `request_queue`
+//!   request heads wait behind them in the provider's queue; past that a
+//!   request is answered 503, as on HTTP/1.1. While no stream is open and
+//!   the queue is full, requests wait in the channel instead, so the burst a
+//!   requester opens with reaches the connection whole.
 //! - A stream's end is its own: RST_STREAM from the origin answers that
 //!   exchange alone — 503 for `REFUSED_STREAM` (it was not processed), 502
 //!   otherwise, an ABORT once its head has gone — and GOAWAY answers the
@@ -77,8 +78,8 @@ use super::super::{
 };
 use super::exchange_http::status;
 use super::{
-    log, provider, send_close_frame, AUTHORITY_MAX, CAUSE_CONNECT, CAUSE_LINK, CAUSE_TIMEOUT,
-    CONNECT_TIMEOUT_MS, GEN_H1, GEN_H2, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
+    connect_timeout, log, provider, send_close_frame, AUTHORITY_MAX, CAUSE_CONNECT, CAUSE_LINK,
+    CAUSE_TIMEOUT, GEN_H1, GEN_H2, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
 };
 
 /// Exchanges one connection carries at once.
@@ -446,6 +447,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) {
                 return;
             }
             s.client.streams.phase = DIALING;
+            super::dial_settled(s);
             dial(s, now);
         }
         DIALING => dial(s, now),
@@ -455,10 +457,14 @@ pub(crate) unsafe fn step(s: &mut HttpState) {
 }
 
 unsafe fn dial(s: &mut HttpState, now: u64) {
+    // A redial waits out its back-off.
+    if !super::dial_due(s, now) {
+        return;
+    }
     match super::dial(s) {
         Some(true) => {
             s.client.streams.phase = CONNECTING;
-            s.client.streams.connect_ms = now;
+            s.client.streams.connect_ms = super::dial_anchor(s, s.client.streams.connect_ms, now);
             log(s, b"[http] connecting (h2)");
         }
         Some(false) => {}
@@ -472,8 +478,10 @@ unsafe fn dial(s: &mut HttpState, now: u64) {
 
 /// Wait for the dial's answer: the connection, or the refusal tagged with
 /// this client's dial — a failed connect, a failed handshake (`REFUSED`
-/// from a session stage), or a stage not yet able to dial (`RETRY`). Each
-/// failure is the link's: the provider reports it and probes with backoff.
+/// from a session stage), or a stage not yet able to dial (`RETRY`). A busy
+/// transport is waited out and dialled again inside the connect timeout
+/// (`dial_retry`); any other failure is the link's: the provider reports it
+/// and probes with backoff.
 unsafe fn connecting(s: &mut HttpState, now: u64) {
     if s.net_in_chan < 0 {
         return;
@@ -503,6 +511,7 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
             }
             s.client.conn_id = c.conn_id;
             s.client.conn_present = 1;
+            super::dial_settled(s);
             let generation = super::negotiate(s, c.opening.alpn);
             log(s, b"[http] connected");
             let _ = provider::connected(s);
@@ -525,8 +534,13 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
         } else {
             None
         };
-        if let Some((_, _, tag)) = failed {
+        if let Some((_, e, tag)) = failed {
             if tag == 0 || tag == me {
+                let anchor = s.client.streams.connect_ms;
+                if super::dial_retry(s, e, anchor, now) {
+                    s.client.streams.phase = DIALING;
+                    return;
+                }
                 log(s, b"[http] connect error");
                 s.client.streams.phase = IDLE;
                 provider::fail(s, CAUSE_CONNECT);
@@ -534,7 +548,8 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
             }
         }
     }
-    if now.wrapping_sub(s.client.streams.connect_ms) >= CONNECT_TIMEOUT_MS {
+    if now.wrapping_sub(s.client.streams.connect_ms) >= connect_timeout(s) {
+        super::dial_settled(s);
         log(s, b"[http] connect timeout");
         s.client.streams.phase = IDLE;
         provider::fail(s, CAUSE_CONNECT);
@@ -564,7 +579,7 @@ unsafe fn run(s: &mut HttpState, now: u64) {
         }
     }
     if s.client.streams.phase == HANDSHAKE
-        && now.wrapping_sub(s.client.streams.connect_ms) >= CONNECT_TIMEOUT_MS
+        && now.wrapping_sub(s.client.streams.connect_ms) >= connect_timeout(s)
     {
         log(s, b"[http] h2 settings timeout");
         lost(s, CAUSE_CONNECT);
@@ -1317,7 +1332,7 @@ unsafe fn queue_control(s: &mut HttpState) {
     }
 }
 
-/// Open a stream for the exchange in hand, adopting the next collected one
+/// Open a stream for the exchange in hand, adopting the next waiting one
 /// first when the client's fields are free. True when a stream opened.
 unsafe fn claim(s: &mut HttpState, now: u64) -> bool {
     let st = &s.client.streams;

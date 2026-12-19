@@ -69,5 +69,19 @@ max_payload = 2440
 requires_contract = "channel"
 access = "read"
 
+# The window's storage, taken from the heap at construction as one block:
+# `max_packets` (tag 4) index entries of JITTER_ENTRY_BYTES (20, every ABI:
+# a repr(C) of integers) and a `pool_bytes` (tag 5) payload pool. `base` is
+# HEAP_BASE in mod.rs, the arena `module_facts!` declares: the block's header,
+# 16-byte rounding and canary. Defaults hold 16 packets of 20 ms PCMU:
+# 64 + 16 x 20 + 2624 = 3008 bytes. A video instance raises both — e.g.
+# max_packets = 128, pool_bytes = 128 x 1204 for a keyframe of 1200-byte
+# packets.
+[capacities]
+heap_per_param = { base = 64, params = [
+    { tag = 4, default = 16, bytes_each = 20 },
+    { tag = 5, default = 2624, bytes_each = 1 },
+] }
+
 [observability]
 exempt = "bounded reorder adapter — media throughput is observed at the rtp transport"

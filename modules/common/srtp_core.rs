@@ -5,10 +5,12 @@
 //! packet without allocating; platform hardware may replace that primitive
 //! behind the same bounded call boundary.
 
-// The SDK's AES-GCM primitive (the 128-bit AEAD and the raw block function)
-// and SHA-1, from the linked SDK crate.
+// The SDK's AES-GCM primitive (the 128-bit AEAD and the raw block function),
+// from the linked SDK crate, and its HMAC-SHA-1 for the AES_CM_128_HMAC_SHA1_80
+// authentication tag (RFC 3711 §4.2.1), streamed over the packet and its ROC
+// so neither is copied and no packet length falls outside the tag's coverage.
 use fluxor_sdk::crypto::aes_gcm;
-use fluxor_sdk::crypto::sha1 as sha1_core;
+use fluxor_sdk::crypto::hmac_sha1::{HmacSha1Key, HMAC_SHA1_LEN};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SrtpReplay {
@@ -240,34 +242,6 @@ pub fn srtcp_gcm_nonce(master_salt: &[u8; 12], ssrc: u32, index: u32) -> [u8; 12
     nonce
 }
 
-fn hmac_sha1(key: &[u8], data: &[u8], out: &mut [u8; 20]) {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        block[..20].copy_from_slice(&sha1_core::sha1(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = [0u8; 1600];
-    let mut n = 0;
-    while n < 64 {
-        inner[n] = block[n] ^ 0x36;
-        n += 1;
-    }
-    if 64 + data.len() > inner.len() {
-        return;
-    }
-    inner[64..64 + data.len()].copy_from_slice(data);
-    let inner_hash = sha1_core::sha1(&inner[..64 + data.len()]);
-    let mut outer = [0u8; 84];
-    n = 0;
-    while n < 64 {
-        outer[n] = block[n] ^ 0x5c;
-        n += 1;
-    }
-    outer[64..].copy_from_slice(&inner_hash);
-    *out = sha1_core::sha1(&outer);
-}
-
 fn aes_cm_xor(key: &[u8; 16], salt: &[u8; 14], ssrc: u32, index: u64, data: &mut [u8]) {
     let mut counter = [0u8; 16];
     counter[..14].copy_from_slice(salt);
@@ -297,13 +271,16 @@ fn aes_cm_xor(key: &[u8; 16], salt: &[u8; 14], ssrc: u32, index: u64, data: &mut
     }
 }
 
-/// Protect an SRTP AES_CM_128_HMAC_SHA1_80 packet. The packet contains the
-/// RTP header and plaintext payload; the 4-byte ROC is authenticated after the
-/// RTP bytes and the ten-byte truncated HMAC is appended.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "profile keys, packet identity, and bounded in-place buffer are all required by the SRTP ABI"
-)]
+/// Protect an SRTP AES_CM_128_HMAC_SHA1_80 packet in place. `packet` is the
+/// RTP header (`header_len` bytes) and plaintext payload followed by exactly
+/// `SRTP_AES_CM_TAG_LEN` bytes of room, where the ten-byte truncated HMAC
+/// goes: the slice states the packet's extent, as `unprotect_aes_cm_sha1_80`'s
+/// does. The 4-byte ROC is authenticated after the RTP bytes. Answers the
+/// protected length, `packet.len()`.
+///
+/// Prepares the auth key on every call. A session that protects more than one
+/// packet holds an [`HmacSha1Key`] built once at key install and calls
+/// [`protect_aes_cm_sha1_80_keyed`], which skips the two key-pad compressions.
 pub fn protect_aes_cm_sha1_80(
     enc_key: &[u8; 16],
     auth_key: &[u8; 20],
@@ -312,9 +289,27 @@ pub fn protect_aes_cm_sha1_80(
     index: u64,
     packet: &mut [u8],
     header_len: usize,
-    plain_len: usize,
 ) -> Option<usize> {
-    if header_len > plain_len || plain_len > packet.len().saturating_sub(SRTP_AES_CM_TAG_LEN) {
+    let mut auth = HmacSha1Key::new(auth_key);
+    let out = protect_aes_cm_sha1_80_keyed(enc_key, &auth, salt, ssrc, index, packet, header_len);
+    // The prepared states are as good as the key: wiped, not just dropped.
+    auth.wipe();
+    out
+}
+
+/// [`protect_aes_cm_sha1_80`] under an auth key already prepared: the per-packet
+/// path of a session, byte-identical to the one-shot form.
+pub fn protect_aes_cm_sha1_80_keyed(
+    enc_key: &[u8; 16],
+    auth: &HmacSha1Key,
+    salt: &[u8; 14],
+    ssrc: u32,
+    index: u64,
+    packet: &mut [u8],
+    header_len: usize,
+) -> Option<usize> {
+    let plain_len = packet.len().checked_sub(SRTP_AES_CM_TAG_LEN)?;
+    if header_len > plain_len {
         return None;
     }
     aes_cm_xor(
@@ -324,23 +319,35 @@ pub fn protect_aes_cm_sha1_80(
         index,
         &mut packet[header_len..plain_len],
     );
-    let mut auth = [0u8; 20];
-    let mut input = [0u8; 1600];
-    if plain_len + 4 > input.len() {
-        return None;
-    }
-    input[..plain_len].copy_from_slice(&packet[..plain_len]);
-    input[plain_len..plain_len + 4].copy_from_slice(&((index >> 16) as u32).to_be_bytes());
-    hmac_sha1(auth_key, &input[..plain_len + 4], &mut auth);
-    packet[plain_len..plain_len + SRTP_AES_CM_TAG_LEN]
-        .copy_from_slice(&auth[..SRTP_AES_CM_TAG_LEN]);
+    let roc = ((index >> 16) as u32).to_be_bytes();
+    let mut tag = [0u8; HMAC_SHA1_LEN];
+    auth.mac_parts(&[&packet[..plain_len], &roc], &mut tag);
+    packet[plain_len..plain_len + SRTP_AES_CM_TAG_LEN].copy_from_slice(&tag[..SRTP_AES_CM_TAG_LEN]);
     Some(plain_len + SRTP_AES_CM_TAG_LEN)
 }
 
-/// Authenticate and decrypt an AES-CM/SHA1-80 packet in place.
+/// Authenticate and decrypt an AES-CM/SHA1-80 packet in place. Prepares the
+/// auth key on every call; a session uses [`unprotect_aes_cm_sha1_80_keyed`].
 pub fn unprotect_aes_cm_sha1_80(
     enc_key: &[u8; 16],
     auth_key: &[u8; 20],
+    salt: &[u8; 14],
+    ssrc: u32,
+    index: u64,
+    packet: &mut [u8],
+    header_len: usize,
+) -> Option<usize> {
+    let mut auth = HmacSha1Key::new(auth_key);
+    let out = unprotect_aes_cm_sha1_80_keyed(enc_key, &auth, salt, ssrc, index, packet, header_len);
+    // The prepared states are as good as the key: wiped, not just dropped.
+    auth.wipe();
+    out
+}
+
+/// [`unprotect_aes_cm_sha1_80`] under an auth key already prepared.
+pub fn unprotect_aes_cm_sha1_80_keyed(
+    enc_key: &[u8; 16],
+    auth: &HmacSha1Key,
     salt: &[u8; 14],
     ssrc: u32,
     index: u64,
@@ -354,17 +361,12 @@ pub fn unprotect_aes_cm_sha1_80(
     if header_len > plain_len {
         return None;
     }
-    let mut input = [0u8; 1600];
-    if plain_len + 4 > input.len() {
-        return None;
-    }
-    input[..plain_len].copy_from_slice(&packet[..plain_len]);
-    input[plain_len..plain_len + 4].copy_from_slice(&((index >> 16) as u32).to_be_bytes());
-    let mut auth = [0u8; 20];
-    hmac_sha1(auth_key, &input[..plain_len + 4], &mut auth);
+    let roc = ((index >> 16) as u32).to_be_bytes();
+    let mut tag = [0u8; HMAC_SHA1_LEN];
+    auth.mac_parts(&[&packet[..plain_len], &roc], &mut tag);
     let mut diff = 0u8;
     for i in 0..SRTP_AES_CM_TAG_LEN {
-        diff |= auth[i] ^ packet[plain_len + i];
+        diff |= tag[i] ^ packet[plain_len + i];
     }
     if diff != 0 {
         return None;

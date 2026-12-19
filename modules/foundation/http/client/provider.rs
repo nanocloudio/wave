@@ -83,30 +83,72 @@
 //!
 //! # Concurrency
 //!
-//! Over HTTP/1.1 one request is performed at a time and one more is collected
-//! behind it; a third is answered 503. Over HTTP/2 each request is handed to
-//! a stream on one shared connection (`h2_streams.rs`), so as many are
-//! performed at once as the connection carries streams, with one more
-//! collected behind them.
+//! Over HTTP/1.1 one request is performed at a time. Over HTTP/2 each request
+//! is handed to a stream on one shared connection (`h2_streams.rs`), so as
+//! many are performed at once as the connection carries streams.
+//!
+//! Behind what is being performed, up to `request_queue` request HEADs wait
+//! their turn, in the order they came, in a block taken from the heap when
+//! `request_in` is wired (`QUEUE_HEAD_BYTES` per head, and room for one HEAD
+//! of a whole record besides: a HEAD record — target, meta and any body it
+//! carries inline — is stored as it arrived). A waiting
+//! request holds its head and nothing else: no request-body credit is granted
+//! until it is the next to be performed, so a requester sends no body bytes
+//! for it until then. Its turn come, its head moves into the phase machine's
+//! fields, the credit for the rest of its body is granted, its BODY records
+//! land there directly, and it is performed once the body is whole. A HEAD
+//! that finds the queue full is answered 503 (`RAISED`, the contract's busy
+//! outcome) rather than dropped — or, while nothing in flight could be
+//! waiting on a record behind it, left on the channel until there is room.
+//!
+//! A waiting request's wait is bounded: past its own `client_total_ms` from
+//! the moment its HEAD was read (`connect_timeout_ms` when that is 0) it is
+//! answered 504 without being performed. Its connection, once its turn
+//! comes, then runs under `connect_timeout_ms` from the first dial as any
+//! other, busy redials included, and its exchange under the client deadlines
+//! from there.
 
 use super::super::abi::contracts::net::net_proto::Target;
 use super::super::exchange::{
-    abort, flag, link, meta_fields, op, parse_request, write_abort, write_credit, write_link,
-    write_response_head, Collector, ExchangeId, MetaWriter, Record, Refuse, HDR, META_KEY_MAX,
-    RECORD_MAX, RESP_HEAD_FIXED,
+    abort, flag, link, meta_fields, op, parse_request, record_id, record_kind, write_abort,
+    write_credit, write_link, write_response_head, ExchangeId, MetaWriter, Record, Refuse, HDR,
+    META_KEY_MAX, RECORD_MAX, RESP_HEAD_FIXED,
 };
-use super::super::{dev_channel_port, dev_millis, ExchangeOutbox, HttpState};
+use super::super::{dev_channel_port, dev_millis, heap_alloc, ExchangeOutbox, HttpState};
 use super::exchange_http::{self, method, status, Http};
 use super::{
     log, Phase, AUTHORITY_MAX, CAUSE_CONNECT, CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT, MAX_PATH_LEN,
     REQUEST_BODY_SIZE, REQUEST_HEADERS_MAX,
 };
 
-/// Collects one request whole while another is performed. Its meta is held
-/// to the wire block it becomes: a field takes one byte fewer as meta than as
-/// a header line.
-pub(crate) type RequestCollector =
-    Collector<Http, 1, MAX_PATH_LEN, REQUEST_HEADERS_MAX, REQUEST_BODY_SIZE>;
+/// The queue room each waiting request head is given (`request_queue` of
+/// them, with [`QUEUE_FIXED_BYTES`], make the block): an entry's own header
+/// plus the HEAD record as it arrived — target, meta and any body bytes
+/// carried inline. Room, not a slot: short heads leave theirs to longer ones.
+/// The manifest's `heap_when_wired` rule on `request_in` charges
+/// `request_queue` × this, plus [`QUEUE_FIXED_BYTES`] and
+/// [`QUEUE_BLOCK_OVERHEAD`] once; `manifest_contract` holds them equal.
+pub const QUEUE_HEAD_BYTES: u32 = 2048;
+/// Room beyond the per-head share, so that one HEAD of a whole record — a
+/// requester's full inline body — always fits an empty queue, whatever
+/// `request_queue` says: a queue of one holds what the collector it replaced
+/// held.
+pub const QUEUE_FIXED_BYTES: u32 = (ENTRY_HDR + RECORD_MAX) as u32 - QUEUE_HEAD_BYTES;
+/// The queue block's own heap overhead, charged once: the 8-byte block
+/// header, the 4-byte canary and the rounding to 16.
+pub const QUEUE_BLOCK_OVERHEAD: u32 = 32;
+/// `request_queue`'s default: the heads that wait behind the exchanges being
+/// performed. Four on the MCUs, where the queue is 14 KiB of heap charged only
+/// to an instance that wires `request_in`, in place of a 10 KiB collector slot
+/// every `exchange` instance carried in its state; 64 on aarch64, where a
+/// fanned-in requester can open a burst of that order.
+pub const REQUEST_QUEUE_DEFAULT: u16 = if cfg!(target_arch = "aarch64") { 64 } else { 4 };
+/// The most heads `request_queue` may name: 2 MiB of queue.
+pub const REQUEST_QUEUE_MAX: u16 = 1024;
+/// A queue entry's header: `[record_len u16][_ u16][credit u32][since_ms u64]`
+/// — the record's length, response credit granted while it waited, and when
+/// its HEAD was read.
+const ENTRY_HDR: usize = 16;
 
 /// The response meta any generation assembles from the origin's fields.
 pub(crate) const RESP_META_MAX: usize = 2048;
@@ -182,12 +224,30 @@ pub(crate) struct Provider {
     request_chan: i32,
     /// out[9]: `response_out`.
     response_chan: i32,
-    collector: RequestCollector,
-    /// A request is held in the collector: `queued_id` names it.
-    queued: u8,
-    /// The held request is complete and waits to be performed.
-    ready: u8,
-    queued_id: ExchangeId,
+    /// The waiting request heads, oldest first (`ENTRY_HDR` then the record,
+    /// packed): `queue_used` of `queue_cap` bytes, `queue_heads` entries of
+    /// at most `queue_max`. A heap block taken at construction when
+    /// `request_in` is wired; null otherwise, and then nothing is queued.
+    queue: *mut u8,
+    queue_cap: u32,
+    queue_used: u32,
+    queue_heads: u16,
+    /// The `request_queue` param: heads held at once.
+    pub(crate) queue_max: u16,
+    /// A head taken off the queue whose body is still arriving: its fields
+    /// are in the phase machine's, `staged_id` names it, and its BODY records
+    /// land in `request_body` under the credit granted when it was taken. It
+    /// is performed once `staged_more` clears.
+    staging: u8,
+    staged_more: u8,
+    staged_held: u8,
+    /// Its `content-length`, when it named one, which the whole body must
+    /// equal.
+    staged_has_len: u8,
+    staged_len: u64,
+    staged_id: ExchangeId,
+    staged_credit: u32,
+    staged_since_ms: u64,
     in_rec: [u8; RECORD_MAX],
 
     /// The response record being composed, `out_len` bytes so far; 0 when
@@ -240,15 +300,34 @@ pub(crate) struct Provider {
     pub(crate) resp_over: u8,
 }
 
-/// Wire the exchange ports. Both are optional: a graph using the client in its
-/// one-shot param form wires neither, and `armed()` stays false.
-pub(crate) unsafe fn init(s: &mut HttpState) {
+/// Wire the exchange ports, and take the request queue when `request_in` is
+/// wired. Both ports are optional: a graph using the client in its one-shot
+/// param form wires neither, takes no queue, and `armed()` stays false.
+/// Non-zero refuses construction: the queue is what the composer charged the
+/// instance for (`heap_when_wired` on `request_in`), so a heap that cannot
+/// give it is a cap set below the type's figure.
+pub(crate) unsafe fn init(s: &mut HttpState) -> i32 {
     let sys = &*s.syscalls;
     s.client.ex.request_chan = dev_channel_port(sys, 0, 8);
     s.client.ex.response_chan = dev_channel_port(sys, 1, 9);
-    // Constructed, not left as the zeroed state it arrives in: an empty
-    // collector's owed refusal is `None`, and zero bytes do not spell that.
-    s.client.ex.collector = RequestCollector::new();
+    let x = &mut s.client.ex;
+    if x.queue_max == 0 || x.queue_max > REQUEST_QUEUE_MAX {
+        log(s, b"[http] request_queue is 1 to 1024");
+        return super::answer::INVALID;
+    }
+    if s.client.ex.request_chan < 0 {
+        return 0;
+    }
+    let cap = QUEUE_FIXED_BYTES + u32::from(s.client.ex.queue_max) * QUEUE_HEAD_BYTES;
+    let block = heap_alloc(sys, cap);
+    if block.is_null() {
+        log(s, b"[http] request queue does not fit the heap cap");
+        return -12;
+    }
+    let x = &mut s.client.ex;
+    x.queue = block;
+    x.queue_cap = cap;
+    0
 }
 
 /// Is this client driven by the graph rather than by params?
@@ -270,7 +349,8 @@ pub(crate) fn probing(s: &HttpState) -> bool {
 pub(crate) fn quiet(s: &HttpState) -> bool {
     let x = &s.client.ex;
     x.live == 0
-        && x.queued == 0
+        && x.queue_heads == 0
+        && x.staging == 0
         && !x.out_box.holding()
         && !x.ctl_box.holding()
         && x.owe_down == 0
@@ -305,6 +385,133 @@ unsafe fn ctl_refuse(s: &mut HttpState, id: ExchangeId, code: u16) -> bool {
         return false;
     };
     ctl_send(s, n)
+}
+
+// ── The request queue ───────────────────────────────────────────────────
+//
+// Entries are packed oldest first from the block's start: `ENTRY_HDR`, then
+// the HEAD record as it was read. Taking the oldest moves the rest down — at
+// most `queue_used` bytes, once per request performed — which keeps every
+// entry whole and the order the order they came in.
+
+/// Whether a head of `len` record bytes has room.
+fn queue_has_room(x: &Provider, len: usize) -> bool {
+    !x.queue.is_null()
+        && x.queue_heads < x.queue_max
+        && x.queue_used as usize + ENTRY_HDR + len <= x.queue_cap as usize
+}
+
+/// Whether the queue holds as many heads as it may.
+#[cfg(feature = "h2")]
+fn queue_full(x: &Provider) -> bool {
+    x.queue.is_null() || x.queue_heads >= x.queue_max
+}
+
+/// The entry at byte `at`: its record's length, the response credit granted
+/// while it waited, and when its HEAD was read.
+unsafe fn entry_at(x: &Provider, at: usize) -> (usize, u32, u64) {
+    let e = core::slice::from_raw_parts(x.queue.add(at), ENTRY_HDR);
+    (
+        usize::from(u16::from_le_bytes([e[0], e[1]])),
+        u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+        u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]),
+    )
+}
+
+/// The record of the entry at byte `at`, `len` bytes long.
+unsafe fn entry_record<'a>(x: &Provider, at: usize, len: usize) -> &'a [u8] {
+    core::slice::from_raw_parts(x.queue.add(at + ENTRY_HDR), len)
+}
+
+/// The byte offset of the waiting head for `id`.
+unsafe fn queue_find(x: &Provider, id: &ExchangeId) -> Option<usize> {
+    let mut at = 0usize;
+    for _ in 0..x.queue_heads {
+        let (len, _, _) = entry_at(x, at);
+        if record_id(entry_record(x, at, len)).as_ref() == Some(id) {
+            return Some(at);
+        }
+        at += ENTRY_HDR + len;
+    }
+    None
+}
+
+/// Append `rec`, read at `now`, as the newest waiting head. The caller has
+/// checked [`queue_has_room`].
+unsafe fn queue_push(x: &mut Provider, rec: &[u8], now: u64) {
+    let at = x.queue_used as usize;
+    let mut hdr = [0u8; ENTRY_HDR];
+    hdr[0..2].copy_from_slice(&(rec.len() as u16).to_le_bytes());
+    hdr[8..16].copy_from_slice(&now.to_le_bytes());
+    core::ptr::copy_nonoverlapping(hdr.as_ptr(), x.queue.add(at), ENTRY_HDR);
+    core::ptr::copy_nonoverlapping(rec.as_ptr(), x.queue.add(at + ENTRY_HDR), rec.len());
+    x.queue_used += (ENTRY_HDR + rec.len()) as u32;
+    x.queue_heads += 1;
+}
+
+/// Remove the entry at byte `at`, moving those after it down.
+unsafe fn queue_remove(x: &mut Provider, at: usize) {
+    let (len, _, _) = entry_at(x, at);
+    let end = at + ENTRY_HDR + len;
+    let used = x.queue_used as usize;
+    core::ptr::copy(x.queue.add(end), x.queue.add(at), used - end);
+    x.queue_used = (used - (end - at)) as u32;
+    x.queue_heads -= 1;
+}
+
+/// Add response credit to the waiting head at byte `at`.
+unsafe fn queue_credit(x: &mut Provider, at: usize, bytes: u32) {
+    let (_, credit, _) = entry_at(x, at);
+    let credit = credit.saturating_add(bytes).to_le_bytes();
+    core::ptr::copy_nonoverlapping(credit.as_ptr(), x.queue.add(at + 4), 4);
+}
+
+/// Forget every waiting head and the one being staged.
+fn queue_clear(x: &mut Provider) {
+    x.queue_used = 0;
+    x.queue_heads = 0;
+    x.staging = 0;
+}
+
+/// How long a request may wait for its turn: its own whole-request budget,
+/// or the connect timeout when that is off, so the wait is always bounded.
+fn wait_limit_ms(s: &HttpState) -> u64 {
+    match s.client.client_total_ms {
+        0 => super::connect_timeout(s),
+        ms => u64::from(ms),
+    }
+}
+
+/// Answer, 504, every waiting head (and the one being staged) that has
+/// waited past [`wait_limit_ms`], oldest first, as far as the control record
+/// allows.
+unsafe fn expire_waiting(s: &mut HttpState) {
+    let now = dev_millis(&*s.syscalls);
+    let limit = wait_limit_ms(s);
+    let x = &s.client.ex;
+    if x.staging != 0 && now.wrapping_sub(x.staged_since_ms) >= limit {
+        let id = x.staged_id;
+        if !ctl_refuse(s, id, status::GATEWAY_TIMEOUT) {
+            return;
+        }
+        s.client.ex.staging = 0;
+    }
+    while s.client.ex.queue_heads != 0 {
+        let x = &s.client.ex;
+        let (len, _, since) = entry_at(x, 0);
+        if now.wrapping_sub(since) < limit {
+            // Oldest first: nothing behind it has waited longer.
+            break;
+        }
+        let Some(id) = record_id(entry_record(x, 0, len)) else {
+            queue_remove(&mut s.client.ex, 0);
+            continue;
+        };
+        if !ctl_refuse(s, id, status::GATEWAY_TIMEOUT) {
+            return;
+        }
+        queue_remove(&mut s.client.ex, 0);
+    }
 }
 
 // ── Taking requests ─────────────────────────────────────────────────────
@@ -353,6 +560,10 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
         }
         ctl_send(s, n);
     }
+    // A request waits only so long for its turn.
+    if !s.client.ex.ctl_box.holding() && s.client.ex.owe_down == 0 && s.client.ex.owe_up == 0 {
+        expire_waiting(s);
+    }
     for _ in 0..RECORDS_PER_STEP {
         let x = &s.client.ex;
         // A request read while a LINK is owed would be read before the
@@ -361,16 +572,20 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
         if x.ctl_box.holding() || x.owe_down != 0 || x.owe_up != 0 {
             break;
         }
-        // Over HTTP/2 a whole request waits in the collector until its
-        // connection can open a stream for it. While no stream is open
-        // nothing waits on a credit or an abort behind it, so the next
-        // request waits in the channel rather than being refused busy: the
-        // burst a requester opens with reaches the connection whole. With
-        // streams open the records behind may be their credits, and a
-        // request still being collected needs its BODY records; both are
-        // read.
+        // Over HTTP/2 the waiting heads wait until the connection can open
+        // streams for them. While no stream is open and no body is being
+        // staged, nothing waits on a credit, a body or an abort behind them,
+        // so once the queue is full the next request waits in the channel
+        // rather than being refused busy: the burst a requester opens with
+        // reaches the connection whole. With streams open the records behind
+        // may be their credits, and a staged request needs its BODY records;
+        // both are read.
         #[cfg(feature = "h2")]
-        if x.ready != 0 && super::h2_streams::holds_requests(s) && !super::h2_streams::live(s) {
+        if queue_full(x)
+            && x.staging == 0
+            && super::h2_streams::holds_requests(s)
+            && !super::h2_streams::live(s)
+        {
             break;
         }
         let chan = s.client.ex.request_chan;
@@ -410,34 +625,54 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
     }
 }
 
+/// Refuse the request named by `id` for `why`, the way the collector it
+/// replaced did: with the binding's status for the refusal's outcome.
+unsafe fn refuse_for(s: &mut HttpState, id: ExchangeId, why: Refuse) {
+    ctl_refuse(s, id, exchange_http::canonical_status(why.outcome()));
+}
+
 /// Take one request record of `n` bytes from `in_rec`.
 unsafe fn take_record(s: &mut HttpState, n: usize) {
-    let x = &mut s.client.ex;
-    // A record that breaks the binding's rules is the collector's to refuse
-    // when it names an exchange; anything else without a parse has nobody to
-    // answer.
-    let record = match parse_request::<Http>(&x.in_rec[..n]) {
+    // Read in place, and not tied to the borrow of `s`: nothing below writes
+    // `in_rec` before the record has been acted on.
+    let raw = core::slice::from_raw_parts(s.client.ex.in_rec.as_ptr(), n);
+    // A record that breaks the binding's rules is refused when it is a HEAD,
+    // which names an exchange owed an answer; anything else without a parse
+    // has nobody to answer.
+    let record = match parse_request::<Http>(raw) {
         Ok(record) => record,
         Err(_) => {
-            let _ = x.collector.accept(&x.in_rec[..n]);
-            if let Some((rid, why)) = s.client.ex.collector.take_refusal() {
-                ctl_refuse(s, rid, exchange_http::canonical_status(why.outcome()));
+            if let (Some(super::super::exchange::kind::HEAD), Some(id)) =
+                (record_kind(raw), record_id(raw))
+            {
+                refuse_for(s, id, Refuse::Unexpected);
             }
             return;
         }
     };
     // What the record says, read out so the state can be taken again.
-    let (id, is_head, aborted, credit) = match record {
-        Record::Head(h) => (h.id, true, false, 0),
-        Record::Abort { id, .. } => (id, false, true, 0),
-        Record::Credit { id, bytes } => (id, false, false, bytes),
-        Record::Body { id, .. } | Record::Datagram { id, .. } => (id, false, false, 0),
-        Record::Link { .. } => return,
+    let (id, credit, aborted) = match record {
+        Record::Head(h) => {
+            // Its bounds are the fields it moves into when its turn comes.
+            let fits = h.target.len() <= MAX_PATH_LEN
+                && h.meta.len() <= REQUEST_HEADERS_MAX
+                && h.body.len() <= REQUEST_BODY_SIZE;
+            take_head(s, h.id, n, fits);
+            return;
+        }
+        Record::Abort { id, .. } => (id, 0, true),
+        Record::Credit { id, bytes } => (id, bytes, false),
+        Record::Body { id, flags, data } => {
+            let (p, len) = (data.as_ptr(), data.len());
+            take_body(s, id, flags & flag::MORE != 0, p, len);
+            return;
+        }
+        Record::Datagram { .. } | Record::Link { .. } => return,
     };
     // An exchange an HTTP/2 stream carries takes its credit and its abort
     // there.
     #[cfg(feature = "h2")]
-    if !is_head && super::h2_streams::requester_record(s, &id, credit, aborted) {
+    if super::h2_streams::requester_record(s, &id, credit, aborted) {
         return;
     }
     let x = &mut s.client.ex;
@@ -445,55 +680,102 @@ unsafe fn take_record(s: &mut HttpState, n: usize) {
         if aborted {
             x.abandoned = 1;
         } else {
-            // A later BODY for a request taken whole is a requester's
-            // mistake with nothing to act on.
             x.resp_credit = x.resp_credit.saturating_add(credit);
         }
         return;
     }
-    let accepted = x.collector.accept(&x.in_rec[..n]);
-    match accepted {
-        Ok(Some(_)) => {
-            x.queued = 1;
-            x.ready = 1;
-            x.queued_id = id;
+    if x.staging != 0 && id == x.staged_id {
+        if aborted {
+            x.staging = 0;
+        } else {
+            x.staged_credit = x.staged_credit.saturating_add(credit);
         }
-        Ok(None) if is_head => {
-            x.queued = 1;
-            x.ready = 0;
-            x.queued_id = id;
-        }
-        Ok(None) => {
-            if aborted && x.queued != 0 && id == x.queued_id {
-                x.queued = 0;
-                x.ready = 0;
-            }
-        }
-        Err(_) => {
-            if x.queued != 0 && id == x.queued_id && x.collector.live() == 0 {
-                x.queued = 0;
-                x.ready = 0;
-            }
+        return;
+    }
+    if let Some(at) = queue_find(x, &id) {
+        if aborted {
+            queue_remove(x, at);
+        } else {
+            queue_credit(x, at, credit);
         }
     }
-    if let Some((gid, bytes)) = s.client.ex.collector.take_grant() {
-        if let Some(len) = write_credit(&gid, bytes, &mut s.client.ex.ctl_rec) {
-            ctl_send(s, len);
+}
+
+/// A request HEAD of `n` bytes in `in_rec`: queued behind what is being
+/// performed, or refused — 413 past the bounds of the fields it moves into
+/// (`fits`), 503 when the queue has no room. A repeat HEAD for an exchange
+/// still waiting restarts it, at the back.
+unsafe fn take_head(s: &mut HttpState, id: ExchangeId, n: usize, fits: bool) {
+    let x = &mut s.client.ex;
+    if x.live != 0 && x.ended == 0 && id == x.id {
+        // A second HEAD for the exchange being performed is a requester's
+        // mistake with nothing to act on.
+        return;
+    }
+    if x.staging != 0 && id == x.staged_id {
+        x.staging = 0;
+    }
+    if let Some(at) = queue_find(x, &id) {
+        queue_remove(x, at);
+    }
+    if !fits {
+        refuse_for(s, id, Refuse::TooLarge);
+        return;
+    }
+    if !queue_has_room(x, n) {
+        refuse_for(s, id, Refuse::Busy);
+        return;
+    }
+    let now = dev_millis(&*s.syscalls);
+    let x = &mut s.client.ex;
+    let rec = core::slice::from_raw_parts(x.in_rec.as_ptr(), n);
+    queue_push(x, rec, now);
+}
+
+/// A BODY record for `id`: the staged request's, appended where it is sent
+/// from; for a request still waiting, a requester sending past the credit it
+/// was never granted, which ends that request refused; for anything else,
+/// nothing to act on.
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes and lie in `in_rec`.
+unsafe fn take_body(s: &mut HttpState, id: ExchangeId, more: bool, data: *const u8, len: usize) {
+    let x = &mut s.client.ex;
+    if x.staging != 0 && id == x.staged_id && x.staged_more != 0 {
+        let have = usize::from(s.client.request_body_len);
+        if have + len > REQUEST_BODY_SIZE {
+            // Refused, not truncated: a request performed with part of its
+            // body is worse than none.
+            s.client.ex.staging = 0;
+            refuse_for(s, id, Refuse::TooLarge);
+            return;
         }
-    } else if let Some((rid, why)) = s.client.ex.collector.take_refusal() {
-        ctl_refuse(s, rid, exchange_http::canonical_status(why.outcome()));
+        core::ptr::copy_nonoverlapping(data, s.client.request_body.as_mut_ptr().add(have), len);
+        s.client.request_body_len = (have + len) as u16;
+        s.client.ex.staged_more = u8::from(more);
+        return;
+    }
+    if let Some(at) = queue_find(x, &id) {
+        queue_remove(x, at);
+        refuse_for(s, id, Refuse::Unexpected);
     }
 }
 
 /// Start what is due, when the generation is free: a probe of a lost link,
-/// or the next collected request. True when the phase machine now has work.
+/// or the next request. True when the phase machine now has work.
 pub(crate) unsafe fn start(s: &mut HttpState) -> bool {
     if s.client.draining != 0 || busy(s) || s.client.ex.ctl_box.holding() {
         return false;
     }
     // A request goes first: it probes the link as well as a probe would.
-    if s.client.ex.ready != 0 {
-        return adopt(s);
+    if s.client.ex.staging != 0 {
+        return s.client.ex.staged_more == 0 && promote(s);
+    }
+    if s.client.ex.queue_heads != 0 {
+        if !stage(s) {
+            return false;
+        }
+        return s.client.ex.staged_more == 0 && promote(s);
     }
     if s.client.ex.link_down != 0 && pinned(s) && s.h3_mode == 0 {
         let now = dev_millis(&*s.syscalls);
@@ -534,65 +816,83 @@ unsafe fn rearm(s: &mut HttpState) {
     }
 }
 
-/// Validate the collected request and hand it to the phase machine, or answer
-/// it with the refusal it earns. True when it was started.
-unsafe fn adopt(s: &mut HttpState) -> bool {
-    let Some(req) = s.client.ex.collector.request(0) else {
-        s.client.ex.ready = 0;
+/// Take the oldest waiting head off the queue into the phase machine's
+/// fields, or answer it with the refusal it earns. True when it is staged:
+/// its body, if any is to come, is now granted the credit for the rest of
+/// what the fields hold and lands there as it arrives.
+unsafe fn stage(s: &mut HttpState) -> bool {
+    let x = &s.client.ex;
+    let (len, extra_credit, since) = entry_at(x, 0);
+    // The entry stays in the queue until its fields are copied out: the
+    // record is read in place.
+    let rec = entry_record(x, 0, len);
+    let Ok(Record::Head(req)) = parse_request::<Http>(rec) else {
+        // Parsed once already on the way in.
+        queue_remove(&mut s.client.ex, 0);
         return false;
     };
     let id = req.id;
-    let verdict = check(
-        s,
-        req.op,
-        req.verb,
-        req.flags,
-        req.target,
-        req.meta,
-        req.body.len(),
-    );
-    let code = match verdict {
-        Ok(()) => 0,
-        Err(code) => code,
-    };
-    if code != 0 {
-        if !ctl_refuse(s, id, code) {
+    let more = req.flags & flag::MORE != 0;
+    let verdict = check(s, req.op, req.verb, req.flags, req.target, req.meta);
+    let declared = match verdict {
+        Ok(declared) => declared,
+        Err(code) => {
+            if ctl_refuse(s, id, code) {
+                queue_remove(&mut s.client.ex, 0);
+            }
             return false;
         }
-        let x = &mut s.client.ex;
-        x.collector.release(0);
-        x.queued = 0;
-        x.ready = 0;
+    };
+    // A whole body must equal what `content-length` says; one still to come
+    // is held to it when it is whole.
+    if !more && declared.is_some_and(|n| n != req.body.len() as u64) {
+        if ctl_refuse(s, id, status::BAD_REQUEST) {
+            queue_remove(&mut s.client.ex, 0);
+        }
         return false;
     }
-    // Re-read: `check` took the state, which ended the borrow.
-    let Some(req) = s.client.ex.collector.request(0) else {
+    let room = (REQUEST_BODY_SIZE - req.body.len()) as u32;
+    if more {
+        // The credit is the consent to the body: given only now, its turn
+        // come. Composed before anything moves, so a control record that
+        // cannot take it leaves the head waiting where it was.
+        let Some(n) = write_credit(&id, room, &mut s.client.ex.ctl_rec) else {
+            return false;
+        };
+        if !ctl_send(s, n) {
+            return false;
+        }
+    }
+    let x = &s.client.ex;
+    let rec = entry_record(x, 0, len);
+    let Ok(Record::Head(req)) = parse_request::<Http>(rec) else {
         return false;
     };
-    let verb = req.verb;
     let held = u8::from(req.flags & flag::HOLD != 0);
-    let resp_credit = req.resp_credit;
-    let target_len = req.target.len();
-    let body_len = req.body.len();
-    let (t, b) = (req.target.as_ptr(), req.body.as_ptr());
-    let (m, ml) = (req.meta.as_ptr(), req.meta.len());
-    if target_len == 0 {
+    let resp_credit = req.resp_credit.saturating_add(extra_credit);
+    let verb = req.verb;
+    let target = req.target;
+    let body = req.body;
+    if target.is_empty() {
         s.client.path[0] = b'/';
         s.client.path_len = 1;
     } else {
-        core::ptr::copy_nonoverlapping(t, s.client.path.as_mut_ptr(), target_len);
-        s.client.path_len = target_len as u16;
+        core::ptr::copy_nonoverlapping(target.as_ptr(), s.client.path.as_mut_ptr(), target.len());
+        s.client.path_len = target.len() as u16;
     }
-    core::ptr::copy_nonoverlapping(b, s.client.request_body.as_mut_ptr(), body_len);
-    s.client.request_body_len = body_len as u16;
+    core::ptr::copy_nonoverlapping(
+        body.as_ptr(),
+        s.client.request_body.as_mut_ptr(),
+        body.len(),
+    );
+    s.client.request_body_len = body.len() as u16;
     s.client.request_body_sent = 0;
     // The requester's fields as the header lines they go on the wire as,
     // without what this client writes itself. `check` held the lines to
     // `REQUEST_HEADERS_MAX`.
-    let meta = core::slice::from_raw_parts(m, ml);
     let mut out = 0usize;
     let mut host: &[u8] = &[];
-    for (key, value) in meta_fields(meta) {
+    for (key, value) in meta_fields(req.meta) {
         if key == b"host" {
             host = value;
             continue;
@@ -610,32 +910,54 @@ unsafe fn adopt(s: &mut HttpState) -> bool {
 
     // The authority: a pinned client's own, or the request's `host`.
     if !pinned(s) {
-        let a = host;
-        let n = a.len();
+        let n = host.len();
         if s.client.conn_present != 0
-            && &s.client.conn_authority[..s.client.conn_authority_len as usize] != a
+            && &s.client.conn_authority[..s.client.conn_authority_len as usize] != host
         {
             // Kept for its own authority rather than closed: the next request
             // may well be for the origin being left behind. `Init` parks it.
             s.client.conn_stale = 1;
         }
         let mut copy = [0u8; AUTHORITY_MAX];
-        copy[..n].copy_from_slice(a);
+        copy[..n].copy_from_slice(host);
         s.client.conn_authority[..n].copy_from_slice(&copy[..n]);
         s.client.conn_authority_len = n as u16;
     }
 
     let x = &mut s.client.ex;
-    x.collector.release(0);
-    x.queued = 0;
-    x.ready = 0;
+    x.staging = 1;
+    x.staged_more = u8::from(more);
+    x.staged_held = held;
+    x.staged_has_len = u8::from(declared.is_some());
+    x.staged_len = declared.unwrap_or(0);
+    x.staged_id = id;
+    x.staged_credit = resp_credit;
+    x.staged_since_ms = since;
+    queue_remove(x, 0);
+    true
+}
+
+/// The staged request, its body whole, handed to the phase machine — or,
+/// its body not what its `content-length` said, refused 400. True when it was
+/// started.
+unsafe fn promote(s: &mut HttpState) -> bool {
+    let x = &s.client.ex;
+    let id = x.staged_id;
+    if x.staged_has_len != 0 && x.staged_len != u64::from(s.client.request_body_len) {
+        if ctl_refuse(s, id, status::BAD_REQUEST) {
+            s.client.ex.staging = 0;
+        }
+        return false;
+    }
+    let x = &mut s.client.ex;
+    x.staging = 0;
     x.live = 1;
     x.id = id;
-    x.resp_credit = resp_credit;
+    x.resp_credit = x.staged_credit;
     x.head_given = 0;
     x.ended = 0;
     x.abandoned = 0;
-    x.held = held;
+    x.held = x.staged_held;
     x.abort_owed = 0;
     x.out_len = 0;
     #[cfg(any(feature = "h2", feature = "h3"))]
@@ -648,7 +970,9 @@ unsafe fn adopt(s: &mut HttpState) -> bool {
 }
 
 /// Whether this client performs a request with these fields, or the status it
-/// is refused with.
+/// is refused with. Judged from the head alone, before any body is consented
+/// to: `Ok` carries the `content-length` it names, which the whole body must
+/// then equal.
 fn check(
     s: &HttpState,
     op: u8,
@@ -656,8 +980,7 @@ fn check(
     flags: u8,
     target: &[u8],
     meta: &[u8],
-    body_len: usize,
-) -> Result<(), u16> {
+) -> Result<Option<u64>, u16> {
     if op != op::CALL
         || !matches!(
             verb,
@@ -683,6 +1006,7 @@ fn check(
     // NUL in a value would split a line where the origin reads one or end the
     // head early.
     let mut host: Option<&[u8]> = None;
+    let mut declared: Option<u64> = None;
     let mut lines = 0usize;
     for (name, value) in meta_fields(meta) {
         if name.first() == Some(&b':') {
@@ -700,8 +1024,12 @@ fn check(
             lines += name.len() + 2 + value.len() + 2;
         }
         if name == b"content-length" {
-            if parse_decimal(value) != Some(body_len as u64) {
-                return Err(status::BAD_REQUEST);
+            // A number, and the same number each time it is named: one that
+            // is not a length, or two that disagree, frame no body.
+            match (declared, parse_decimal(value)) {
+                (None, Some(n)) => declared = Some(n),
+                (Some(d), Some(n)) if d == n => {}
+                _ => return Err(status::BAD_REQUEST),
             }
         } else if name == b"host" {
             if host.is_some() {
@@ -731,7 +1059,7 @@ fn check(
         None if own.is_empty() => return Err(status::BAD_REQUEST),
         None => {}
     }
-    Ok(())
+    Ok(declared)
 }
 
 fn parse_decimal(v: &[u8]) -> Option<u64> {
@@ -1056,7 +1384,7 @@ unsafe fn service_abort(s: &mut HttpState) {
 /// of its own beside what this provider holds.
 pub(crate) unsafe fn link_lost(s: &mut HttpState, streams: bool) {
     let x = &mut s.client.ex;
-    let mut dropped = streams || x.queued != 0 || x.collector.live() != 0;
+    let mut dropped = streams || x.queue_heads != 0 || x.staging != 0;
     if x.live != 0 && x.ended == 0 {
         dropped |= x.abandoned == 0;
         x.out_len = 0;
@@ -1065,9 +1393,7 @@ pub(crate) unsafe fn link_lost(s: &mut HttpState, streams: bool) {
             x.live = 0;
         }
     }
-    x.collector = RequestCollector::new();
-    x.queued = 0;
-    x.ready = 0;
+    queue_clear(x);
     if x.link_down == 0 {
         x.link_down = 1;
         x.probe_wait_ms = PROBE_FIRST_MS;
@@ -1258,10 +1584,11 @@ pub(crate) unsafe fn refuse_unopened(s: &mut HttpState, code: u16) -> bool {
     true
 }
 
-/// Whether a complete request is waiting to be started.
+/// Whether a request is waiting to be started: a head in the queue, or the
+/// staged one (which `start` performs once its body is whole).
 #[cfg(feature = "h2")]
 pub(crate) fn ready(s: &HttpState) -> bool {
-    s.client.ex.ready != 0
+    s.client.ex.queue_heads != 0 || s.client.ex.staging != 0
 }
 
 /// Whether the exchange in hand has no stream yet: adopted, its connection
@@ -1272,8 +1599,9 @@ pub(crate) fn unopened(s: &HttpState) -> bool {
     x.live != 0 && x.ended == 0
 }
 
-/// Draining: the exchange in flight and the one held are answered rather than
-/// performed — 503 while nothing of a response has gone, an ABORT after.
+/// Draining: the exchange in flight and every request waiting its turn are
+/// answered rather than performed — 503 while nothing of a response has gone,
+/// an ABORT after.
 pub(crate) unsafe fn drain(s: &mut HttpState) {
     if answering(s) {
         if head_given(s) {
@@ -1286,17 +1614,23 @@ pub(crate) unsafe fn drain(s: &mut HttpState) {
             refuse_live(s, status::SERVICE_UNAVAILABLE);
         }
     }
-    if s.client.ex.queued != 0 && !s.client.ex.ctl_box.holding() {
-        let id = s.client.ex.queued_id;
-        if ctl_refuse(
-            s,
-            id,
-            exchange_http::canonical_status(Refuse::Busy.outcome()),
-        ) {
-            let x = &mut s.client.ex;
-            x.collector = RequestCollector::new();
-            x.queued = 0;
-            x.ready = 0;
+    // Then every request waiting its turn, the staged one first, as far as
+    // the control record takes them; the rest next step.
+    if s.client.ex.staging != 0 {
+        let id = s.client.ex.staged_id;
+        if !ctl_refuse(s, id, status::SERVICE_UNAVAILABLE) {
+            return;
         }
+        s.client.ex.staging = 0;
+    }
+    while s.client.ex.queue_heads != 0 {
+        let x = &s.client.ex;
+        let (len, _, _) = entry_at(x, 0);
+        if let Some(id) = record_id(entry_record(x, 0, len)) {
+            if !ctl_refuse(s, id, status::SERVICE_UNAVAILABLE) {
+                return;
+            }
+        }
+        queue_remove(&mut s.client.ex, 0);
     }
 }

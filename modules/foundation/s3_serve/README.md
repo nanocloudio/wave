@@ -28,9 +28,18 @@ exchange id `http` chose is echoed on every record.
 
 Resources: `storage.object` (write), `fs` (read, for the credentials file).
 
-The module's heap holds a response record and a listing page for each of its
-32 exchanges, and a part list for each of its 4 completions; a request the
-heap cannot serve is answered `503 SlowDown`.
+The module's heap holds a response record and a put's stash for each of its
+32 exchanges, and its `work_areas` work areas, taken as one block when it is
+built. A listing or a multipart completion runs in a work area: its cursors,
+its part-list reader, and its buffer (the listing document, or the part
+numbers and entity tags). One that finds every area taken waits, in arrival
+order, until one is free; it is not refused. A queued exchange is granted no
+request-body credit and holds nothing a running one needs, so the queue
+always drains. A request the heap cannot serve is answered `503 SlowDown`.
+
+The manifest's `[capacities] heap_per_param` charges exactly that: `base`
+(the arena `module_facts!` declares, 2949120 bytes) plus `WORK_AREA_BYTES`
+(371440 on aarch64) per work area.
 
 ## Parameters
 
@@ -42,10 +51,12 @@ heap cannot serve is answered `503 SlowDown`.
 | 4 | `max_object_mib` | 5120 | Largest object, MiB; at most 5 TiB |
 | 5 | `part_min_kib` | 5120 | Smallest multipart part but the last, KiB |
 | 6 | `object_volume` | (none) | The `storage.object` provider to reach: a keyed volume, or `platform` for the target's own; empty, the graph's default. At most 64 bytes |
+| 7 | `work_areas` | 4 | Listings and multipart completions in progress at once, 1 to 32; one past it waits for an area |
 
 A missing credentials path or roots, a path past 256 bytes, roots that do not
 parse, a region past 32 bytes, an `object_volume` past 64 bytes and an object
-ceiling of 0 or past 5 TiB refuse construction.
+ceiling of 0 or past 5 TiB refuse construction, as do `work_areas` of 0 or past
+32 and a heap that cannot hold the work areas.
 
 `object_volume` chooses where objects live when a graph holds more than one
 `storage.object` provider, each under its own `volume:`. Each access key's
@@ -226,7 +237,7 @@ Each refuses rather than clamps:
 | `If-Match`, `If-None-Match` | 200 bytes | `InvalidArgument` |
 | Exchanges in flight | 32 | `503 SlowDown` |
 | Uploads open | 64 | `503 SlowDown` |
-| Completions in progress | 4 | `503 SlowDown` |
+| Listings and completions in progress | `work_areas` | waits for a work area |
 | Provider entity tag | 32 bytes | `500 InternalError` |
 | Credentials | 16 | refuses to serve |
 | Credentials file | 16 KiB | refuses to serve |

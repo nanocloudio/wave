@@ -55,12 +55,20 @@ Transmit and receive ceilings are deliberately different numbers.
   fragmented to fit (FU-A, VP8 continuation); an audio unit is one packet, and
   one that does not fit is dropped and counted.
 - **Receive: 1472 bytes** less the RTP header (`RX_MAX_PAYLOAD`) — one Ethernet
-  MTU of UDP payload. RFC 3551 sets no ceiling on packet duration, so a receiver
+  MTU of UDP payload, so `net_in` accepts 1483-byte frames (`RX_FRAME_MAX`), the
+  most a transport writes. RFC 3551 sets no ceiling on packet duration, so a receiver
   that assumed its own transmit bound would reject conforming senders: ffmpeg's
   RTP muxer defaults to 1024-byte PCMU payloads, or 128 ms.
 - **Media input: 4096-byte fragments** (`max_payload` on both media ports). An
   access unit larger than that arrives as several `UNIT` fragments and is
-  packetized as it arrives, so no whole-unit buffer exists anywhere.
+  packetized as it arrives. No record is held whole either: each header is
+  read on its own and a payload goes to the packetizer in pieces of at most
+  512 bytes as the channel yields them, so the packets do not depend on how
+  reads split the stream. Only a `STREAM` configuration is gathered before
+  use, up to 512 bytes (`MEDIA_CONFIG_MAX`); a larger one, a fragment past
+  4096 bytes, or a record out of order is a record-stream fault — counted,
+  its bytes skipped by count, and every record after it skipped until the
+  next `STREAM`.
 
 A packet too large to accept is refused and counted, never delivered as the
 fraction that happened to fit.

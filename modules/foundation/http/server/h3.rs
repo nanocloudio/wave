@@ -417,6 +417,26 @@ pub struct H3State {
     pub datagram_cursor: u8,
 }
 
+/// This instance's HTTP/3 server state, or `None` when it holds none.
+///
+/// The state is a heap block taken at construction only by a server whose
+/// `h3` param selects HTTP/3 (`alloc_h3` in the module root); every other
+/// instance leaves the pointer null, and every path here reaches the state
+/// through this, so an instance without it finds every HTTP/3 path inert
+/// rather than reading through a null pointer.
+///
+/// # Safety
+///
+/// `s` must be a live `HttpState`. The reference is not tied to the borrow
+/// of `s`: the block lives beside the module state, not inside it, so holding
+/// it with `&mut HttpState` in hand aliases nothing, but a caller must not
+/// hold two of these at once.
+#[inline(always)]
+pub(crate) unsafe fn h3_state<'a>(s: &super::super::HttpState) -> Option<&'a mut H3State> {
+    // SAFETY: null, or the block `alloc_h3` initialised and never frees.
+    unsafe { s.h3.as_mut() }
+}
+
 impl H3State {
     pub const fn new() -> Self {
         Self {
@@ -1918,14 +1938,15 @@ pub unsafe fn test_pump_stream_in(
     fin: bool,
 ) -> H3StreamOutcome {
     let s = &mut *(state as *mut super::super::HttpState);
-    let st = &mut s.h3 as *mut H3State;
-    pump_stream_in(&mut *st, &*s, session_id, stream_id, data, fin)
+    let st = h3_state(s).expect("h3 state: boot the instance with `h3 = 1`");
+    pump_stream_in(st, &*s, session_id, stream_id, data, fin)
 }
 
 #[cfg(feature = "host-test")]
 pub unsafe fn test_pump_next_out(state: *mut u8, out: &mut [u8]) -> Option<usize> {
     let s = &mut *(state as *mut super::super::HttpState);
-    pump_next_out(&mut s.h3, out)
+    let st = h3_state(s).expect("h3 state: boot the instance with `h3 = 1`");
+    pump_next_out(st, out)
 }
 
 // ----------------------------------------------------------------------
@@ -2014,7 +2035,9 @@ pub enum H3StreamOutcome {
 /// an abort the application is owed delivered, and a stream with nothing
 /// left to do released.
 unsafe fn pump_streams(s: &mut super::super::HttpState) {
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return;
+    };
     for idx in 0..MAX_H3_STREAMS {
         if !st.slots[idx].allocated {
             continue;
@@ -2145,7 +2168,7 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
         sl.rx_len,
         sl.peer_fin && sl.data_rem == 0,
         super::app::declared_request_length(fields),
-        super::app::inline_room(req.path_bytes(), fields, &[]),
+        super::app::inline_room(s, req.path_bytes(), fields, &[]),
         req.method_kind == H3_METHOD_CONNECT || super::app::wants_continue(fields),
     );
     if plan == BodyPlan::Wait {
@@ -2215,7 +2238,9 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
 /// arrive.
 #[cfg(feature = "app")]
 pub(crate) unsafe fn fail_app_streams(s: &mut super::super::HttpState) {
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return;
+    };
     for idx in 0..MAX_H3_STREAMS {
         let sl = &st.slots[idx];
         if sl.allocated
@@ -2232,7 +2257,7 @@ pub(crate) unsafe fn fail_app_streams(s: &mut super::super::HttpState) {
 /// its response into the stream's send buffer, and its progress deadline.
 #[cfg(feature = "app")]
 unsafe fn drive_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: usize) {
-    use super::super::exchange::{abort as abort_reason, BODY_MAX, HDR, RECORD_MAX};
+    use super::super::exchange::{abort as abort_reason, HDR, RECORD_MAX};
     let id = h3_id(&st.slots[idx]);
     // Request body, as far as credit goes. Acknowledged to the transport as
     // it leaves, which is what reopens the peer's window.
@@ -2242,7 +2267,10 @@ unsafe fn drive_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx:
             break;
         }
         let body_ended = sl.peer_fin && sl.data_rem == 0;
-        let n = sl.rx_len.min(sl.app.req_credit as usize).min(BODY_MAX);
+        let n = sl
+            .rx_len
+            .min(sl.app.req_credit as usize)
+            .min(super::app::body_max(s));
         let last = body_ended && n == sl.rx_len;
         if n == 0 && !last {
             break;
@@ -2486,7 +2514,12 @@ pub(crate) unsafe fn app_record(
 ) {
     use super::super::exchange::Record;
     use super::app::parse_response;
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    // An instance without HTTP/3 opened no h3 exchange, so a record naming
+    // one is stale, and counted as one rather than dropped unremarked.
+    let Some(st) = h3_state(s) else {
+        s.server.app_records_stale = s.server.app_records_stale.wrapping_add(1);
+        return;
+    };
     if let Some(Record::Datagram { context, data, .. }) = parse_response(raw) {
         if data.len() > h3_datagram::H3_DATAGRAM_MAX_PAYLOAD {
             s.server.app_violations = s.server.app_violations.wrapping_add(1);
@@ -3259,7 +3292,9 @@ pub(crate) unsafe fn tunnel_queue_frame(
     }
     let mut hdr_buf = [0u8; 16];
     let hdr = build_h3_frame_header(H3_FRAME_DATA, n, &mut hdr_buf);
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return;
+    };
     let slot = &mut st.slots[idx];
     if hdr == 0 || slot.send_len + hdr + n > H3_SEND_BUF {
         return;
@@ -3272,14 +3307,20 @@ pub(crate) unsafe fn tunnel_queue_frame(
 /// A tunnel stream still owes bytes to the transport: the fan-out waits
 /// before queueing another envelope on it.
 pub(crate) unsafe fn tunnel_busy(s: &super::super::HttpState, idx: usize) -> bool {
-    idx >= MAX_H3_STREAMS || s.h3.slots[idx].pending_out() > 0
+    // No HTTP/3 state, no tunnel: report busy so the fan-out queues nothing.
+    match h3_state(s) {
+        Some(st) => idx >= MAX_H3_STREAMS || st.slots[idx].pending_out() > 0,
+        None => true,
+    }
 }
 
 /// Seat a freshly upgraded fan-out tunnel at the seam: a connection-table
 /// slot whose `conn_id` is the tunnel's stream slot index, attached as a
 /// session on an anchored instance.
 unsafe fn tunnel_seat(s: &mut super::super::HttpState, session: u32, stream: u64) {
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return;
+    };
     let Some(idx) = st.slots.iter().position(|sl| {
         sl.allocated && sl.session_id == session && sl.stream_id == stream && sl.ws_active
     }) else {
@@ -3316,6 +3357,11 @@ unsafe fn tunnel_seat(s: &mut super::super::HttpState, session: u32, stream: u64
 /// that have ended (detaching their sessions), continue any fragmentation in
 /// flight, and queue the workers' envelopes onto their streams.
 unsafe fn tunnel_pump(s: &mut super::super::HttpState) {
+    // Taken once, ahead of the loop, so no pass can leave `cur_slot` moved.
+    let Some(st) = h3_state(s) else {
+        return;
+    };
+    let st = st as *mut H3State;
     let saved = s.server.cur_slot;
     let mut ci = 0;
     while ci < super::MAX_CONCURRENT_CONNS {
@@ -3328,7 +3374,7 @@ unsafe fn tunnel_pump(s: &mut super::super::HttpState) {
             continue;
         }
         let live = h3_idx >= 0 && {
-            let sl = &s.h3.slots[h3_idx as usize];
+            let sl = &(*st).slots[h3_idx as usize];
             sl.allocated && sl.ws_active && sl.ws_fan_out && sl.conn_slot == ci as i16
         };
         if !live {
@@ -3337,19 +3383,20 @@ unsafe fn tunnel_pump(s: &mut super::super::HttpState) {
             continue;
         }
         // Inbound: the frames this tunnel holds cross the seam now, with the
-        // module state in hand. `st` aliases `s.h3`, as the stream pump's own
-        // callers arrange; the seam touches nothing under it.
-        {
-            let st = &mut *(&mut s.h3 as *mut H3State);
-            let _ = ws_stream_drain(st, Some(&mut *s), h3_idx as usize);
-        }
+        // module state in hand. `st` is the heap block `s.h3` names, beside
+        // the module state rather than inside it; the seam touches nothing
+        // under it.
+        let _ = ws_stream_drain(&mut *st, Some(&mut *s), h3_idx as usize);
         s.server.cur_slot = ci as i32;
         // No worker will serve this tunnel's session. Close it `1011`; the
         // next pass sees a tunnel that is no longer live and frees the seat,
         // which detaches.
         if super::session::cur_failed(s) {
-            let st = &mut *(&mut s.h3 as *mut H3State);
-            let _ = ws_queue_close(st, h3_idx as usize, super::session::WS_CLOSE_SESSION_FAILED);
+            let _ = ws_queue_close(
+                &mut *st,
+                h3_idx as usize,
+                super::session::WS_CLOSE_SESSION_FAILED,
+            );
             ci += 1;
             continue;
         }
@@ -4464,7 +4511,9 @@ unsafe fn sweep_idle_sessions(s: &mut super::super::HttpState) {
         return;
     }
     let now = s.server.now_ms;
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return;
+    };
     let mut si = 0;
     while si < MAX_H3_SESSIONS {
         let sess = &st.sessions[si];
@@ -4490,7 +4539,9 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
         return StepReturn::Continue;
     }
     {
-        let st = &mut *(&mut s.h3 as *mut H3State);
+        let Some(st) = h3_state(s) else {
+            return StepReturn::error(-1);
+        };
         st.draining = s.server.draining != 0;
         if st.draining {
             begin_drain(st);
@@ -4565,12 +4616,16 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
                         conn: session_id,
                         stream: 0,
                     };
+                    // Within the negotiated record bound, like every
+                    // record on `request_out`; one past it is dropped, as an
+                    // unreliable datagram may be.
                     let mut rec = [0u8; super::super::exchange::RECORD_MAX];
+                    let limit = super::app::record_limit(s);
                     if let Some(len) = super::super::exchange::write_datagram(
                         &id.exchange_id(),
                         context_id,
                         data,
-                        &mut rec,
+                        &mut rec[..limit],
                     ) {
                         super::app::write_out(s, &rec[..len]);
                     }
@@ -4579,7 +4634,9 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
             continue;
         }
 
-        let st = &mut *(&mut s.h3 as *mut H3State);
+        let Some(st) = h3_state(s) else {
+            return StepReturn::error(-1);
+        };
         let mut outcome = pump_mux_frame(st, s, msg_type, &frame[..n]);
         // A session event may have been the peer's SETTINGS, which is what
         // a request held back by `responses_gated` was waiting for.
@@ -4647,7 +4704,9 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
             break;
         }
         let mut frame = [0u8; FRAME_HDR + mux::STREAM_DATA_PREFIX + mux::MUX_QUIC_STREAM_SEND_MAX];
-        let st = &mut *(&mut s.h3 as *mut H3State);
+        let Some(st) = h3_state(s) else {
+            return StepReturn::error(-1);
+        };
         let Some((n, what)) = stage_next_out(st, &mut frame) else {
             break;
         };
@@ -4663,7 +4722,9 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
         s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add((n - FRAME_HDR) as u32);
     }
 
-    let st = &mut *(&mut s.h3 as *mut H3State);
+    let Some(st) = h3_state(s) else {
+        return StepReturn::error(-1);
+    };
     if st.draining && drained(st) && super::aborts_delivered(s) {
         return StepReturn::Done;
     }

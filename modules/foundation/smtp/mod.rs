@@ -89,10 +89,9 @@ pub mod smtp_core;
 #[path = "../../common/smtp_core.rs"]
 pub mod smtp_core;
 use smtp_core::{
-    contains_nul, smtp_auth_plain, smtp_body_chunk, smtp_body_end, smtp_data, smtp_ehlo,
-    smtp_mail_from, smtp_offers_auth_plain, smtp_on_reply, smtp_phase_code, smtp_quit,
-    smtp_rcpt_to, smtp_reply_accepts, smtp_reply_line, smtp_reply_text, SmtpAuthPlan, SmtpCmd,
-    SmtpPhase,
+    contains_nul, smtp_auth_plain, smtp_data, smtp_ehlo, smtp_mail_from, smtp_offers_auth_plain,
+    smtp_on_reply, smtp_phase_code, smtp_quit, smtp_rcpt_to, smtp_reply_accepts, smtp_reply_line,
+    smtp_reply_text, smtp_stuff, smtp_stuff_end, SmtpAuthPlan, SmtpCmd, SmtpPhase, SmtpStuff,
 };
 
 #[cfg(not(feature = "host-test"))]
@@ -111,7 +110,7 @@ use smtp_wire::{
 // The exchange records submissions arrive in and are answered with.
 use abi::contracts::exchange::{
     abort, flag, meta_get, op, parse_request, write_abort, write_body, write_credit,
-    write_response_head, ExchangeId, Record, BODY_MAX, RECORD_MAX,
+    write_response_head, ExchangeId, Record, HDR,
 };
 use abi::contracts::exchange_http::{self as http, method, status, Http};
 
@@ -152,15 +151,38 @@ fluxor_rt::name_table!(
 );
 
 const NET_BUF: usize = 2048;
-/// Raw body bytes held between arriving on `request_in` and reaching the wire.
-/// One record's worth: the credit granted never passes what is free here, so
-/// the next body bytes come only once these have been sent, which is what
-/// bounds the module's memory against a message of any size.
-const CHUNK_BUF: usize = BODY_MAX;
-/// Staged outbound bytes. Sized for a dot-stuffed `CHUNK_BUF`: transparency can
-/// double a chunk in the worst case (every line a lone `.`), and a staged
-/// command that did not fit would be sent truncated.
-const REQ_BUF: usize = 2 * CHUNK_BUF + 64;
+/// The largest request record this module reads: `request_in`'s
+/// `accepts_record`, which the composer writes into a requester that splits
+/// what it sends (`record_limit_param`) and refuses against one that cannot.
+/// A submission's HEAD is its envelope and the requester's meta, with no body
+/// inline (`INLINE_BODY`); a BODY is as much of the message as the credit
+/// granted allows. A HEAD whose fields pass it is the requester's to refuse
+/// (HTTP 431), never read here.
+const REC_BUF: usize = 2048;
+/// Request-body bytes this module takes inline in a HEAD: none, its
+/// `inline_body` fact on `request_in`. Every body byte arrives in a BODY
+/// record under credit this module granted, so nothing is buffered that it
+/// did not first make room for. A HEAD carrying any is a requester breaking
+/// the contract, and is aborted with `CREDIT_OVERRUN`.
+pub const INLINE_BODY: usize = 0;
+/// Raw body bytes held between arriving on `request_in` and being encoded for
+/// the wire: one BODY record's worth. The credit granted never passes what is
+/// free here, and room is granted back only as bytes are encoded out of it,
+/// which is what bounds the module's memory against a message of any size.
+const CHUNK_BUF: usize = REC_BUF - HDR;
+/// The module heap's own share, the manifest's `heap_from_params` `base` and
+/// the arena `module_facts!` declares: the params body's one block's header,
+/// canary and rounding. The body's bytes (param 5) are added by the rule.
+const HEAP_BASE: usize = 32;
+/// The params tag of a params-described submission's message.
+const BODY_TAG: u8 = 5;
+/// Staged outbound bytes: exactly what one `NET_CMD_SEND` frame in `nbuf`
+/// carries after its header and connection id, so a staged span always goes
+/// in one frame. Every command fits (the longest, `AUTH PLAIN` over
+/// `SMTP_SASL_MAX`, is under 400 bytes); the body is encoded into it a span at
+/// a time, as far as its room allows, so transparency's growth never needs a
+/// second copy of a chunk.
+const REQ_BUF: usize = NET_BUF - NET_FRAME_HDR - net_proto::CONN_ID_LEN;
 /// Longest delivery-result line (`smtp: connection closed\n` is the longest
 /// today); parked in state, so it is sized for the class rather than the
 /// current maximum.
@@ -176,8 +198,6 @@ const CRED_BUF: usize = 120;
 /// more words than this has its explanation truncated, not the module's buffers
 /// grown by whatever it chose to send.
 const TEXT_BUF: usize = 256;
-/// One request record, read whole.
-const REC_BUF: usize = RECORD_MAX;
 /// The answer record: a response HEAD carrying an `SmtpResult` and its text.
 const ANSWER_BUF: usize = 32 + SMTP_RES_HDR + TEXT_BUF;
 const CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -273,19 +293,25 @@ struct SmtpState {
     rcpt_to: [u8; NAME_BUF],
     rcpt_to_len: u16,
 
-    /// Raw body bytes awaiting dot-stuffing and transmission.
+    /// Raw body bytes awaiting dot-stuffing and transmission, from the front:
+    /// what has been encoded is moved out as it goes.
     chunk: [u8; CHUNK_BUF],
     chunk_len: u32,
+    /// A params-described submission's message (param 5), in a heap block
+    /// of exactly its length (`heap_from_params`), so a configured message
+    /// of any size goes whole and costs state nothing when there is none.
+    /// `pbody[pbody_at..pbody_len]` is what is still to be encoded. Freed
+    /// once that submission ends.
+    pbody: *mut u8,
+    pbody_cap: u32,
+    pbody_len: u32,
+    pbody_at: u32,
     /// 1 while further body records are expected for this submission.
     more_body: u8,
-    /// Dot-stuffing carry: whether the next byte begins a line. A chunk
-    /// boundary in the middle of a line must not re-arm transparency.
-    at_line_start: u8,
-    /// Whether the message bytes so far ended with CRLF, so the terminator
-    /// knows whether to supply one.
-    ends_crlf: u8,
-    /// 1 once the end-of-data marker has been staged.
-    body_terminated: u8,
+    /// Transparency carry across spans and steps: whether the next byte begins
+    /// a line, whether the message so far ends in CRLF, and how much of the
+    /// end-of-data marker has been staged (it is staged exactly once).
+    stuff: SmtpStuff,
 
     phase: SmtpPhase,
     conn_id: u16,
@@ -377,9 +403,12 @@ fluxor_rt::define_params! {
         }
     };
     5, body, str_chunked, 0 => |s, d, len| {
-        let mut i = 0usize;
-        while i < len && (s.chunk_len as usize) < CHUNK_BUF {
-            s.chunk[s.chunk_len as usize] = *d.add(i); s.chunk_len += 1; i += 1;
+        // Into the block `module_new` sized for every chunk of this tag
+        // before any setter ran.
+        let room = (s.pbody_cap - s.pbody_len) as usize;
+        if !s.pbody.is_null() && len <= room {
+            core::ptr::copy_nonoverlapping(d, s.pbody.add(s.pbody_len as usize), len);
+            s.pbody_len += len as u32;
         }
     };
     6, auth_user, str, 0 => |s, d, len| {
@@ -412,7 +441,39 @@ fluxor_rt::define_params! {
     };
 }
 
-fluxor_rt::module_facts! { state: SmtpState }
+fluxor_rt::module_facts! {
+    state: SmtpState,
+    arena: HEAP_BASE,
+    records: [in 1 REQUEST_IN_ACCEPTS_RECORD = REC_BUF],
+}
+
+/// The bytes the params give tag `BODY_TAG`, every chunk counted: walked as
+/// `define_params!`' `parse_tlv` walks them (entries from offset 4, one
+/// counted only when it fits, `0xFF` ends), so the block is the size the
+/// setter fills.
+///
+/// # Safety
+/// `p` points at `len` readable bytes.
+unsafe fn params_body_len(p: *const u8, len: usize) -> usize {
+    let mut total = 0usize;
+    if p.is_null() || len < 4 {
+        return 0;
+    }
+    let mut off = 4usize;
+    while off + 2 <= len {
+        let tag = *p.add(off);
+        let elen = *p.add(off + 1) as usize;
+        off += 2;
+        if tag == 0xFF {
+            break;
+        }
+        if tag == BODY_TAG && off + elen <= len {
+            total += elen;
+        }
+        off += elen;
+    }
+    total
+}
 
 /// # Safety
 /// `state` is the instance block `module_new` initialised; the
@@ -477,10 +538,12 @@ pub unsafe extern "C" fn module_new(
         s.mail_from_len = 0;
         s.rcpt_to_len = 0;
         s.chunk_len = 0;
+        s.pbody = core::ptr::null_mut();
+        s.pbody_cap = 0;
+        s.pbody_len = 0;
+        s.pbody_at = 0;
         s.more_body = 0;
-        s.at_line_start = 1;
-        s.ends_crlf = 0;
-        s.body_terminated = 0;
+        s.stuff = SmtpStuff::new();
         s.phase = SmtpPhase::Disconnected;
         s.conn_id = 0;
         s.conn_present = 0;
@@ -509,6 +572,16 @@ pub unsafe extern "C" fn module_new(
         s.errors = 0;
         s.admitted = 0;
         s.dropped_unparsable = 0;
+        let body_len = params_body_len(params, params_len);
+        if body_len > 0 {
+            s.pbody = heap_alloc(sys, body_len as u32);
+            if s.pbody.is_null() {
+                let m = b"[smtp] no heap for the body param";
+                dev_log(sys, 2, m.as_ptr(), m.len());
+                return -12;
+            }
+            s.pbody_cap = body_len as u32;
+        }
         parse_tlv(s, params, params_len);
         // The one address this module has. Refused here rather than at the
         // dial: a submission to nowhere would time out and blame the relay
@@ -549,6 +622,12 @@ pub unsafe extern "C" fn module_new(
             (s.dial_port, s.dial_ip) = (s.port, s.peer_ip);
             s.op_active = 1;
             s.more_body = 0;
+        } else if !s.pbody.is_null() {
+            // A body with no envelope describes nothing to send.
+            heap_free(sys, s.pbody);
+            s.pbody = core::ptr::null_mut();
+            s.pbody_cap = 0;
+            s.pbody_len = 0;
         }
         dev_log(sys, 3, b"[smtp] init".as_ptr(), 11);
         0
@@ -704,15 +783,15 @@ unsafe fn flush_result(s: &mut SmtpState) {
     }
 }
 
-/// Keep the reply code, its enhanced status and its bounded text for the
-/// result, so the caller learns what the server actually said rather than a
-/// classification of it.
-unsafe fn record_reply(s: &mut SmtpState, code: u16, text: &[u8]) {
+/// Keep the reply code, its enhanced status and its bounded text — the `len`
+/// bytes of `acc` from `at` — for the result, so the caller learns what the
+/// server actually said rather than a classification of it.
+unsafe fn record_reply(s: &mut SmtpState, code: u16, at: usize, len: usize) {
     s.res_code = code;
-    let n = text.len().min(TEXT_BUF);
-    s.res_text[..n].copy_from_slice(&text[..n]);
+    let n = len.min(TEXT_BUF);
+    s.res_text[..n].copy_from_slice(&s.acc[at..at + n]);
     s.res_text_len = n as u16;
-    match smtp_enhanced_status(text) {
+    match smtp_enhanced_status(&s.res_text[..n]) {
         Some(enhanced) => {
             s.res_enh_class = enhanced.class;
             s.res_enh_subject = enhanced.subject;
@@ -728,10 +807,9 @@ unsafe fn record_reply(s: &mut SmtpState, code: u16, text: &[u8]) {
 
 // ── outbound staging ──────────────────────────────────────────────────────
 
-/// Stage `bytes` as the outbound command to send (chunked in module_step).
-unsafe fn stage_req(s: &mut SmtpState, bytes: &[u8], now: u64) {
-    let n = bytes.len().min(REQ_BUF);
-    s.req[..n].copy_from_slice(&bytes[..n]);
+/// Mark the first `n` bytes of `req`, already written there, as the span to
+/// send (in one frame, from module_step).
+fn stage_req(s: &mut SmtpState, n: usize, now: u64) {
     s.req_len = n as u32;
     s.req_sent = 0;
     s.started_ms = now;
@@ -739,7 +817,7 @@ unsafe fn stage_req(s: &mut SmtpState, bytes: &[u8], now: u64) {
 
 /// Overwrite `bytes` with zeroes in a way the optimiser may not elide.
 ///
-/// A plain `fill(0)` on a local nothing reads again is a dead store the
+/// A plain `fill(0)` on a buffer nothing reads again is a dead store the
 /// compiler is free to delete, which is exactly the case every caller here is.
 fn zero_bytes(bytes: &mut [u8]) {
     for b in bytes {
@@ -748,101 +826,83 @@ fn zero_bytes(bytes: &mut [u8]) {
     }
 }
 
-/// Build the command for `cmd` into a scratch buffer and stage it.
+/// Build the command for `cmd` straight into `req` and stage it.
 unsafe fn stage_cmd(s: &mut SmtpState, cmd: SmtpCmd, now: u64) {
-    let mut out = [0u8; REQ_BUF];
     let built = match cmd {
-        SmtpCmd::SendEhlo => {
-            let hl = s.helo_len as usize;
-            let mut h = [0u8; NAME_BUF];
-            h[..hl].copy_from_slice(&s.helo[..hl]);
-            smtp_ehlo(&h[..hl], &mut out)
-        }
+        SmtpCmd::SendEhlo => smtp_ehlo(&s.helo[..s.helo_len as usize], &mut s.req),
         SmtpCmd::SendMailFrom => {
-            let fl = s.mail_from_len as usize;
-            let mut f = [0u8; NAME_BUF];
-            f[..fl].copy_from_slice(&s.mail_from[..fl]);
-            smtp_mail_from(&f[..fl], &mut out)
+            smtp_mail_from(&s.mail_from[..s.mail_from_len as usize], &mut s.req)
         }
-        SmtpCmd::SendRcptTo => {
-            let rl = s.rcpt_to_len as usize;
-            let mut r = [0u8; NAME_BUF];
-            r[..rl].copy_from_slice(&s.rcpt_to[..rl]);
-            smtp_rcpt_to(&r[..rl], &mut out)
-        }
+        SmtpCmd::SendRcptTo => smtp_rcpt_to(&s.rcpt_to[..s.rcpt_to_len as usize], &mut s.req),
         SmtpCmd::SendAuth => {
-            let mut u = [0u8; CRED_BUF];
-            let mut w = [0u8; CRED_BUF];
-            let (ul, pl) = {
-                let (user, pass) = credentials(s);
-                u[..user.len()].copy_from_slice(user);
-                w[..pass.len()].copy_from_slice(pass);
-                (user.len(), pass.len())
-            };
-            let built = smtp_auth_plain(&u[..ul], &w[..pl], &mut out);
-            // Every stack copy of the credential dies with the command it
-            // built. `out` is included and is not optional: it holds the
-            // encoded secret, it is reused by the next command, and on the
-            // `None` path it holds a half-built one nothing else would clear.
-            zero_bytes(&mut u);
-            zero_bytes(&mut w);
-            if let Some(n) = built {
-                stage_req(s, &out[..n], now);
+            let ((user, pass), req) = credentials_and_req(s);
+            let built = smtp_auth_plain(user, pass, req);
+            // `req` now holds the encoded secret, and on the `None` path a
+            // half-built one nothing else would clear. A staged command is
+            // cleared once it has gone (module_step) or with the submission
+            // (finish_op); an unstaged one is cleared here.
+            if built.is_none() {
+                zero_bytes(req);
             }
-            zero_bytes(&mut out);
-            return;
+            built
         }
-        SmtpCmd::SendData => smtp_data(&mut out),
+        SmtpCmd::SendData => smtp_data(&mut s.req),
         // The body is streamed rather than built in one piece; entering `Body`
         // is what starts that, in `pump_body`.
         SmtpCmd::SendBody => None,
-        SmtpCmd::SendQuit => smtp_quit(&mut out),
+        SmtpCmd::SendQuit => smtp_quit(&mut s.req),
         SmtpCmd::Complete | SmtpCmd::Fail => None,
     };
     if let Some(n) = built {
-        stage_req(s, &out[..n], now);
+        stage_req(s, n, now);
     }
 }
 
 /// Move the message towards the wire while the server is waiting for it.
 ///
-/// Only runs in `Body`, and only when nothing is already staged: the chunk in
-/// hand is dot-stuffed and staged whole, and the next body record is not read
-/// until that has gone out. That is what keeps a message of any size inside
-/// `CHUNK_BUF` here and in the caller.
+/// Only runs in `Body`, and only when nothing is already staged: as much of
+/// the chunk in hand as `req` has room for is dot-stuffed straight into it,
+/// and the bytes encoded leave the chunk, their room granted back to the
+/// requester. Once the message is complete and all of it encoded, the
+/// end-of-data marker follows in whatever room is left, or in the next span.
+/// That is what keeps a message of any size inside `CHUNK_BUF` plus one frame.
+/// A params-described message is encoded from its own block instead.
 unsafe fn pump_body(s: &mut SmtpState, now: u64) {
-    if s.phase != SmtpPhase::Body || s.req_sent < s.req_len {
+    if s.phase != SmtpPhase::Body || s.req_sent < s.req_len || s.stuff.terminated() {
         return;
     }
-    if s.chunk_len > 0 {
-        let mut out = [0u8; REQ_BUF];
-        let chunk_len = s.chunk_len as usize;
-        let mut raw = [0u8; CHUNK_BUF];
-        raw[..chunk_len].copy_from_slice(&s.chunk[..chunk_len]);
-        if let Some((n, at_line_start)) =
-            smtp_body_chunk(&raw[..chunk_len], s.at_line_start != 0, &mut out)
-        {
-            s.at_line_start = u8::from(at_line_start);
-            s.ends_crlf = u8::from(
-                chunk_len >= 2 && raw[chunk_len - 2] == b'\r' && raw[chunk_len - 1] == b'\n',
-            );
-            s.chunk_len = 0;
-            // The chunk's room is free again, and the requester may fill it.
-            if s.more_body != 0 && s.answerable != 0 {
-                s.credit_owed = s.credit_owed.saturating_add(chunk_len as u32);
-            }
-            stage_req(s, &out[..n], now);
+    if s.answerable == 0 && !s.pbody.is_null() {
+        let at = s.pbody_at as usize;
+        let rest =
+            core::slice::from_raw_parts(s.pbody.add(at), (s.pbody_len - s.pbody_at) as usize);
+        let (consumed, mut n) = smtp_stuff(&mut s.stuff, rest, &mut s.req);
+        s.pbody_at += consumed as u32;
+        if s.pbody_at == s.pbody_len {
+            let (m, _) = smtp_stuff_end(&mut s.stuff, &mut s.req[n..]);
+            n += m;
+        }
+        if n > 0 {
+            stage_req(s, n, now);
         }
         return;
     }
-    // The chunk in hand has gone. Either more of the message is coming, or the
-    // message is complete and owes its end-of-data marker.
-    if s.more_body == 0 && s.body_terminated == 0 {
-        let mut out = [0u8; 8];
-        if let Some(n) = smtp_body_end(s.ends_crlf != 0, &mut out) {
-            s.body_terminated = 1;
-            stage_req(s, &out[..n], now);
+    let len = s.chunk_len as usize;
+    let (consumed, mut n) = smtp_stuff(&mut s.stuff, &s.chunk[..len], &mut s.req);
+    if consumed > 0 {
+        s.chunk.copy_within(consumed..len, 0);
+        s.chunk_len = (len - consumed) as u32;
+        // The room those bytes held is free again, and the requester may
+        // fill it.
+        if s.more_body != 0 && s.answerable != 0 {
+            s.credit_owed = s.credit_owed.saturating_add(consumed as u32);
         }
+    }
+    if s.chunk_len == 0 && s.more_body == 0 {
+        let (m, _) = smtp_stuff_end(&mut s.stuff, &mut s.req[n..]);
+        n += m;
+    }
+    if n > 0 {
+        stage_req(s, n, now);
     }
 }
 
@@ -862,6 +922,23 @@ fn credentials(s: &SmtpState) -> (&[u8], &[u8]) {
             &s.auth_pass[..s.auth_pass_len as usize],
         )
     }
+}
+
+/// [`credentials`] beside the staging buffer, so `AUTH` is built straight into
+/// it with no copy of either credential.
+fn credentials_and_req(s: &mut SmtpState) -> ((&[u8], &[u8]), &mut [u8]) {
+    let creds = if s.account_len > 0 {
+        (
+            &s.account_user[..usize::from(s.account_user_len)],
+            &s.account_pass[..usize::from(s.account_pass_len)],
+        )
+    } else {
+        (
+            &s.auth_user[..s.auth_user_len as usize],
+            &s.auth_pass[..s.auth_pass_len as usize],
+        )
+    };
+    (creds, &mut s.req)
 }
 
 /// Where this submission is dialled: its account's server when it names one,
@@ -1094,14 +1171,9 @@ unsafe fn drain_replies(s: &mut SmtpState, now: u64) {
             s.saw_auth_plain = 1;
         }
         if is_final {
-            if let Some((at, text_len)) = smtp_reply_text(&s.acc[..s.acc_len as usize], len) {
-                let mut text = [0u8; TEXT_BUF];
-                let take = text_len.min(TEXT_BUF);
-                text[..take].copy_from_slice(&s.acc[at..at + take]);
-                record_reply(s, code, &text[..take]);
-            } else {
-                record_reply(s, code, b"");
-            }
+            let (at, text_len) =
+                smtp_reply_text(&s.acc[..s.acc_len as usize], len).unwrap_or((0, 0));
+            record_reply(s, code, at, text_len);
         }
         // Consume the line.
         let rem = s.acc_len as usize - len;
@@ -1146,6 +1218,15 @@ unsafe fn finish_op(s: &mut SmtpState) {
         return;
     }
     close_connection(s);
+    // A params-described submission is performed once: its message is done
+    // with.
+    if !s.pbody.is_null() && s.answerable == 0 {
+        heap_free(&*s.syscalls, s.pbody);
+        s.pbody = core::ptr::null_mut();
+        s.pbody_cap = 0;
+        s.pbody_len = 0;
+        s.pbody_at = 0;
+    }
     s.op_active = 0;
     s.id = ExchangeId::NONE;
     s.answerable = 0;
@@ -1158,9 +1239,7 @@ unsafe fn finish_op(s: &mut SmtpState) {
     s.rcpt_to_len = 0;
     s.chunk_len = 0;
     s.more_body = 0;
-    s.at_line_start = 1;
-    s.ends_crlf = 0;
-    s.body_terminated = 0;
+    s.stuff = SmtpStuff::new();
     // The capability belongs to the connection this submission opened, and the
     // next one opens its own. Carried over, a server that offered AUTH once
     // would have credentials sent to it on a later greeting that offered
@@ -1264,6 +1343,15 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
     let live = |id: &ExchangeId| s.op_active != 0 && s.answerable != 0 && *id == s.id;
     match record {
         Record::Head(h) if live(&h.id) => {}
+        Record::Head(h) if h.body.len() > INLINE_BODY => {
+            // Body bytes this module never consented to: `inline_body` is 0,
+            // so every byte waits for credit. The composer refuses such a
+            // requester; one that sends them anyway is told so, and nothing
+            // of the submission is taken.
+            if let Some(n) = write_abort(&h.id, abort::CREDIT_OVERRUN, &mut s.ctl) {
+                s.ctl_len = n as u8;
+            }
+        }
         Record::Head(h) => {
             // One submission at a time: the transport is a single
             // connection and SMTP is lockstep, so a second is answered busy
@@ -1291,7 +1379,7 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
                 refuse(s, h.id, status::BAD_REQUEST);
                 return;
             }
-            if from.len() > NAME_BUF || h.target.len() > NAME_BUF || h.body.len() > CHUNK_BUF {
+            if from.len() > NAME_BUF || h.target.len() > NAME_BUF {
                 refuse(s, h.id, status::PAYLOAD_TOO_LARGE);
                 return;
             }
@@ -1309,20 +1397,17 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
             s.mail_from[..from.len()].copy_from_slice(from);
             s.rcpt_to_len = h.target.len() as u16;
             s.rcpt_to[..h.target.len()].copy_from_slice(h.target);
-            s.chunk_len = h.body.len() as u32;
-            s.chunk[..h.body.len()].copy_from_slice(h.body);
+            s.chunk_len = 0;
             s.more_body = u8::from(h.flags & flag::MORE != 0);
-            // The rest of the chunk's room is granted at once; what follows
-            // is granted back as each chunk reaches the wire.
+            // The chunk's room is granted at once; what follows is granted
+            // back as each chunk reaches the wire.
             s.credit_out = 0;
             s.credit_owed = if s.more_body != 0 {
-                (CHUNK_BUF - h.body.len()) as u32
+                CHUNK_BUF as u32
             } else {
                 0
             };
-            s.at_line_start = 1;
-            s.ends_crlf = 0;
-            s.body_terminated = 0;
+            s.stuff = SmtpStuff::new();
             s.op_active = 1;
             s.admitted = s.admitted.wrapping_add(1);
         }
@@ -1539,9 +1624,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Feed the message to the wire while the server waits for it.
         pump_body(s, now);
 
-        // Send any staged command, chunked, when the transport is writable.
+        // Send any staged span when the transport is writable. `REQ_BUF` is
+        // one frame's data, so a span goes in one write, retried on a later
+        // step while the channel refuses it.
         if s.conn_present != 0 && s.req_sent < s.req_len {
-            let max_chunk = NET_BUF - NET_FRAME_HDR - 1;
+            let max_chunk = REQ_BUF;
             while s.req_sent < s.req_len {
                 let poll = (sys.channel_poll)(s.net_out, 0x02);
                 if poll <= 0 || (poll as u32 & 0x02) == 0 {

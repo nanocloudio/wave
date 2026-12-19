@@ -12,6 +12,13 @@
 //! transmitter with; this module obeys START/STOP and ignores SET_ENDPOINT,
 //! which addresses the transmitter.
 //!
+//! The window's storage comes from the module heap, sized by params at
+//! construction: `max_packets` index entries (the window in packets) and a
+//! `pool_bytes` byte pool the payloads are packed into. The defaults hold 16
+//! packets of 20 ms PCMU (320 ms) in under 3 KB; a video graph raises both to
+//! cover a keyframe. The manifest's `heap_per_param` rule charges exactly
+//! that, so a small audio instance costs little and a video one gets room.
+//!
 //! It conceals nothing. A packet that never arrives is waited for at most
 //! `max_hold_ms`, then skipped, and the next unit carries `DISCONTINUITY` so the
 //! decoder conceals — concealment is codec work. Playout pacing is not here
@@ -40,7 +47,10 @@ pub mod jitter_core;
 #[cfg(feature = "host-test")]
 #[path = "../../common/jitter_core.rs"]
 pub mod jitter_core;
-use jitter_core::{JitterBuffer, JitterPacketMeta, JITTER_SLOT_SIZE};
+use jitter_core::{
+    JitterBuffer, JitterEntry, JitterPacketMeta, JITTER_ENTRY_BYTES, JITTER_MAX_PAYLOAD,
+    JITTER_MAX_WINDOW, JITTER_MIN_POOL,
+};
 
 // RTP payload formats → encoded-media records.
 #[cfg(not(feature = "host-test"))]
@@ -79,10 +89,30 @@ const RELEASE_BUDGET: u32 = 8;
 
 /// Staged output: the most records one packet produces, plus the close of a
 /// stream (a truncated unit end and `END`) appended on STOP.
-const PENDING_MAX: usize = depacketized_max(JITTER_SLOT_SIZE) + enc::UNIT_HEADER + enc::END_LEN;
+const PENDING_MAX: usize = depacketized_max(JITTER_MAX_PAYLOAD) + enc::UNIT_HEADER + enc::END_LEN;
 
 /// One receive record with its NetProto envelope.
-const RX_BUF_SIZE: usize = NET_FRAME_HDR + RTP_RX_META_MID_LEN + JITTER_SLOT_SIZE;
+const RX_BUF_SIZE: usize = NET_FRAME_HDR + RTP_RX_META_MID_LEN + JITTER_MAX_PAYLOAD;
+
+/// Default window: 16 packets, 320 ms of 20 ms audio.
+pub const DEFAULT_MAX_PACKETS: u16 = 16;
+
+/// Default pool: the default window of 160-byte payloads (20 ms of G.711 at
+/// 8 kHz) with their block headers — 16 x (160 + 4).
+pub const DEFAULT_POOL_BYTES: u32 = 2624;
+
+/// Heap the module takes besides its storage block: the block's 8-byte
+/// header, 16-byte rounding and canary (fluxor heap.md, rule 5). The
+/// manifest's `heap_per_param.base`, and the arena `module_facts!` declares.
+pub const HEAP_BASE: usize = 64;
+
+/// Heap bytes for a window of `max_packets` over a `pool_bytes` pool,
+/// excluding `HEAP_BASE`: one block, index first (its entries want 4-byte
+/// alignment, which the heap's 16 gives), then the pool.
+#[must_use]
+pub const fn storage_bytes(max_packets: u16, pool_bytes: u32) -> usize {
+    max_packets as usize * JITTER_ENTRY_BYTES + pool_bytes as usize
+}
 
 #[repr(C)]
 struct JitterState {
@@ -93,10 +123,17 @@ struct JitterState {
     video_out: i32,
     /// The output the current stream's records go to.
     stream_out: i32,
-    jitter: JitterBuffer,
+    jitter: JitterBuffer<'static>,
     depack: Depacketizer,
     playing: u8,
     max_hold_ms: u16,
+    /// The window in packets (`max_packets`, tag 4).
+    max_packets: u16,
+    /// Payload pool bytes (`pool_bytes`, tag 5).
+    pool_bytes: u32,
+    /// Whether this stream's first pool overflow has been logged; the count
+    /// is the window's `packets_overflowed`.
+    overflow_logged: u8,
     /// When the head hole was first seen; `None` while there is none.
     hole_since_ms: Option<u64>,
     /// Records for a stream whose medium has no wired output. Counted, never
@@ -115,10 +152,13 @@ impl JitterState {
         self.audio_out = -1;
         self.video_out = -1;
         self.stream_out = -1;
-        self.jitter = JitterBuffer::new();
+        self.jitter = JitterBuffer::empty();
         self.depack = Depacketizer::new();
         self.playing = 0;
         self.max_hold_ms = 60;
+        self.max_packets = DEFAULT_MAX_PACKETS;
+        self.pool_bytes = DEFAULT_POOL_BYTES;
+        self.overflow_logged = 0;
         self.hole_since_ms = None;
         self.unrouted = 0;
         self.pending_len = 0;
@@ -128,17 +168,26 @@ impl JitterState {
 }
 
 mod params_def {
-    use super::p_u16;
     use super::JitterState;
+    use super::{p_u16, p_u32};
+    use super::{DEFAULT_MAX_PACKETS, DEFAULT_POOL_BYTES, JITTER_MAX_WINDOW, JITTER_MIN_POOL};
 
     fluxor_rt::define_params! {
         JitterState;
-        // Tags 1 and 2 are closed; the next allocation is 4.
+        // Tags 1 and 2 are closed; the next allocation is 6.
         3, max_hold_ms, u16, 60 => |s, d, len| { s.max_hold_ms = p_u16(d, len, 0, 60); };
+        // The window in packets: depth ÷ packet interval. Counted by the
+        // manifest's heap rule at `JITTER_ENTRY_BYTES` each.
+        4, max_packets, u16, DEFAULT_MAX_PACKETS, range 1..=JITTER_MAX_WINDOW
+            => |s, d, len| { s.max_packets = p_u16(d, len, 0, DEFAULT_MAX_PACKETS); };
+        // Payload pool bytes: depth (ms) x bytes per ms, plus 4 per packet.
+        // Counted by the manifest's heap rule at one byte each.
+        5, pool_bytes, u32, DEFAULT_POOL_BYTES, range JITTER_MIN_POOL..=16_777_216
+            => |s, d, len| { s.pool_bytes = p_u32(d, len, 0, DEFAULT_POOL_BYTES); };
     }
 }
 
-fluxor_rt::module_facts! { state: JitterState }
+fluxor_rt::module_facts! { state: JitterState, arena: HEAP_BASE }
 
 /// # Safety
 /// `state` is the loader-owned instance block of `state_size` bytes,
@@ -179,9 +228,45 @@ pub unsafe extern "C" fn module_new(
         } else {
             params_def::set_defaults(s);
         }
+        if !take_storage(s) {
+            return -12;
+        }
         dev_log(sys, 3, b"[jit] ready".as_ptr(), 11);
         0
     }
+}
+
+/// Take the window's index and pool from the heap as one block (fluxor
+/// heap.md, rule 5) and lend them to the window. A window the params cannot
+/// describe, or a heap that cannot give the block, refuses construction,
+/// saying which.
+unsafe fn take_storage(s: &mut JitterState) -> bool {
+    let sys = &*s.syscalls;
+    let window = s.max_packets as usize;
+    let pool = s.pool_bytes as usize;
+    if window == 0 || window > JITTER_MAX_WINDOW {
+        dev_log(sys, 1, b"[jit] max_packets out of range".as_ptr(), 30);
+        return false;
+    }
+    if pool < JITTER_MIN_POOL {
+        dev_log(sys, 1, b"[jit] pool_bytes below one packet".as_ptr(), 33);
+        return false;
+    }
+    let total = storage_bytes(s.max_packets, s.pool_bytes);
+    let block = heap_alloc(sys, total as u32);
+    if block.is_null() || !(block as usize).is_multiple_of(core::mem::align_of::<JitterEntry>()) {
+        dev_log(sys, 1, b"[jit] no heap for window".as_ptr(), 24);
+        return false;
+    }
+    // SAFETY: `block` is `total` bytes this instance owns for its lifetime
+    // (never freed: the heap resets with the graph), aligned for
+    // `JitterEntry`, whose fields are all integers so any bytes are valid;
+    // `JitterBuffer::new` clears the index before it is read.
+    let index = core::slice::from_raw_parts_mut(block as *mut JitterEntry, window);
+    let pool_ptr = block.add(window * JITTER_ENTRY_BYTES);
+    let pool = core::slice::from_raw_parts_mut(pool_ptr, pool);
+    s.jitter = JitterBuffer::new(index, pool);
+    true
 }
 
 /// # Safety
@@ -227,6 +312,7 @@ unsafe fn step_ctrl(s: &mut JitterState) {
                 s.jitter.reset();
                 s.depack.reset();
                 s.hole_since_ms = None;
+                s.overflow_logged = 0;
                 s.playing = 1;
                 dev_log(sys, 3, b"[jit] start".as_ptr(), 11);
             }
@@ -284,7 +370,7 @@ unsafe fn step_rx(s: &mut JitterState) {
         let Some((meta, at)) = parsed else {
             continue;
         };
-        s.jitter.insert(
+        let stored = s.jitter.insert(
             meta.seq,
             &record[at..],
             JitterPacketMeta {
@@ -295,6 +381,13 @@ unsafe fn step_rx(s: &mut JitterState) {
                 codec: meta.codec,
             },
         );
+        // A burst the pool cannot hold drops the incoming packet, counted in
+        // the window's `packets_overflowed`; said once per stream, since a
+        // pool sized below the stream's rate overflows on every burst.
+        if !stored && s.overflow_logged == 0 && s.jitter.packets_overflowed() > 0 {
+            s.overflow_logged = 1;
+            dev_log(sys, 2, b"[jit] pool full, dropping".as_ptr(), 25);
+        }
     }
 }
 

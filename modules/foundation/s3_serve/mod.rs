@@ -59,12 +59,14 @@ use abi::kernel_abi::answer;
 /// own grant table.
 pub const MAX_CREDENTIALS: usize = 16;
 /// Exchanges served at once. One past it is answered `503 SlowDown` at once.
+/// It is also the most `work_areas` a deployment may set: an exchange holds
+/// at most one.
 pub const MAX_EXCHANGES: usize = 32;
 /// Multipart uploads open at once. One past it is answered `503 SlowDown`.
 pub const MAX_UPLOADS: usize = 64;
-/// Multipart completions in progress at once, each holding every listed
-/// part's number and entity tag. One past it is answered `503 SlowDown`.
-pub const MAX_COMPLETIONS: usize = 4;
+/// Work areas when `work_areas` is unset: listings and multipart completions
+/// in progress at once. One past it waits its turn (see [`Work`]).
+pub const WORK_AREAS_DEFAULT: u8 = 4;
 /// Longest entity tag a provider may answer, in bytes. A longer one is
 /// answered `InternalError` rather than cut, since a cut tag names nothing.
 pub const ETAG_MAX: usize = 32;
@@ -117,7 +119,12 @@ const CT_MAX: usize = 128;
 /// A request's meta fields rendered as `name: value\r\n` lines, which is what
 /// SigV4 canonicalises: each line is one byte longer than its field, and a
 /// field is at least four bytes, so the lines of a record's meta fit in this.
+/// They are rendered into the `LIST` page scratch, which holds them.
 const HEADER_LINES_MAX: usize = RECORD_MAX + RECORD_MAX / 4;
+const _: () = assert!(
+    HEADER_LINES_MAX <= LIST_PAGE_BUF,
+    "a HEAD's header lines fit the page scratch"
+);
 /// The meta of a response HEAD this module writes: the content type's field
 /// and the fields of at most 768 bytes of header lines.
 const HEAD_META_MAX: usize = 1024;
@@ -201,6 +208,9 @@ enum Phase {
     ReadOpen,
     /// Streaming an object to the peer.
     GetBody,
+    /// Waiting for a work area, which a listing or a completion holds while
+    /// it runs (see [`Work`]); `op` says which it starts once it has one.
+    Queued,
     /// Paging through a listing.
     List,
     /// Recording a new upload's marker.
@@ -301,16 +311,15 @@ struct Exchange {
     etag_len: usize,
     size: u64,
     mtime: u64,
-    // Listing.
-    list: ListState,
-    // Completion.
-    parts: *mut u32,
-    /// Each listed part's entity tag: a length byte, then `ETAG_MAX` bytes.
-    part_etags: *mut u8,
-    parts_len: u32,
-    part_at: u32,
-    parts_reader: Option<S3PartsReader>,
-    parts_bad: Option<S3Err>,
+    /// The work area a listing or a completion holds (an index into
+    /// `State::works`); -1 when none.
+    work: i8,
+    /// Where a `Queued` exchange stands in line: the lowest is served first.
+    ticket: u32,
+    /// While `Queued`, the bytes it starts from, kept in `out` (nothing is
+    /// staged there until it starts): a listing's query, or the part-list
+    /// bytes a completion's HEAD carried inline.
+    queued_len: u32,
     keepalive_ms: u64,
     // The staged record.
     out_state: Out,
@@ -341,8 +350,8 @@ struct ListState {
     done: bool,
     /// The response document has been opened.
     opened: bool,
-    page: *mut u8,
-    /// The document bytes rendered and not yet sent, in `page`'s tail.
+    /// The document bytes rendered and not yet sent, at the front of the
+    /// work area's buffer.
     pending: u16,
 }
 
@@ -363,9 +372,78 @@ const LIST_EMPTY: ListState = ListState {
     after_len: 0,
     done: false,
     opened: false,
-    page: core::ptr::null_mut(),
     pending: 0,
 };
+
+/// A completion's part numbers, then each listed part's entity tag (a length
+/// byte, then `ETAG_MAX` bytes), up to `S3_PART_NUMBER_MAX` of each.
+const PART_LISTS_BYTES: usize = S3_PART_NUMBER_MAX as usize * (4 + PART_ETAG_STRIDE);
+/// Offset of the entity tags in a completion's work buffer.
+const PART_ETAGS_AT: usize = S3_PART_NUMBER_MAX as usize * 4;
+/// A work area's buffer: a listing's rendered document, or a completion's
+/// part lists. An area does one or the other at a time.
+const WORK_BUF_BYTES: usize = if PART_LISTS_BYTES > LIST_PAGE_BUF {
+    PART_LISTS_BYTES
+} else {
+    LIST_PAGE_BUF
+};
+/// `n` rounded up to the heap's 16-byte granularity.
+const fn round16(n: usize) -> usize {
+    (n + 15) & !15
+}
+/// Heap one work area takes: its state and its buffer, each carved from the
+/// pool's one block at a 16-byte boundary. The manifest's
+/// `heap_per_param` `bytes_each` for `work_areas` (tag 7).
+pub const WORK_AREA_BYTES: usize = round16(core::mem::size_of::<Work>()) + round16(WORK_BUF_BYTES);
+
+/// The state a listing or a multipart completion keeps between steps.
+///
+/// Every exchange has a place in the 32-entry table, but only these two
+/// operations keep more than a few hundred bytes, so that state lives here,
+/// in a pool of `work_areas` (default [`WORK_AREAS_DEFAULT`]) taken from the
+/// heap as one block when the module is built, and not in every place of
+/// the table. An exchange that needs an area when none is free is `Queued`:
+/// it is not refused, and it starts, in arrival order, once one is.
+///
+/// **It cannot deadlock.** A queued exchange holds its place in the table,
+/// its `out` buffer and, for a completion, its upload's `busy` mark. It holds
+/// no work area, no provider handle and no request-body credit (none is
+/// granted until it starts, so `http` sends it nothing past the HEAD's own
+/// inline bytes, which wait in `out`), and it writes nothing to
+/// `response_out`. What a holder needs to finish is the provider, `http`'s
+/// credit, room on `response_out` and its own records on `request_in`; a
+/// queued exchange holds none of those, and its HEAD was taken off
+/// `request_in` when it queued, so nothing behind it is held back. The
+/// `busy` mark is its own upload's, which no holder can be completing (an
+/// upload is completed or aborted by one exchange at a time). So every
+/// holder finishes or is ended by `http` (an abort ends it at once), each end
+/// frees its area, and the oldest queued exchange takes it when it is next
+/// driven: with `work_areas` at least 1, every queued exchange starts. What
+/// `http` buffers for a queued exchange is bounded by that exchange's own
+/// window, as for any exchange whose provider is slow to take its body (a
+/// put whose open the provider answers "not now" waits the same way).
+struct Work {
+    /// The exchange holding this area; -1 when it is free.
+    owner: i8,
+    list: ListState,
+    parts_reader: S3PartsReader,
+    parts_len: u32,
+    part_at: u32,
+    parts_bad: Option<S3Err>,
+    /// `WORK_BUF_BYTES`: a listing's rendered document, or a completion's
+    /// part numbers (`u32`s) and then, at `PART_ETAGS_AT`, their tags.
+    buf: *mut u8,
+}
+
+impl Work {
+    fn parts(&self) -> *mut u32 {
+        self.buf as *mut u32
+    }
+    fn part_etags(&self) -> *mut u8 {
+        // SAFETY: `PART_ETAGS_AT` is within the area's `WORK_BUF_BYTES`.
+        unsafe { self.buf.add(PART_ETAGS_AT) }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Upload {
@@ -452,8 +530,6 @@ struct State {
     file_len: usize,
     creds: [Cred; MAX_CREDENTIALS],
     cred_count: usize,
-    /// Completions holding part lists.
-    completions: usize,
     present_at: usize,
     reclaim_at: usize,
     reclaim_cursor: [u8; NAME_MAX],
@@ -466,8 +542,14 @@ struct State {
     rec: [u8; RECORD_MAX],
     held: bool,
     held_len: usize,
-    /// The held HEAD's meta fields as header lines, while it is dispatched.
-    lines: [u8; HEADER_LINES_MAX],
+    /// The pool of `work_count` work areas, taken from the heap as one block
+    /// in `module_new` and held for the module's life.
+    works: *mut Work,
+    work_count: u8,
+    /// `work_areas` was 0 or past `MAX_EXCHANGES`.
+    work_areas_bad: bool,
+    /// The next `Queued` exchange's place in line.
+    ticket_seq: u32,
     /// Upload ids whose staging is still to be removed.
     reap: [[u8; S3_UPLOAD_ID_LEN]; MAX_UPLOADS],
     reap_bucket: [[u8; S3_BUCKET_MAX]; MAX_UPLOADS],
@@ -482,6 +564,10 @@ struct State {
     /// The walk under way deleted a part, so it ends with another walk from
     /// the start rather than with the marker's removal.
     reap_dirty: bool,
+    /// Scratch for one call: a `LIST` page the provider answers, decoded
+    /// before the call that asked for it returns; or, while a request HEAD
+    /// is dispatched (`begin`), its meta fields as header lines. Nothing a
+    /// HEAD's dispatch runs asks for a `LIST` page, so the two never overlap.
     page: [u8; LIST_PAGE_BUF],
     // Telemetry, in `[observability].metrics` order.
     tlm_bytes_in: u64,
@@ -590,6 +676,14 @@ fluxor_rt::define_params! {
             s.object_volume_len = len;
         }
     };
+    // Listings and multipart completions in progress at once, 1 to
+    // `MAX_EXCHANGES`; one past it waits for an area to free. Each area is
+    // `WORK_AREA_BYTES` of heap (the manifest's `heap_per_param`).
+    7, work_areas, u8, WORK_AREAS_DEFAULT, range 1..=MAX_EXCHANGES => |s, d, len| {
+        let v = p_u8(d, len, 0, WORK_AREAS_DEFAULT);
+        s.work_areas_bad = v == 0 || v as usize > MAX_EXCHANGES;
+        s.work_count = v;
+    };
 }
 
 /// Longest `object_volume` held. A provider selector is a volume name, as
@@ -603,21 +697,16 @@ fluxor_rt::module_facts! { state: State, arena: arena_bytes() }
 /// One listed part's entity tag in a completion's list.
 const PART_ETAG_STRIDE: usize = 1 + ETAG_MAX;
 
-/// The heap the module may hold at once: every exchange's response record
-/// and listing page, and every completion's part list, with a quarter again
-/// for the allocator's rounding and headers. An allocation the arena cannot
-/// meet is answered `503 SlowDown`.
+/// The heap the module may hold at once besides its work areas: every
+/// exchange's response record and a put's stash, with a quarter again for
+/// the allocator's rounding and headers, the work areas' one block's among
+/// them. An allocation it cannot meet is answered `503 SlowDown`.
+///
+/// The manifest's `heap_per_param` `base`; the work areas add
+/// `WORK_AREA_BYTES` each for `work_areas` (tag 7).
 const fn arena_bytes() -> usize {
-    // A listing's page and a put's stash are never held by one exchange at
-    // once: an exchange lists or puts.
-    let held = if STASH_CAP > LIST_PAGE_BUF {
-        STASH_CAP
-    } else {
-        LIST_PAGE_BUF
-    };
-    let per_exchange = RECORD_MAX + held;
-    let per_completion = S3_PART_NUMBER_MAX as usize * (4 + PART_ETAG_STRIDE);
-    let need = MAX_EXCHANGES * per_exchange + MAX_COMPLETIONS * per_completion;
+    let per_exchange = RECORD_MAX + STASH_CAP;
+    let need = MAX_EXCHANGES * per_exchange;
     need + need / 4
 }
 
@@ -661,10 +750,8 @@ pub unsafe extern "C" fn module_new(
     s.uploads = [UPLOAD_EMPTY; MAX_UPLOADS];
     for e in s.ex.iter_mut() {
         e.phase = Phase::Free;
-        e.list = LIST_EMPTY;
+        e.work = -1;
         e.out = core::ptr::null_mut();
-        e.parts = core::ptr::null_mut();
-        e.part_etags = core::ptr::null_mut();
         e.stash = core::ptr::null_mut();
     }
     let is_tlv = !params.is_null() && params_len >= 4;
@@ -696,6 +783,11 @@ pub unsafe extern "C" fn module_new(
         unsafe { log(s, b"[s3_serve] credentials path is at most 256 bytes") };
         return -22;
     }
+    if s.work_areas_bad {
+        // SAFETY: the syscall table was set from a non-null pointer above.
+        unsafe { log(s, b"[s3_serve] work_areas must be 1 to 32") };
+        return -22;
+    }
     if s.creds_path_len == 0 || s.roots_len == 0 || s.roots_bad {
         // SAFETY: the syscall table was set from a non-null pointer above.
         unsafe {
@@ -710,8 +802,42 @@ pub unsafe extern "C" fn module_new(
         s.region[..9].copy_from_slice(b"us-east-1");
         s.region_len = 9;
     }
+    // SAFETY: the syscall table was set from a non-null pointer above.
+    if !unsafe { take_works(s) } {
+        // SAFETY: as above.
+        unsafe { log(s, b"[s3_serve] no heap for work_areas") };
+        return -12;
+    }
     s.boot = Boot::Load;
     0
+}
+
+/// Take the `work_count` work areas from the heap as one block (fluxor
+/// heap.md, rule 5): every area's state first, then every area's buffer,
+/// each at a 16-byte boundary. False when the heap cannot give it.
+unsafe fn take_works(s: &mut State) -> bool {
+    let n = s.work_count as usize;
+    let block = heap_alloc(&*s.syscalls, (n * WORK_AREA_BYTES) as u32);
+    if block.is_null() || !(block as usize).is_multiple_of(core::mem::align_of::<Work>()) {
+        return false;
+    }
+    let works = block as *mut Work;
+    let bufs = block.add(n * round16(core::mem::size_of::<Work>()));
+    for k in 0..n {
+        // The block is this instance's for its life (the heap resets with the
+        // graph); each area is written whole before it is read.
+        works.add(k).write(Work {
+            owner: -1,
+            list: LIST_EMPTY,
+            parts_reader: S3PartsReader::new(),
+            parts_len: 0,
+            part_at: 0,
+            parts_bad: None,
+            buf: bufs.add(k * round16(WORK_BUF_BYTES)),
+        });
+    }
+    s.works = works;
+    true
 }
 
 /// # Safety
@@ -1449,11 +1575,8 @@ unsafe fn begin(s: &mut State, i: usize, h: &RequestHead<'_>) -> bool {
     e.handle = -1;
     e.arg_len = 0;
     e.etag_len = 0;
-    e.list = LIST_EMPTY;
-    e.parts_len = 0;
-    e.part_at = 0;
-    e.parts_reader = None;
-    e.parts_bad = None;
+    e.work = -1;
+    e.queued_len = 0;
     e.out_state = Out::Idle;
     e.out_len = 0;
     e.out_final = false;
@@ -1470,9 +1593,13 @@ unsafe fn begin(s: &mut State, i: usize, h: &RequestHead<'_>) -> bool {
     // SigV4 signs header lines, so the meta fields are read as the lines they
     // render: names in lower case and values trimmed, which is the canonical
     // form it signs anyway. A run holding a line break renders as no lines.
-    let dispatched = match header_lines_from_meta(h.meta, &mut s.lines) {
+    // The meta itself outlives the dispatch (it is the held record), but
+    // `sigv4_core` canonicalises and searches header lines, not meta, so the
+    // lines are rendered once, into the page scratch, which no dispatch uses.
+    let lines = &mut s.page[..HEADER_LINES_MAX];
+    let dispatched = match header_lines_from_meta(h.meta, lines) {
         Some(n) => {
-            let headers: &[u8] = core::slice::from_raw_parts(s.lines.as_ptr(), n);
+            let headers: &[u8] = core::slice::from_raw_parts(s.page.as_ptr(), n);
             dispatch(s, i, target, headers, peer)
         }
         None => Err(S3Err::InvalidArgument),
@@ -1556,7 +1683,10 @@ unsafe fn dispatch(
         S3Op::DeleteBucket => Err(S3Err::NotImplemented),
         S3Op::ListObjects | S3Op::ListObjectsV2 => {
             set_name(s, i, r.bucket, b"")?;
-            begin_list(s, i, r.bucket, r.query, op)
+            if !take_work(s, i) {
+                return queue(s, i, r.query);
+            }
+            begin_list(s, i, r.query)
         }
         S3Op::PutObject => {
             set_key(s, i, r.bucket, r.key)?;
@@ -1599,7 +1729,6 @@ unsafe fn dispatch(
             let slot = s.ex[i].upload_slot as usize;
             s.uploads[slot].busy = true;
             s.ex[i].phase = Phase::UploadDelete;
-            s.ex[i].list = LIST_EMPTY;
             Ok(())
         }
         _ => Err(S3Err::NotImplemented),
@@ -1979,21 +2108,13 @@ unsafe fn end(s: &mut State, i: usize, answered: bool) {
     if !answered {
         release_handles(s, i);
     }
+    // The work area goes back to the pool; the oldest queued exchange takes
+    // it on its next drive.
     let e = &mut s.ex[i];
-    if !e.list.page.is_null() {
-        heap_free(&*s.syscalls, e.list.page);
-        e.list.page = core::ptr::null_mut();
+    if e.work >= 0 {
+        (*s.works.add(e.work as usize)).owner = -1;
+        e.work = -1;
     }
-    if !e.parts.is_null() {
-        heap_free(&*s.syscalls, e.parts as *mut u8);
-        e.parts = core::ptr::null_mut();
-    }
-    if !e.part_etags.is_null() {
-        heap_free(&*s.syscalls, e.part_etags);
-        e.part_etags = core::ptr::null_mut();
-        s.completions -= 1;
-    }
-    let e = &mut s.ex[i];
     if !e.stash.is_null() {
         heap_free(&*s.syscalls, e.stash);
         e.stash = core::ptr::null_mut();
@@ -2005,7 +2126,93 @@ unsafe fn end(s: &mut State, i: usize, answered: bool) {
     s.ex[i].phase = Phase::Free;
     s.ex[i].hasher = None;
     s.ex[i].chunked = None;
-    s.ex[i].parts_reader = None;
+}
+
+// ── Work areas ────────────────────────────────────────────────────────────
+
+/// The work area exchange `i` holds. Asked only by an exchange holding one;
+/// the area is the pool's, not borrowed from `s`.
+unsafe fn wk<'a>(s: &State, i: usize) -> &'a mut Work {
+    &mut *s.works.add(s.ex[i].work as usize)
+}
+
+/// Give exchange `i` a free work area. False when none is free, or when a
+/// queued exchange that arrived before it is still waiting for one: areas go
+/// in arrival order, so a later request never takes the area an earlier one
+/// waits for.
+unsafe fn take_work(s: &mut State, i: usize) -> bool {
+    let queued = s.ex[i].phase == Phase::Queued;
+    let me = s.ex[i].ticket;
+    let ahead = s.ex.iter().enumerate().any(|(k, e)| {
+        k != i && e.phase == Phase::Queued && (!queued || (e.ticket.wrapping_sub(me) as i32) < 0)
+    });
+    if ahead {
+        return false;
+    }
+    for k in 0..s.work_count as usize {
+        let w = &mut *s.works.add(k);
+        if w.owner < 0 {
+            w.owner = i as i8;
+            s.ex[i].work = k as i8;
+            return true;
+        }
+    }
+    false
+}
+
+/// Queue exchange `i` for a work area, keeping in `out` the bytes it starts
+/// from (see `Exchange::queued_len`).
+unsafe fn queue(s: &mut State, i: usize, held: &[u8]) -> Result<(), S3Err> {
+    if held.len() > RECORD_MAX {
+        return Err(S3Err::InternalError);
+    }
+    let e = &mut s.ex[i];
+    core::ptr::copy_nonoverlapping(held.as_ptr(), e.out, held.len());
+    e.queued_len = held.len() as u32;
+    e.ticket = s.ticket_seq;
+    s.ticket_seq = s.ticket_seq.wrapping_add(1);
+    e.phase = Phase::Queued;
+    Ok(())
+}
+
+/// Part-list bytes for a queued completion: kept behind those already held.
+/// It is granted no credit while queued, so only the HEAD's inline bytes
+/// arrive; anything past a record means `http` sent past its credit.
+unsafe fn queue_data(s: &mut State, i: usize, data: &[u8]) {
+    let e = &mut s.ex[i];
+    let at = e.queued_len as usize;
+    if data.len() > RECORD_MAX - at {
+        fail(s, i, S3Err::InternalError);
+        return;
+    }
+    core::ptr::copy_nonoverlapping(data.as_ptr(), e.out.add(at), data.len());
+    e.queued_len += data.len() as u32;
+}
+
+/// Start a queued exchange once a work area is its: the listing from its
+/// kept query, or the completion from its kept part-list bytes.
+unsafe fn start_queued(s: &mut State, i: usize) -> bool {
+    if !take_work(s, i) {
+        return false;
+    }
+    // Read before anything is staged in `out`: a failure stages there only
+    // once these bytes are done with.
+    let held: &[u8] = core::slice::from_raw_parts(s.ex[i].out, s.ex[i].queued_len as usize);
+    s.ex[i].queued_len = 0;
+    if s.ex[i].op == S3Op::CompleteMultipartUpload {
+        open_parts(s, i);
+        if !held.is_empty() {
+            // The HEAD's inline bytes spent no credit, so taking them owes
+            // none back.
+            let owed = s.ex[i].credit_owed;
+            let last = !s.ex[i].body_open;
+            complete_data(s, i, held, last);
+            s.ex[i].credit_owed = owed;
+        }
+    } else if let Err(err) = begin_list(s, i, held) {
+        fail(s, i, err);
+    }
+    true
 }
 
 // ── The exchanges' own work ───────────────────────────────────────────────
@@ -2031,6 +2238,7 @@ unsafe fn drive(s: &mut State, i: usize) -> bool {
         Phase::ReadHead => read_head(s, i),
         Phase::ReadOpen => read_open(s, i),
         Phase::GetBody => get_body(s, i),
+        Phase::Queued => start_queued(s, i),
         Phase::List => list_step(s, i),
         Phase::UploadCreate => upload_create(s, i),
         Phase::CompleteCheck => complete_check(s, i),
@@ -2055,6 +2263,7 @@ unsafe fn body(s: &mut State, i: usize, data: &[u8], last: bool) {
     match e.phase {
         Phase::PutOpen | Phase::PutBody => put_data(s, i, data, last),
         Phase::CompleteParts => complete_data(s, i, data, last),
+        Phase::Queued if e.op == S3Op::CompleteMultipartUpload => queue_data(s, i, data),
         // A body the operation does not read: consumed, and credited so it
         // keeps moving until it ends.
         _ => {
@@ -2937,14 +3146,16 @@ unsafe fn bucket_probe(s: &mut State, i: usize) -> bool {
 
 // ── Listing ───────────────────────────────────────────────────────────────
 
-unsafe fn begin_list(
-    s: &mut State,
-    i: usize,
-    bucket: &[u8],
-    query: &[u8],
-    op: S3Op,
-) -> Result<(), S3Err> {
-    let mut l = LIST_EMPTY;
+/// Start a listing in the work area exchange `i` holds, from its query; the
+/// bucket is at the front of its `name`.
+unsafe fn begin_list(s: &mut State, i: usize, query: &[u8]) -> Result<(), S3Err> {
+    let bucket_len = s.ex[i].bucket_len;
+    let mut bucket = [0u8; S3_BUCKET_MAX];
+    bucket[..bucket_len].copy_from_slice(&s.ex[i].name[..bucket_len]);
+    let bucket = &bucket[..bucket_len];
+    let op = s.ex[i].op;
+    let l = &mut wk(s, i).list;
+    *l = LIST_EMPTY;
     l.v2 = op == S3Op::ListObjectsV2;
     l.url = sv4_query_param(query, b"encoding-type") == Some(b"url");
     let mut tmp = [0u8; NAME_MAX];
@@ -2995,11 +3206,6 @@ unsafe fn begin_list(
             .ok_or(S3Err::KeyTooLong)?;
         l.after_len = n as u16;
     }
-    l.page = heap_alloc(&*s.syscalls, LIST_PAGE_BUF as u32);
-    if l.page.is_null() {
-        return Err(S3Err::SlowDown);
-    }
-    s.ex[i].list = l;
     s.ex[i].phase = Phase::List;
     Ok(())
 }
@@ -3007,19 +3213,20 @@ unsafe fn begin_list(
 /// One `LIST` page rendered into the listing document, or the rendered
 /// document sent as far as credit allows.
 unsafe fn list_step(s: &mut State, i: usize) -> bool {
+    let w = wk(s, i);
     // Send what is rendered first.
-    if s.ex[i].list.pending > 0 {
+    if w.list.pending > 0 {
         return list_send(s, i);
     }
-    if s.ex[i].list.done {
+    if w.list.done {
         return false;
     }
     let grant = s.creds[s.ex[i].cred as usize].grant;
-    let l = s.ex[i].list;
+    let l = &w.list;
     let budget = l.max.saturating_sub(l.emitted);
     if budget == 0 || l.max == 0 {
-        s.ex[i].list.done = true;
-        render_list_tail(s, i, l.cursor_len > 0);
+        w.list.done = true;
+        render_list_tail(s, i, w.list.cursor_len > 0);
         return true;
     }
     let page = list_page(
@@ -3038,9 +3245,9 @@ unsafe fn list_step(s: &mut State, i: usize) -> bool {
         }
         Ok((len, _)) => len,
     };
-    // Render into the exchange's listing buffer: the head of the document
-    // first, then the page's entries.
-    let doc = core::slice::from_raw_parts_mut(s.ex[i].list.page, LIST_PAGE_BUF);
+    // Render into the work area's buffer: the head of the document first,
+    // then the page's entries.
+    let doc = core::slice::from_raw_parts_mut(w.buf, LIST_PAGE_BUF);
     let page_bytes: &[u8] = core::slice::from_raw_parts(s.page.as_ptr(), len);
     let Some(p) = obj::list::decode_page(page_bytes) else {
         fail(s, i, S3Err::InternalError);
@@ -3049,13 +3256,13 @@ unsafe fn list_step(s: &mut State, i: usize) -> bool {
     let mut o = S3Out::new(doc);
     let bucket_len = s.ex[i].bucket_len;
     let mut bucket = [0u8; S3_BUCKET_MAX];
-    bucket[..bucket_len].copy_from_slice(&s.ex[i].list.prefix[..bucket_len]);
+    bucket[..bucket_len].copy_from_slice(&w.list.prefix[..bucket_len]);
     let bucket = &bucket[..bucket_len];
-    if !s.ex[i].list.opened {
-        render_list_head(s, i, &mut o, bucket);
-        s.ex[i].list.opened = true;
+    if !w.list.opened {
+        render_list_head(&w.list, &mut o, bucket);
+        w.list.opened = true;
     }
-    let l = &mut s.ex[i].list;
+    let l = &mut w.list;
     let obj_prefix_len = bucket_len + S3_OBJECTS.len();
     let user_prefix = &l.prefix[obj_prefix_len..l.prefix_len as usize];
     let delim = &l.delim[..l.delim_len as usize];
@@ -3105,16 +3312,15 @@ unsafe fn list_step(s: &mut State, i: usize) -> bool {
         fail(s, i, S3Err::InternalError);
         return true;
     }
-    s.ex[i].list.pending = o.len as u16;
+    w.list.pending = o.len as u16;
     if last || full {
-        s.ex[i].list.done = true;
+        w.list.done = true;
         render_list_tail(s, i, !last);
     }
     true
 }
 
-unsafe fn render_list_head(s: &State, i: usize, o: &mut S3Out<'_>, bucket: &[u8]) {
-    let l = &s.ex[i].list;
+fn render_list_head(l: &ListState, o: &mut S3Out<'_>, bucket: &[u8]) {
     let obj_prefix_len = bucket.len() + S3_OBJECTS.len();
     o.put(S3_XML_DECL);
     o.put(b"<ListBucketResult");
@@ -3140,15 +3346,16 @@ unsafe fn render_list_head(s: &State, i: usize, o: &mut S3Out<'_>, bucket: &[u8]
 
 /// Close the listing document: truncation and the token that resumes it.
 unsafe fn render_list_tail(s: &mut State, i: usize, truncated: bool) {
-    let l = s.ex[i].list;
+    let w = wk(s, i);
+    let l = &w.list;
     let at = l.pending as usize;
-    let doc = core::slice::from_raw_parts_mut(l.page.add(at), LIST_PAGE_BUF - at);
+    let doc = core::slice::from_raw_parts_mut(w.buf.add(at), LIST_PAGE_BUF - at);
     let mut o = S3Out::new(doc);
     if !l.opened {
         let bucket_len = s.ex[i].bucket_len;
         let mut bucket = [0u8; S3_BUCKET_MAX];
         bucket[..bucket_len].copy_from_slice(&l.prefix[..bucket_len]);
-        render_list_head(s, i, &mut o, &bucket[..bucket_len]);
+        render_list_head(l, &mut o, &bucket[..bucket_len]);
     }
     if l.v2 {
         o.elem_dec(b"KeyCount", l.emitted as u64);
@@ -3175,14 +3382,15 @@ unsafe fn render_list_tail(s: &mut State, i: usize, truncated: bool) {
     }
     o.put(b"</ListBucketResult>");
     let n = o.len;
-    s.ex[i].list.pending = (at + n) as u16;
-    s.ex[i].list.opened = true;
+    w.list.pending = (at + n) as u16;
+    w.list.opened = true;
 }
 
 /// Send the rendered listing, head first, as credit allows.
 unsafe fn list_send(s: &mut State, i: usize) -> bool {
-    let pending = s.ex[i].list.pending as usize;
-    let done = s.ex[i].list.done;
+    let w = wk(s, i);
+    let pending = w.list.pending as usize;
+    let done = w.list.done;
     let credit = s.ex[i].resp_credit as usize;
     let head_sent = s.ex[i].head_sent;
     let mut hdr = [0u8; 64];
@@ -3209,7 +3417,7 @@ unsafe fn list_send(s: &mut State, i: usize) -> bool {
         return false;
     }
     let mut chunk = [0u8; BODY_MAX];
-    chunk[..n].copy_from_slice(core::slice::from_raw_parts(s.ex[i].list.page, n));
+    chunk[..n].copy_from_slice(core::slice::from_raw_parts(w.buf, n));
     let rest = pending - n;
     let last = done && rest == 0;
     if head_sent {
@@ -3219,9 +3427,8 @@ unsafe fn list_send(s: &mut State, i: usize) -> bool {
         return false;
     }
     // Staged: the chunk leaves the pending document.
-    let page = s.ex[i].list.page;
-    core::ptr::copy(page.add(n), page, rest);
-    s.ex[i].list.pending = rest as u16;
+    core::ptr::copy(w.buf.add(n), w.buf, rest);
+    w.list.pending = rest as u16;
     if last {
         s.ex[i].phase = Phase::Answer;
     }
@@ -3326,39 +3533,38 @@ unsafe fn upload_create(s: &mut State, i: usize) -> bool {
 
 unsafe fn begin_complete(s: &mut State, i: usize) -> Result<(), S3Err> {
     let slot = s.ex[i].upload_slot as usize;
-    if s.completions == MAX_COMPLETIONS {
-        return Err(S3Err::SlowDown);
-    }
-    let parts = heap_alloc(&*s.syscalls, S3_PART_NUMBER_MAX * 4) as *mut u32;
-    if parts.is_null() {
-        return Err(S3Err::SlowDown);
-    }
-    let etags = heap_alloc(&*s.syscalls, S3_PART_NUMBER_MAX * PART_ETAG_STRIDE as u32);
-    if etags.is_null() {
-        heap_free(&*s.syscalls, parts as *mut u8);
-        return Err(S3Err::SlowDown);
-    }
-    s.completions += 1;
-    s.uploads[slot].busy = true;
     let e = &mut s.ex[i];
-    e.parts = parts;
-    e.part_etags = etags;
-    e.parts_len = 0;
-    e.parts_reader = Some(S3PartsReader::new());
+    if e.payload == Payload::Chunked {
+        return Err(S3Err::NotImplemented);
+    }
+    if !e.body_open {
+        return Err(S3Err::MalformedXml);
+    }
     e.hasher = match e.payload {
         Payload::Hashed(_) => Some(Sha256::new()),
         _ => None,
     };
-    if e.payload == Payload::Chunked {
-        return Err(S3Err::NotImplemented);
+    // The upload is this exchange's from now, queued or not: no other
+    // exchange completes or aborts it meanwhile.
+    s.uploads[slot].busy = true;
+    if !take_work(s, i) {
+        return queue(s, i, &[]);
     }
-    e.phase = Phase::CompleteParts;
-    if e.body_open {
-        e.credit_owed = BODY_WINDOW;
-    } else {
-        return Err(S3Err::MalformedXml);
-    }
+    open_parts(s, i);
     Ok(())
+}
+
+/// A completion holding its work area starts reading its part list: the
+/// list starts empty, and credit goes out for the rest of the body.
+unsafe fn open_parts(s: &mut State, i: usize) {
+    let w = wk(s, i);
+    w.parts_reader = S3PartsReader::new();
+    w.parts_len = 0;
+    w.part_at = 0;
+    w.parts_bad = None;
+    let e = &mut s.ex[i];
+    e.phase = Phase::CompleteParts;
+    e.credit_owed = if e.body_open { BODY_WINDOW } else { 0 };
 }
 
 /// Part-list bytes of a completion body.
@@ -3367,41 +3573,41 @@ unsafe fn complete_data(s: &mut State, i: usize, data: &[u8], last: bool) {
     if let Some(h) = e.hasher.as_mut() {
         h.update(data);
     }
-    let parts = e.parts;
-    let etags = e.part_etags;
-    let mut count = e.parts_len;
-    let mut bad = e.parts_bad;
-    if let Some(r) = e.parts_reader.as_mut() {
-        let res = r.feed(data, |p| {
-            if count >= S3_PART_NUMBER_MAX {
-                return;
-            }
-            // The tag as listed, decoded to the bytes the provider answers.
-            let at = etags.add(count as usize * PART_ETAG_STRIDE);
-            match part_etag(&p.etag[..p.etag_len as usize], at.add(1)) {
-                Some(n) => *at = n as u8,
-                None => {
-                    if bad.is_none() {
-                        bad = Some(if p.etag_len == 0 {
-                            S3Err::MalformedXml
-                        } else {
-                            S3Err::InvalidPart
-                        });
-                    }
-                    *at = 0;
-                }
-            }
-            *parts.add(count as usize) = p.number;
-            count += 1;
-        });
-        match res {
-            Ok(()) => {}
-            Err(S3PartsErr::Order) => bad = Some(S3Err::InvalidPartOrder),
-            Err(_) => bad = Some(S3Err::MalformedXml),
+    let w = wk(s, i);
+    let parts = w.parts();
+    let etags = w.part_etags();
+    let mut count = w.parts_len;
+    let mut bad = w.parts_bad;
+    let res = w.parts_reader.feed(data, |p| {
+        if count >= S3_PART_NUMBER_MAX {
+            return;
         }
+        // The tag as listed, decoded to the bytes the provider answers.
+        let at = etags.add(count as usize * PART_ETAG_STRIDE);
+        match part_etag(&p.etag[..p.etag_len as usize], at.add(1)) {
+            Some(n) => *at = n as u8,
+            None => {
+                if bad.is_none() {
+                    bad = Some(if p.etag_len == 0 {
+                        S3Err::MalformedXml
+                    } else {
+                        S3Err::InvalidPart
+                    });
+                }
+                *at = 0;
+            }
+        }
+        *parts.add(count as usize) = p.number;
+        count += 1;
+    });
+    match res {
+        Ok(()) => {}
+        Err(S3PartsErr::Order) => bad = Some(S3Err::InvalidPartOrder),
+        Err(_) => bad = Some(S3Err::MalformedXml),
     }
-    e.parts_len = count;
-    e.parts_bad = bad;
+    w.parts_len = count;
+    w.parts_bad = bad;
+    let e = &mut s.ex[i];
     e.credit_owed = e.credit_owed.saturating_add(data.len() as u32);
     if !last {
         return;
@@ -3412,15 +3618,15 @@ unsafe fn complete_data(s: &mut State, i: usize, data: &[u8], last: bool) {
             return;
         }
     }
-    if let Some(err) = s.ex[i].parts_bad {
+    if let Some(err) = w.parts_bad {
         fail(s, i, err);
         return;
     }
-    if s.ex[i].parts_len == 0 {
+    if w.parts_len == 0 {
         fail(s, i, S3Err::MalformedXml);
         return;
     }
-    s.ex[i].part_at = 0;
+    w.part_at = 0;
     s.ex[i].phase = Phase::CompleteCheck;
 }
 
@@ -3440,8 +3646,8 @@ unsafe fn part_etag(hex: &[u8], out: *mut u8) -> Option<usize> {
 
 /// The staging name of listed part `k` into the exchange's `name`.
 unsafe fn part_name(s: &mut State, i: usize, k: u32) -> bool {
+    let number = *wk(s, i).parts().add(k as usize);
     let e = &mut s.ex[i];
-    let number = *e.parts.add(k as usize);
     let slot = e.upload_slot as usize;
     let u = &s.uploads[slot];
     let bucket = &u.name[..u.bucket_len as usize];
@@ -3456,8 +3662,9 @@ unsafe fn part_name(s: &mut State, i: usize, k: u32) -> bool {
 
 /// Check each listed part exists and, all but the last, meets the minimum.
 unsafe fn complete_check(s: &mut State, i: usize) -> bool {
-    let k = s.ex[i].part_at;
-    if k == s.ex[i].parts_len {
+    let w = wk(s, i);
+    let k = w.part_at;
+    if k == w.parts_len {
         return complete_open(s, i);
     }
     if !part_name(s, i, k) {
@@ -3472,19 +3679,19 @@ unsafe fn complete_check(s: &mut State, i: usize) -> bool {
         }
         Ok(()) => {
             let e = &s.ex[i];
-            let listed = e.part_etags.add(k as usize * PART_ETAG_STRIDE);
+            let listed = w.part_etags().add(k as usize * PART_ETAG_STRIDE);
             let listed = core::slice::from_raw_parts(listed.add(1), *listed as usize);
             if listed != &e.etag[..e.etag_len] {
                 fail(s, i, S3Err::InvalidPart);
                 return true;
             }
-            let last = k + 1 == s.ex[i].parts_len;
+            let last = k + 1 == w.parts_len;
             if !last && s.ex[i].size < s.part_min {
                 fail(s, i, S3Err::EntityTooSmall);
                 return true;
             }
             s.ex[i].received = s.ex[i].received.saturating_add(s.ex[i].size);
-            s.ex[i].part_at += 1;
+            w.part_at += 1;
             true
         }
     }
@@ -3523,7 +3730,7 @@ unsafe fn complete_open(s: &mut State, i: usize) -> bool {
         return true;
     }
     s.ex[i].handle = h;
-    s.ex[i].part_at = 0;
+    wk(s, i).part_at = 0;
     s.ex[i].offset = 0;
     s.ex[i].end = 0;
     s.ex[i].keepalive_ms = now_ms(s);
@@ -3565,8 +3772,9 @@ unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
         stage_body(s, i, b" ", false);
         return true;
     }
-    let k = s.ex[i].part_at;
-    if k == s.ex[i].parts_len {
+    let w = wk(s, i);
+    let k = w.part_at;
+    if k == w.parts_len {
         let e = &mut s.ex[i];
         e.arg[..obj::COMMIT_ARG_LEN].fill(0);
         e.arg_len = obj::COMMIT_ARG_LEN;
@@ -3613,7 +3821,7 @@ unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
     if n == 0 {
         call(s.syscalls, rh, obj::CLOSE, core::ptr::null_mut(), 0);
         s.ex[i].mtime = u64::MAX;
-        s.ex[i].part_at += 1;
+        w.part_at += 1;
         return true;
     }
     let rc = call_data(

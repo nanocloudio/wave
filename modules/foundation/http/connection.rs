@@ -18,6 +18,12 @@
 // itself is re-exported for the accessors (`conn_id`, `put_conn_id`,
 // `connected_parts`, `error_parts`, `accepted_parts`, `bound_parts`).
 pub(crate) use super::abi::contracts::net::net_proto;
+/// The `stream_credit` sideband: on a connection granted
+/// `net_proto::flag::CREDIT`, the stream offset up to which a `CMD_SEND` is
+/// taken without holding the lane. The server keeps every connection's sends
+/// inside it, so one slow reader parks only its own bytes, never the lane its
+/// neighbours' sends and closes share.
+pub(crate) use super::abi::contracts::net::stream_credit;
 /// The `stream_trace` sideband: a connection's trace context, received from
 /// IP (plain HTTP) or TLS (HTTPS) on a connection granted
 /// `net_proto::flag::TRACE`, to parent `http.server.request` under the
@@ -37,7 +43,9 @@ pub(crate) use stream_trace::MSG_TRACE_CTX as NET_MSG_TRACE_CTX;
 pub(crate) const DEFAULT_PORT: u16 = 80;
 
 /// Open a stream to `authority` (`host[:port]`; `default_port` when it names
-/// none) with one `CMD_CONNECT_TO` on `chan`, tagged `tag`.
+/// none) with one `CMD_CONNECT_TO` on `chan`, tagged `tag`, asking for the
+/// `net_proto::flag` sidebands in `flags` (a provider grants what it offers
+/// and names the grant on `MSG_CONNECTED`).
 ///
 /// `Some(true)` when the transport took the frame, `Some(false)` when the
 /// channel refused it — offer it again next step, nothing has been asked of
@@ -55,6 +63,7 @@ pub(crate) unsafe fn dial(
     authority: &[u8],
     default_port: u16,
     tag: net_proto::RequesterTag,
+    flags: u8,
 ) -> Option<bool> {
     let (target, port) = net_proto::Target::parse(authority)?;
     let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
@@ -62,7 +71,7 @@ pub(crate) unsafe fn dial(
         &mut payload,
         &net_proto::ConnectTo {
             sock_type: net_proto::SOCK_TYPE_STREAM,
-            flags: 0,
+            flags,
             port: port.unwrap_or(default_port),
             target,
             requester_tag: tag,
@@ -82,6 +91,44 @@ pub(crate) unsafe fn dial(
     );
     Some(wrote != 0)
 }
+
+/// Whether a dial refused with `e` is worth another try: the refusal says
+/// the table, the buffers or the stage below were busy, not that the peer
+/// said no. Nothing of the request has gone, so a redial is safe. A session
+/// stage dials one connection at a time and answers a second `RETRY` for
+/// the moment its first is in flight, so an MQTT reconnect and an HTTP dial
+/// meeting in one step is the case this exists for. `REFUSED`,
+/// `UNREACHABLE`, `NOT_FOUND`, `DENIED`, `INVALID` and `TIMED_OUT` are the
+/// peer's or the request's answer, and stay final.
+pub(crate) fn dial_transient(e: i8) -> bool {
+    use super::answer;
+    matches!(
+        i32::from(e),
+        answer::RETRY
+            | answer::NO_MEMORY
+            | answer::TOO_MANY_OPEN
+            | answer::ADDRESS_UNAVAILABLE
+            | answer::NO_BUFFERS
+            | answer::BUSY
+            | answer::NO_SPACE
+    )
+}
+
+/// The first wait before a redial; each further one doubles, to
+/// [`DIAL_RETRY_MAX_MS`]. The whole dial stays inside the connect timeout,
+/// counted from the first attempt.
+pub(crate) const DIAL_RETRY_FIRST_MS: u32 = 100;
+/// The longest single wait between redials.
+pub(crate) const DIAL_RETRY_MAX_MS: u32 = 1_600;
+
+/// The wait before redial number `retries + 1`.
+pub(crate) fn dial_retry_wait_ms(retries: u8) -> u32 {
+    (DIAL_RETRY_FIRST_MS << u32::from(retries.min(4))).min(DIAL_RETRY_MAX_MS)
+}
+
+/// The connect timeout when the graph names none: from the first dial to
+/// the connection, redials included.
+pub(crate) const CONNECT_TIMEOUT_DEFAULT_MS: u32 = 10_000;
 
 /// Scratch buffer size for assembling outbound and reading inbound
 /// frames. Must be ≥ the IP module's largest single MSG_DATA payload

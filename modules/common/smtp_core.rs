@@ -1,6 +1,7 @@
 // Bounded, no_std, no-alloc SMTP protocol core — reply-line parsing, the client
-// command builders (with dot-stuffing), and the delivery phase machine. `include!`d
-// by the host crate (tests) and the `smtp` .fmod.
+// command builders, resumable DATA transparency (dot-stuffing), and the delivery
+// phase machine. Path-mounted by the `smtp` .fmod, which the host harness mounts
+// in turn for its vector tests.
 //
 // SMTP is a LOCKSTEP command/reply session, not a single-shot req/reply: the
 // client sends one command, waits for a multi-line reply whose FINAL line's
@@ -114,38 +115,9 @@ pub fn smtp_offers_auth_plain(line: &[u8]) -> bool {
     false
 }
 
-/// Base64, standard alphabet with padding — the form SASL carries.
-///
-/// `mime` decodes and does not encode, and an encoder this size is cheaper
-/// than a dependency between two protocol cores that share nothing else.
-pub fn smtp_b64_encode(input: &[u8], out: &mut [u8]) -> Option<usize> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let need = input.len().div_ceil(3).checked_mul(4)?;
-    if out.len() < need {
-        return None;
-    }
-    let mut p = 0;
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let word = (b0 << 16) | (b1 << 8) | b2;
-        out[p] = ALPHABET[((word >> 18) & 0x3F) as usize];
-        out[p + 1] = ALPHABET[((word >> 12) & 0x3F) as usize];
-        out[p + 2] = if chunk.len() > 1 {
-            ALPHABET[((word >> 6) & 0x3F) as usize]
-        } else {
-            b'='
-        };
-        out[p + 3] = if chunk.len() > 2 {
-            ALPHABET[(word & 0x3F) as usize]
-        } else {
-            b'='
-        };
-        p += 4;
-    }
-    Some(p)
-}
+// SASL carries its credential in Base64, standard alphabet with padding: the
+// SDK's RFC 4648 encoder, the one `websocket` and `http` already link.
+use fluxor_sdk::crypto::b64::b64_encode;
 
 /// Longest `authzid \0 authcid \0 passwd` this core will assemble.
 pub const SMTP_SASL_MAX: usize = 256;
@@ -181,7 +153,7 @@ pub fn smtp_auth_plain(user: &[u8], pass: &[u8], out: &mut [u8]) -> Option<usize
     let mut p = 0;
     let built = (|| {
         smtp_put(out, &mut p, b"AUTH PLAIN ")?;
-        p += smtp_b64_encode(&sasl[..n], out.get_mut(p..)?)?;
+        p += b64_encode(&sasl[..n], out.get_mut(p..)?)?;
         smtp_put(out, &mut p, b"\r\n")?;
         Some(p)
     })();
@@ -248,61 +220,117 @@ pub fn smtp_quit(out: &mut [u8]) -> Option<usize> {
     Some(p)
 }
 
-/// The DATA payload: the message `body` transparency-encoded (RFC 5321 §4.5.2 —
-/// any line beginning with `.` gets an extra leading `.`), guaranteed to end in
-/// CRLF, then the end-of-data marker `.\r\n`. Bare LFs in `body` are treated as
-/// line boundaries for dot-stuffing but copied verbatim (the caller supplies
-/// CRLF-terminated text).
+/// Where a streamed DATA body stands, carried between steps so the body can be
+/// transparency-encoded a little at a time, as far as the output has room.
+///
+/// RFC 5321 §4.5.2: any line beginning with `.` gets an extra leading `.`. A
+/// bare LF counts as a line boundary for that purpose (so a `.` after one is
+/// stuffed) but is copied verbatim, as is a bare CR: the caller supplies the
+/// message's line endings, and this does not rewrite them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmtpStuff {
+    /// The next input byte begins a line and its transparency dot, if it needs
+    /// one, has not been written. Cleared as soon as that dot is written, so a
+    /// span of output room that ends between the dot and the `.` it protects
+    /// resumes with the `.` alone.
+    at_line_start: bool,
+    /// The last message byte consumed was CR.
+    prev_cr: bool,
+    /// The message bytes consumed so far end with CRLF, so the end-of-data
+    /// marker needs no CRLF of its own. False for an empty message.
+    ends_crlf: bool,
+    /// Bytes of the end-of-data marker already written.
+    end_sent: u8,
+}
+
+impl SmtpStuff {
+    /// The state at the start of a message.
+    pub const fn new() -> Self {
+        Self {
+            at_line_start: true,
+            prev_cr: false,
+            ends_crlf: false,
+            end_sent: 0,
+        }
+    }
+
+    /// The end-of-data marker this message is closed with: on a line of its
+    /// own, so preceded by CRLF when the message did not end with one.
+    fn marker(&self) -> &'static [u8] {
+        if self.ends_crlf {
+            b".\r\n"
+        } else {
+            b"\r\n.\r\n"
+        }
+    }
+
+    /// Whether the whole end-of-data marker has been written.
+    pub fn terminated(&self) -> bool {
+        usize::from(self.end_sent) == self.marker().len()
+    }
+}
+
+impl Default for SmtpStuff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Transparency-encode as much of `input` as `out` has room for. Returns
+/// `(consumed, written)`: the input bytes taken and the output bytes produced.
+///
+/// Resumable at every byte: a later call with `input[consumed..]` and fresh
+/// room continues exactly where this one stopped, so the output across any
+/// sequence of calls is the output of one call with unbounded room. Nothing is
+/// written past `out`, and an `out` of one byte still makes progress.
+///
+/// Writes no terminator: the message is not known to be complete until the
+/// caller says so, with [`smtp_stuff_end`].
+pub fn smtp_stuff(st: &mut SmtpStuff, input: &[u8], out: &mut [u8]) -> (usize, usize) {
+    let (mut i, mut p) = (0usize, 0usize);
+    while i < input.len() && p < out.len() {
+        let b = input[i];
+        if st.at_line_start && b == b'.' {
+            // The transparency dot; the `.` itself follows as an ordinary byte.
+            out[p] = b'.';
+            p += 1;
+            st.at_line_start = false;
+            continue;
+        }
+        out[p] = b;
+        p += 1;
+        i += 1;
+        st.at_line_start = b == b'\n';
+        st.ends_crlf = st.prev_cr && b == b'\n';
+        st.prev_cr = b == b'\r';
+    }
+    (i, p)
+}
+
+/// Write as much of the end-of-data marker as `out` has room for, once the
+/// whole message has been through [`smtp_stuff`]. Returns `(written, done)`;
+/// once done, further calls write nothing, so the marker goes exactly once.
+pub fn smtp_stuff_end(st: &mut SmtpStuff, out: &mut [u8]) -> (usize, bool) {
+    let marker = st.marker();
+    let from = usize::from(st.end_sent);
+    let n = (marker.len() - from).min(out.len());
+    out[..n].copy_from_slice(&marker[from..from + n]);
+    st.end_sent += n as u8;
+    (n, st.terminated())
+}
+
+/// The whole DATA payload in one piece: `body` transparency-encoded as
+/// [`smtp_stuff`] does, then the end-of-data marker. `None` when `out` cannot
+/// hold it.
 pub fn smtp_body(body: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut p = 0usize;
-    let mut at_line_start = true;
-    for &b in body {
-        if at_line_start && b == b'.' {
-            smtp_put(out, &mut p, b".")?; // transparency dot
-        }
-        smtp_put(out, &mut p, &[b])?;
-        at_line_start = b == b'\n';
+    let mut st = SmtpStuff::new();
+    let (consumed, mut p) = smtp_stuff(&mut st, body, out);
+    if consumed < body.len() {
+        return None;
     }
-    // Ensure the message ends with CRLF before the terminator.
-    if p < 2 || out[p - 2] != b'\r' || out[p - 1] != b'\n' {
-        smtp_put(out, &mut p, b"\r\n")?;
-    }
-    smtp_put(out, &mut p, b".\r\n")?;
-    Some(p)
-}
-
-/// Dot-stuff one span of a message that is being streamed.
-///
-/// `at_line_start` carries the line state across a span boundary: transparency
-/// applies to a `.` that begins a LINE, and a span that ends mid-line must not
-/// re-arm it for the next span's first byte. Returns the bytes written and the
-/// line state to carry forward.
-///
-/// Unlike [`smtp_body`] this writes no terminator: the message is not known to
-/// be complete until the caller says so, and a terminator emitted early would
-/// end the message at a span boundary.
-pub fn smtp_body_chunk(chunk: &[u8], at_line_start: bool, out: &mut [u8]) -> Option<(usize, bool)> {
-    let mut p = 0usize;
-    let mut line_start = at_line_start;
-    for &b in chunk {
-        if line_start && b == b'.' {
-            smtp_put(out, &mut p, b".")?; // transparency dot
-        }
-        smtp_put(out, &mut p, &[b])?;
-        line_start = b == b'\n';
-    }
-    Some((p, line_start))
-}
-
-/// The end-of-data marker, preceded by CRLF when the message did not end with
-/// one. RFC 5321 requires the terminator to sit on a line of its own.
-pub fn smtp_body_end(ends_with_crlf: bool, out: &mut [u8]) -> Option<usize> {
-    let mut p = 0usize;
-    if !ends_with_crlf {
-        smtp_put(out, &mut p, b"\r\n")?;
-    }
-    smtp_put(out, &mut p, b".\r\n")?;
-    Some(p)
+    let (n, done) = smtp_stuff_end(&mut st, &mut out[p..]);
+    p += n;
+    done.then_some(p)
 }
 
 // ---- delivery phase machine -------------------------------------------------

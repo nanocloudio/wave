@@ -99,11 +99,11 @@
 //! | 5     | protocol    | u8   | 0       | Client: 0 = HTTP/1.1, 1 = HTTP/2                    |
 //! | 6     | request_body | str | (none)  | Client request body                                 |
 //! | 7     | websocket   | u8   | 0       | Client: upgrade to WebSocket                        |
-//! | 8     | host_tcp    | u8   | 0       | 1 = downstream is kernel TCP: send whole buffers, not one MSS |
+//! | 8     | host_tcp    | u8   | 0       | 1 = downstream is kernel TCP: whole frames per send on rp too (aarch64 always sends whole frames) |
 //! | 9     | grpc        | u8   | 0       | Client: frame the request as gRPC                   |
 //! | 10-89 | route_N_*   | —    | —       | Route params, eight blocks of ten (server mode)     |
-//! | 90    | routes_prefix | str | (none) | Store prefix for dynamic routes                     |
-//! | 91    | listeners_prefix | str | (none) | Store prefix for dynamic listeners               |
+//! | 90    | routes_prefix | str | (none) | Store prefix for dynamic routes (`dyn_tables`: full, h2, exchange; refused elsewhere) |
+//! | 91    | listeners_prefix | str | (none) | Store prefix for dynamic listeners (`dyn_tables`; refused elsewhere) |
 //! | 100   | h3          | u8   | 0       | Serve HTTP/3 over the `mux` contract                |
 //! | 101   | —           | —    | —       | retired                                             |
 //! | 102   | h2_max_streams | u8 | 16    | Server: concurrent HTTP/2 streams per connection, advertised and enforced (1..=16; 0 = 16) |
@@ -127,6 +127,10 @@
 //! | 130   | table_volume | str | (none) | The store the tables follow: a keyed volume or `platform`; empty, the default |
 //! | 131   | fs_root     | str  | (none)  | Server: serve `<fs_root><path>` for a request no route matches; a directory serves its `index.html` (`full`, `exchange`) |
 //! | 132   | default_port | u16 | 80      | Client: the port dialled for an authority naming none; `Host` stays as written (443 behind `tls`) |
+//! | 133   | connect_timeout_ms | u32 | 10000 | Client and proxy: first dial to connection, redials of a busy transport included (0 = 10000) |
+//! | 134   | request_queue | u16 | 64 (aarch64), 4 | Exchange client: request heads held waiting their turn, 2 KiB of heap each (plus 6 KiB once) when `request_in` is wired (1..=1024; `exchange`, `h1_exchange`) |
+//! | 135   | app_inline_body | u32 | 8192 | Server: request-body bytes a `request_out` HEAD carries inline; the composer writes the smallest `inline_body` its applications take (0..=8192) |
+//! | 136   | app_record_limit | u32 | 8192 | Server: largest `request_out` record; the composer writes the smallest its applications accept (1024..=8192). A head that cannot fit is 431 |
 //! | 120-121 | —         | —    | —       | retired                                             |
 //! | 122-129 | route_N_max_body_kib | u32 | 0 | Route N's request-body ceiling in KiB (0 = 64 KiB); at most 1 TiB |
 
@@ -240,18 +244,30 @@ const MODE_CLIENT: u8 = 1;
 
 // ── Top-level module state ─────────────────────────────────────────────────
 
+/// The connect timeout in force: the `connect_timeout_ms` param, or the
+/// default when it is 0.
+pub(crate) fn connect_timeout_ms(s: &HttpState) -> u32 {
+    if s.connect_timeout_ms == 0 {
+        connection::CONNECT_TIMEOUT_DEFAULT_MS
+    } else {
+        s.connect_timeout_ms
+    }
+}
+
 #[repr(C)]
 struct HttpState {
     syscalls: *const SyscallTable,
     mode: u8,
-    /// 0 (default) — downstream is fluxor's `ip` module. `net_send`
-    /// caps each `CMD_SEND` at one MSS so the IP segmenter never
-    /// has to drop data past the effective send window.
-    /// 1 — downstream is `linux_net` (Linux host). Kernel TCP
-    /// handles segmentation, so we ship up to `NET_BUF_SIZE` per
-    /// `CMD_SEND` and amortise the channel-write + syscall cost.
+    /// 1 — downstream is a kernel TCP stack, so off aarch64 each
+    /// `CMD_SEND` carries a whole frame rather than one MSS. aarch64 sends
+    /// whole frames either way (`server::per_send_cap`): fluxor's `ip`
+    /// segments an 8 KiB record itself, as kernel TCP does.
     host_tcp: u8,
     _mode_pad: [u8; 2],
+    /// From a dial's first attempt to its connection, redials included
+    /// (`connect_timeout_ms`, tag 133); 0 reads as the default. Read through
+    /// [`connect_timeout_ms`].
+    connect_timeout_ms: u32,
 
     // Network channels are shared by both modes (in[0] = net_in,
     // out[0] = net_out). The IP module sees one client per http
@@ -279,14 +295,21 @@ struct HttpState {
     server: ServerState,
     client: ClientState,
 
-    /// Per-connection HTTP/3 state: the request-stream slot table and its
-    /// emission cursor. Feature-gated, so the `web` variant does not carry it.
+    /// Server-mode HTTP/3 state — the request-stream slot table, the
+    /// session table and their emission cursors — on the module heap. Taken
+    /// at construction only by a server whose `h3` param selects HTTP/3
+    /// (`alloc_h3`), and null everywhere else: an instance that never speaks
+    /// HTTP/3 carries neither the state nor the heap for it. Reached only
+    /// through `server::h3::state`, which answers `None` while it is null.
+    /// Feature-gated, so a variant without `h3` has not even the pointer.
     #[cfg(feature = "h3")]
-    h3: server::h3::H3State,
+    h3: *mut server::h3::H3State,
 
-    /// Client-mode HTTP/3 exchange state. Feature-gated with the server side.
+    /// Client-mode HTTP/3 exchange state, on the same terms as `h3`: taken at
+    /// construction by a client whose `h3` param is set, null otherwise, and
+    /// reached only through `client::h3::state`.
     #[cfg(feature = "h3")]
-    h3_client: client::h3::H3Client,
+    h3_client: *mut client::h3::H3Client,
 }
 
 /// Cadence for the `[http] tlm` line.
@@ -345,11 +368,10 @@ mod params_def {
         7, websocket, u8, 0
             => |s, d, len| { s.client.websocket = p_u8(d, len, 0, 0); };
 
-        // 0 (default) = downstream is fluxor's `ip` module — cap each
-        // CMD_SEND at one MSS so the IP segmenter never drops past
-        // cwnd. 1 = downstream is `linux_net` — kernel TCP handles
-        // segmentation, so push the full per-call buffer to amortise
-        // overhead across many MSSes.
+        // 1 = downstream is a kernel TCP stack: off aarch64, send whole
+        // frames rather than one MSS a CMD_SEND. Nothing is dropped either
+        // way (the transport leaves what its send buffer cannot take on the
+        // lane); see `server::per_send_cap`.
         8, host_tcp, u8, 0
             => |s, d, len| { s.host_tcp = p_u8(d, len, 0, 0); };
 
@@ -500,6 +522,30 @@ mod params_def {
     // refused at construction.
     132, default_port, u16, 80
         => |s, d, len| { s.client.default_port = p_u16(d, len, 0, 80); };
+    // From a dial's first attempt to its connection: a dial the transport
+    // refuses as busy (`RETRY`, `NO_MEMORY`, …) is tried again at 100 ms,
+    // doubling, inside this. Client and proxy dials alike. 0 = 10000.
+    133, connect_timeout_ms, u32, 10_000
+        => |s, d, len| { s.connect_timeout_ms = p_u32(d, len, 0, 10_000); };
+    // Request heads the graph-driven client holds waiting behind the
+    // exchanges it is performing (`client/provider.rs`): a heap block of
+    // `QUEUE_HEAD_BYTES` each, taken when `request_in` is wired and charged
+    // by the manifest's `heap_when_wired` rule on that port. 64 on aarch64,
+    // 4 on the MCUs; 1 to 1024, anything else refused at construction.
+    // Inert without the `exchange` feature.
+    134, request_queue, u16, client::REQUEST_QUEUE_DEFAULT
+        => |s, d, len| { client::set_request_queue(s, p_u16(d, len, 0, client::REQUEST_QUEUE_DEFAULT)); };
+    // What `request_out` may write, as the composer negotiates it from the
+    // applications the port feeds (`inline_body_param` and
+    // `record_limit_param` in the manifest): request-body bytes a HEAD
+    // carries inline, the rest following as BODY under credit, and the
+    // largest record. A graph may set either; the composer holds it to the
+    // applications' figures. Past PAYLOAD_MAX, or a record limit outside
+    // `APP_RECORD_FLOOR..=RECORD_MAX`, refuses construction.
+    135, app_inline_body, u32, 8192
+        => |s, d, len| { s.server.app_inline_body = p_u32(d, len, 0, 8192); };
+    136, app_record_limit, u32, 8192
+        => |s, d, len| { s.server.app_record_limit = p_u32(d, len, 0, 8192); };
 
     9, grpc, u8, 0
             => |s, d, len| { s.client.grpc = p_u8(d, len, 0, 0); };
@@ -742,7 +788,6 @@ pub const COMPILED_FEATURES: ArenaFeatures = ArenaFeatures {
 /// Decoupling these means a 1024-slot table on aarch64 doesn't
 /// require 16+ MiB of pre-reserved arena that's idle 99% of the
 /// time. The arena holds:
-///   - the WebSocket retention buffer, when `ws_in` is wired,
 ///   - the server's body pool: [`BODY_BUDGET_DEFAULT`], which holds the
 ///     inline `body:` routes plus the file-cache region
 ///     (`server::params::admit_body_pool` sizes the pool from the routes a
@@ -751,6 +796,11 @@ pub const COMPILED_FEATURES: ArenaFeatures = ArenaFeatures {
 ///   - per-active-conn `H2State` (~3 KB) allocated lazily on the
 ///     h2c preface,
 ///   - allocator overhead.
+///
+/// The WebSocket retention buffer is NOT in it: an instance pays for that
+/// only when its graph wires `ws_in`, through the manifest's
+/// `[capacities] heap_when_wired` rule, which the composer adds to that
+/// instance's cap ([`ws_wired_reserve`]).
 ///
 /// The type's default cap for a build of feature set `f` on this profile.
 /// The module declares it for the build it is (`COMPILED_FEATURES`), and the
@@ -791,22 +841,27 @@ const fn arena_non_body_reserve_for(f: ArenaFeatures) -> u32 {
     arena_construction_reserve_for(f).saturating_add(arena_runtime_reserve(f))
 }
 
-/// What `module_new` allocates besides the body pool: the WebSocket
-/// retention buffer, plus slack for headers and the pool's own block.
+/// What `module_new` allocates besides the body pool and the wired
+/// retention buffer: slack for headers and the pool's own block.
 ///
-/// The buffer is allocated only when `ws_in` is wired, and reserved by the
-/// type's cap so an instance that wires it never takes it from the connection
-/// working set. A build without `ws` has no such instance to reserve for, so
-/// it reserves only the slack — the retention buffer is a WebSocket facility
-/// and a variant that cannot speak WebSocket should not be sized as if it
-/// could.
-pub(crate) const fn arena_construction_reserve_for(f: ArenaFeatures) -> u32 {
-    let retained = if f.ws {
+/// The retention buffer is a wired-port cost, not a type cost: no graph that
+/// leaves `ws_in` unwired pays its 16 KiB (2 MiB on aarch64), which on a
+/// committed-heap MCU is RAM the instance would otherwise hold for nothing.
+/// See [`ws_wired_reserve`].
+pub(crate) const fn arena_construction_reserve_for(_f: ArenaFeatures) -> u32 {
+    2048
+}
+
+/// The bytes the composer adds to an instance's cap when its graph wires
+/// `ws_in` (the manifest's `heap_when_wired` rule, held equal to
+/// `RETAINED_BUF_CAP` by `manifest_contract`): the retention buffer. 0 in a
+/// build without `ws`, which omits the port.
+pub const fn ws_wired_reserve() -> u32 {
+    if cfg!(feature = "ws") {
         server::RETAINED_BUF_CAP as u32
     } else {
         0
-    };
-    retained.saturating_add(2048)
+    }
 }
 
 /// What serving allocates: the connection working set, h2 state, the
@@ -829,6 +884,95 @@ const fn arena_runtime_reserve(f: ArenaFeatures) -> u32 {
         .saturating_add(conns_buffers)
         .saturating_add(h2_buffers)
         .saturating_add(alloc_overhead)
+}
+
+/// The heap an instance with `h3 = 1` takes for its HTTP/3 state, and the
+/// manifest's `heap_per_param` term on params tag 100 (`h3`) charges per unit:
+/// the larger of the server's [`server::h3::H3State`] and the client's
+/// [`client::h3::H3Client`] (an instance holds the one its mode needs), plus
+/// the heap's 4-byte canary, rounded to its 16-byte granularity, plus a
+/// 16-byte block header (8 used, as the arena's other per-allocation
+/// overhead counts it). `manifest_contract` holds the manifest's aarch64
+/// figure to this; `pack` cannot, since nothing it reads states it.
+#[cfg(feature = "h3")]
+pub const H3_HEAP_BYTES: u32 = {
+    let server = core::mem::size_of::<server::h3::H3State>();
+    let client = core::mem::size_of::<client::h3::H3Client>();
+    let larger = if server > client { server } else { client };
+    (((larger + 4 + 15) & !15) + 16) as u32
+};
+/// 0 in a build without `h3`: it never takes the state, and its variants'
+/// manifest terms charge nothing for `h3`.
+#[cfg(not(feature = "h3"))]
+pub const H3_HEAP_BYTES: u32 = 0;
+
+/// What the exchange client's request queue costs the heap, for the
+/// manifest's `heap_when_wired` rule on `request_in`: `bytes` (room for one
+/// whole-record HEAD beyond the per-head share, and the block's own overhead)
+/// once, plus `bytes_each` per `request_queue` head. `manifest_contract`
+/// holds the rule to these.
+#[cfg(feature = "exchange")]
+pub const REQUEST_QUEUE_HEAP: (u32, u32) = (
+    client::provider::QUEUE_FIXED_BYTES + client::provider::QUEUE_BLOCK_OVERHEAD,
+    client::provider::QUEUE_HEAD_BYTES,
+);
+/// `request_queue`'s default on this build's profile.
+pub const REQUEST_QUEUE_DEFAULT: u16 = client::REQUEST_QUEUE_DEFAULT;
+
+/// Take this instance's HTTP/3 state from the heap: the server's slot and
+/// session tables in server mode, the client's exchange state in client mode.
+/// Called once, at construction, only when `h3` is set; the block is held for
+/// the instance's life and never freed. The composer added it to the
+/// instance's cap (`heap_per_param` on tag 100), so a heap that cannot give it
+/// is a cap set below what the type derives, and construction is refused
+/// (-12) saying so rather than leaving an HTTP/3 instance that cannot serve.
+#[cfg(feature = "h3")]
+unsafe fn alloc_h3(s: &mut HttpState) -> i32 {
+    // SAFETY: `syscalls` was checked non-null by `module_new`. Each block is
+    // `size_of` its type from a 16-byte-aligned heap, initialised whole by
+    // `ptr::write` before anything reads it.
+    unsafe {
+        let sys = &*s.syscalls;
+        if s.mode == MODE_CLIENT {
+            let size = core::mem::size_of::<client::h3::H3Client>() as u32;
+            let raw = heap_alloc(sys, size) as *mut client::h3::H3Client;
+            if raw.is_null() {
+                let m = b"[http] h3 client state does not fit the heap cap";
+                dev_log(sys, 2, m.as_ptr(), m.len());
+                return -12;
+            }
+            core::ptr::write(raw, client::h3::H3Client::new());
+            s.h3_client = raw;
+        } else {
+            let size = core::mem::size_of::<server::h3::H3State>() as u32;
+            let raw = heap_alloc(sys, size) as *mut server::h3::H3State;
+            if raw.is_null() {
+                let m = b"[http] h3 server state does not fit the heap cap";
+                dev_log(sys, 2, m.as_ptr(), m.len());
+                return -12;
+            }
+            core::ptr::write(raw, server::h3::H3State::new());
+            s.h3 = raw;
+        }
+    }
+    0
+}
+
+/// Whether this instance holds HTTP/3 state (`h3 = 1` in an `h3` build), for
+/// tests that hold an instance without it to carrying none.
+#[cfg(feature = "host-test")]
+pub unsafe fn test_h3_allocated(state: *const u8) -> (bool, bool) {
+    // SAFETY: the caller passes a state buffer `module_new` initialised.
+    #[cfg(feature = "h3")]
+    unsafe {
+        let s = &*(state as *const HttpState);
+        (!s.h3.is_null(), !s.h3_client.is_null())
+    }
+    #[cfg(not(feature = "h3"))]
+    {
+        let _ = state;
+        (false, false)
+    }
 }
 
 #[cfg(feature = "host-test")]
@@ -876,10 +1020,12 @@ pub unsafe extern "C" fn module_new(
         s.net_out_chan = out_chan;
 
         s.h3_mode = 0;
+        // The HTTP/3 state is taken below, once the params have said whether
+        // this instance speaks HTTP/3 and in which role.
         #[cfg(feature = "h3")]
         {
-            s.h3 = server::h3::H3State::new();
-            s.h3_client = client::h3::H3Client::new();
+            s.h3 = core::ptr::null_mut();
+            s.h3_client = core::ptr::null_mut();
         }
 
         let is_tlv =
@@ -914,6 +1060,22 @@ pub unsafe extern "C" fn module_new(
             params_def::set_defaults(s);
         }
 
+        // `h3` is a switch, and the composer charges the heap for it by its
+        // value (`heap_per_param`, one block per unit): anything past 1 would
+        // be charged for state no instance holds.
+        if s.h3_mode > 1 {
+            let m = b"[http] h3 is 0 or 1";
+            dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
+            return -22;
+        }
+        #[cfg(feature = "h3")]
+        if s.h3_mode != 0 {
+            let rc = alloc_h3(s);
+            if rc != 0 {
+                return rc;
+            }
+        }
+
         if s.mode == MODE_CLIENT {
             let rc = client::post_params(s);
             if rc != 0 {
@@ -925,6 +1087,11 @@ pub unsafe extern "C" fn module_new(
                 // `parse_route_body` could not stage a body; it logged which.
                 return -12;
             }
+            if s.server.dyn_tables_refused != 0 {
+                let m = b"[http] routes_prefix/listeners_prefix need the dyn_tables feature (full, h2, exchange)";
+                dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
+                return -22;
+            }
             if s.server.table_volume_refused != 0 {
                 let m = b"[http] table_volume is longer than the 64 bytes held for it";
                 dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
@@ -933,6 +1100,16 @@ pub unsafe extern "C" fn module_new(
             #[cfg(feature = "h2")]
             if usize::from(s.server.h2_max_streams) > server::h2::MAX_STREAMS {
                 let m = b"[http] h2_max_streams is past the 16 streams a connection holds";
+                dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
+                return -22;
+            }
+            #[cfg(feature = "app")]
+            if s.server.app_inline_body as usize > exchange::PAYLOAD_MAX
+                || !(server::app::APP_RECORD_FLOOR..=exchange::RECORD_MAX)
+                    .contains(&(s.server.app_record_limit as usize))
+            {
+                let m =
+                    b"[http] app_inline_body is past 8192, or app_record_limit outside 1024..=8192";
                 dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
                 return -22;
             }
@@ -1236,7 +1413,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     t,
                     counter,
                     2,
-                    s.server.dyn_routes.dropped as u64,
+                    server::dyn_routes_dropped(s) as u64,
                 );
                 // id 3 = http.proxy.retries, id 4 = http.proxy.5xx —
                 // proxy-relay failover and terminal 5xx, surfaced through
@@ -1431,6 +1608,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     33,
                     s.server.requests_host_refused as u64,
                 );
+                // id 34 = credit_waits (http.send.credit_waits): sends a
+                // connection's spent send credit held back.
+                dev_telemetry_metric(sys, -1, midx, t, counter, 34, s.server.credit_waits as u64);
             }
         }
 

@@ -19,15 +19,41 @@ use super::super::route_key;
 #[cfg(feature = "host-test")]
 use super::find_slot_by_conn_id;
 use super::response::{build_error, put_bytes, put_ipv4_decimal};
-use super::routes::{match_dyn_route, DYN_ROUTE_DEFAULT_PORT, MAX_BACKEND_AUTHORITY, MAX_DYN_HOST};
+#[cfg(feature = "dyn_tables")]
+use super::routes::match_dyn_route;
+use super::routes::{DYN_ROUTE_DEFAULT_PORT, MAX_BACKEND_AUTHORITY, MAX_DYN_HOST};
 use super::{
     cur_recv_buf_mut_ptr, cur_recv_buf_ptr, cur_send_buf_mut_ptr, cur_send_buf_ptr, cur_slot,
     cur_slot_mut, current_slot_index, dev_requester_tag, net_send_conn, HttpState, Phase,
     MAX_CONCURRENT_CONNS, MAX_DYN_ROUTES, SEND_BUF_SIZE,
 };
 
-/// Wall-clock budget for a backend connect before failover / 502.
-pub(crate) const PROXY_CONNECT_TIMEOUT_MS: u32 = 10_000;
+/// A backend dial the transport refused with `err`, started at `start`
+/// (ms). True when it is to be tried again: `err` is transient, the wait
+/// still ends inside the connect timeout, and the back-off is armed. The
+/// serialised-dial ownership is released either way, so another slot can
+/// dial while this one waits. A redial is not a failover: the backend was
+/// never asked.
+pub(crate) unsafe fn proxy_dial_retry(s: &mut HttpState, err: i8, start: u32, now: u32) -> bool {
+    if let Some(idx) = current_slot_index(s) {
+        if s.server.proxy_connect_owner == idx as i16 {
+            s.server.proxy_connect_owner = -1;
+        }
+    }
+    let timeout = super::super::connect_timeout_ms(s);
+    let Some(cur) = cur_slot_mut(s) else {
+        return false;
+    };
+    let wait = connection::dial_retry_wait_ms(cur.proxy_dial_retries);
+    if !connection::dial_transient(err) || now.wrapping_sub(start).saturating_add(wait) >= timeout {
+        return false;
+    }
+    cur.proxy_dial_retries = cur.proxy_dial_retries.saturating_add(1);
+    cur.proxy_dial_due_ms = now.wrapping_add(wait);
+    cur.proxy_connect_err = 0;
+    cur.phase = Phase::ProxyConnect;
+    true
+}
 
 /// Find the slot whose upstream `backend_conn_id` matches `conn`.
 pub(crate) unsafe fn find_slot_by_backend_conn(s: &HttpState, conn: u16) -> Option<usize> {
@@ -72,6 +98,9 @@ pub(crate) unsafe fn proxy_dial(s: &mut HttpState) -> bool {
         &authority[..n],
         connection::DEFAULT_PORT,
         tag,
+        // The relay writes the backend through `net_send_conn`, which keeps
+        // inside the backend's credit when the transport grants it.
+        connection::net_proto::flag::CREDIT,
     ) == Some(true)
 }
 
@@ -86,7 +115,8 @@ pub(crate) unsafe fn begin_proxy(s: &mut HttpState, authority: &[u8], dyn_idx: i
         cur.proxy_attempt = 0;
         cur.backend_conn_id = -1;
         cur.proxy_connected = 0;
-        cur.proxy_connect_failed = 0;
+        cur.proxy_connect_err = 0;
+        cur.proxy_dial_retries = 0;
         cur.backend_closed = 0;
         cur.proxy_creq_off = 0;
         cur.keepalive = 0; // v1 relay is close-delimited
@@ -115,7 +145,8 @@ pub(crate) unsafe fn proxy_connect_failed(s: &mut HttpState) {
                 cur.proxy_attempt = 1;
                 cur.backend_conn_id = -1;
                 cur.proxy_connected = 0;
-                cur.proxy_connect_failed = 0;
+                cur.proxy_connect_err = 0;
+                cur.proxy_dial_retries = 0;
                 cur.phase = Phase::ProxyConnect;
             }
             return;
@@ -243,6 +274,17 @@ pub(crate) unsafe fn proxy_relay_step(s: &mut HttpState) {
 /// over dispatch (started a relay or emitted a 502); `false` when no
 /// dynamic route matched (caller falls back to its fixed surface).
 pub(crate) unsafe fn try_begin_dyn_proxy(s: &mut HttpState) -> bool {
+    #[cfg(not(feature = "dyn_tables"))]
+    {
+        let _ = s;
+        false
+    }
+    #[cfg(feature = "dyn_tables")]
+    try_begin_dyn_proxy_on(s)
+}
+
+#[cfg(feature = "dyn_tables")]
+unsafe fn try_begin_dyn_proxy_on(s: &mut HttpState) -> bool {
     let (heo, rp_ptr, rp_len, recv_ptr) = match cur_slot(s) {
         Some(c) => (
             c.header_end_off as usize,
@@ -317,6 +359,20 @@ fn set_backend(cur: &mut super::ConnSlot, authority: &[u8]) {
 /// Pick the next ready backend of dynamic route `di` and copy its authority
 /// out, so the route table's borrow ends before the slot is written.
 unsafe fn selected_backend(
+    s: &mut HttpState,
+    di: usize,
+) -> Option<([u8; MAX_BACKEND_AUTHORITY], usize)> {
+    #[cfg(not(feature = "dyn_tables"))]
+    {
+        let _ = (s, di);
+        None
+    }
+    #[cfg(feature = "dyn_tables")]
+    selected_backend_on(s, di)
+}
+
+#[cfg(feature = "dyn_tables")]
+unsafe fn selected_backend_on(
     s: &mut HttpState,
     di: usize,
 ) -> Option<([u8; MAX_BACKEND_AUTHORITY], usize)> {

@@ -6,8 +6,8 @@ version = "2.0.1"
 hardware_targets = ["rp2040", "rp2350", "bcm2712", "linux"]
 
 # timer_class: every deadline this module holds is read from wall-clock
-# `dev_millis` — the client connect timeout (client.rs / client_h2.rs
-# CONNECT_TIMEOUT_MS) and the proxy dial/retry deadline (server.rs). Nothing
+# `dev_millis` — the client and proxy connect timeout (`connect_timeout_ms`)
+# and the redial back-off inside it, and the server's lifetime limits. Nothing
 # counts scheduler passes as time, so a variable cadence changes only WHEN a
 # deadline is sampled, never whether it is correct. Positively attested rather
 # than left absent: an unattested module is assumed step-counted and is refused
@@ -53,6 +53,13 @@ capabilities = ["transport.anchor.stream", "stream.ordered_ack.exchange"]
 # the server-class `full` and `exchange` and omitted from the embedded shapes,
 # whose flash it would cost.
 #
+# `dyn_tables` follows the dynamic route and listener tables in the store
+# (`routes_prefix`, `listeners_prefix`): an edge's proxy table and its pooled
+# listeners. Carried by `full`, `h2` and `exchange`. The embedded shapes omit
+# its ~17 KB of state (two 8-row route arenas, the listener table and an
+# 8 KiB page scratch), and a graph that sets either prefix on one of them is
+# refused at construction rather than left with a table nothing follows.
+#
 # Two exchange roles, each behind its own feature:
 #   * `app` — the server as REQUESTER toward the application behind a
 #     `HANDLER_APP` route: `request_out` / `response_in`.
@@ -65,11 +72,15 @@ omit_ports = ["request_out", "response_in", "request_in", "response_out", "ctrl_
 omit_capabilities = ["stream.ordered_ack.exchange"]
 # Heap rule for a variant without `h2` or `app`: no per-connection h2 state
 # and no application buffer budget, so its cap is smaller. It speaks
-# WebSocket, so it carries the retention buffer — the whole of the cap on an
-# embedded ABI, where that buffer is 16 KiB rather than a frame's worth. See
+# WebSocket, but the retention buffer is paid only by a graph that wires
+# `ws_in` (`[capacities] heap_when_wired` below). See
 # `[capacities] heap_from_params` below.
 [variant.capacities.heap_from_params]
-base = { default = 5782528, aarch64 = 5782528, thumbv8m = 75984, thumbv6m = 32820 }
+base = { default = 3685376, aarch64 = 3685376, thumbv8m = 59600, thumbv6m = 22632 }
+# No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
+# 100) is charged nothing here (`[capacities] heap_per_param` below).
+[variant.capacities.heap_per_param]
+params = [{ tag = 100, default = 0, bytes_each = 0 }]
 
 # h1 + the HANDLER_APP request/response fan-out, nothing else — the ingress
 # for graphs whose application IS downstream modules (chronicle's reverser
@@ -78,13 +89,17 @@ base = { default = 5782528, aarch64 = 5782528, thumbv8m = 75984, thumbv6m = 3282
 [[variant]]
 name = "app"
 features = ["h1", "app"]
-omit_ports = ["request_in", "response_out", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in"]
+omit_ports = ["request_in", "response_out", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in", "ws_in", "ws_out"]
 omit_capabilities = ["stream.ordered_ack.exchange"]
 # Heap rule for `app` without `h2`: the application buffer budget, no h2
-# state, and no WebSocket retention buffer — this variant cannot speak
-# WebSocket, so it reserves nothing for one.
+# state, and no WebSocket ports — this variant cannot speak WebSocket, so it
+# omits `ws_in`/`ws_out` and with them the retention rule.
 [variant.capacities.heap_from_params]
-base = { default = 20462592, aarch64 = 20462592, thumbv8m = 84168, thumbv6m = 41004 }
+base = { default = 20462592, aarch64 = 20462592, thumbv8m = 84168, thumbv6m = 47200 }
+# No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
+# 100) is charged nothing here (`[capacities] heap_per_param` below).
+[variant.capacities.heap_per_param]
+params = [{ tag = 100, default = 0, bytes_each = 0 }]
 
 # h1 + h2 + ws — everything but HTTP/3.
 #
@@ -96,9 +111,13 @@ base = { default = 20462592, aarch64 = 20462592, thumbv8m = 84168, thumbv6m = 41
 # `tools/ci/fmod_size_budget.sh` holds both sizes.
 [[variant]]
 name = "h2"
-features = ["h1", "h2", "ws", "app", "session"]
+features = ["h1", "h2", "ws", "app", "session", "dyn_tables"]
 omit_ports = ["request_in", "response_out"]
 omit_capabilities = ["stream.ordered_ack.exchange"]
+# No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
+# 100) is charged nothing here (`[capacities] heap_per_param` below).
+[variant.capacities.heap_per_param]
+params = [{ tag = 100, default = 0, bytes_each = 0 }]
 
 
 # The client as an exchange provider over HTTP/1.1 alone: requests arrive on
@@ -111,23 +130,26 @@ omit_capabilities = ["stream.ordered_ack.exchange"]
 [[variant]]
 name = "h1_exchange"
 features = ["h1", "exchange"]
-omit_ports = ["request_out", "response_in", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in"]
+omit_ports = ["request_out", "response_in", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in", "ws_in", "ws_out"]
 # Heap rule for `h1_exchange`, which has none of `h2`, `app` or `ws`: no
 # per-connection h2 state, no application buffer budget and no WebSocket
-# retention buffer, which leaves the connection working set and the body
-# pool. See `[capacities] heap_from_params` below.
+# ports, which leaves the connection working set and the body pool. See `[capacities] heap_from_params` below.
 [variant.capacities.heap_from_params]
-base = { default = 3685376, aarch64 = 3685376, thumbv8m = 59600, thumbv6m = 16436 }
+base = { default = 3685376, aarch64 = 3685376, thumbv8m = 59600, thumbv6m = 22632 }
+# No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
+# 100) is charged nothing here (`[capacities] heap_per_param` below).
+[variant.capacities.heap_per_param]
+params = [{ tag = 100, default = 0, bytes_each = 0 }]
 
 # Every protocol generation, the server's application fan-out, and the client
 # as an exchange provider over HTTP/1.1, h2c or HTTP/3.
 [[variant]]
 name = "exchange"
-features = ["h1", "h2", "h3", "ws", "app", "exchange", "session", "fs_root"]
+features = ["h1", "h2", "h3", "ws", "app", "exchange", "session", "fs_root", "dyn_tables"]
 
 [[variant]]
 name = "full"
-features = ["h1", "h2", "ws", "h3", "app", "session", "fs_root"]
+features = ["h1", "h2", "ws", "h3", "app", "session", "fs_root", "dyn_tables"]
 omit_ports = ["request_in", "response_out"]
 omit_capabilities = ["stream.ordered_ack.exchange"]
 default = true
@@ -150,7 +172,9 @@ default = true
 #   included = DEFAULT_BODY_POOL_SIZE, the inline bytes the default cap holds
 #              besides the file-cache region (`inline_body_limit` of `base`).
 #
-# Bodies within `included` emit no tag, and the module keeps its own default.
+# Bodies within `included` leave the cap at `base`, the module's own default;
+# the tag is still packed, because the `heap_when_wired` rules below are added
+# to that figure once the graph's wiring is known.
 # Past it, the cap grows by exactly the excess, which is the figure the -27
 # refusal names. Each `base` is `arena_size` for that variant's features on
 # that ABI, which the module declares (`declare_module_arena_bytes!`): `pack`
@@ -159,7 +183,39 @@ default = true
 # `tests/harness/tests/manifest_contract.rs` checks the aarch64 rows against
 # `arena_size` on the host. A refusal names the figure to write.
 [capacities]
-heap_from_params = { tags = [2, 11, 21, 31, 41, 51, 61, 71, 81], base = { default = 24144896, aarch64 = 24144896, thumbv8m = 113032, thumbv6m = 60508 }, included = { default = 262144, aarch64 = 262144, thumbv8m = 16384, thumbv6m = 4096 } }
+heap_from_params = { tags = [2, 11, 21, 31, 41, 51, 61, 71, 81], base = { default = 22047744, aarch64 = 22047744, thumbv8m = 96648, thumbv6m = 53440 }, included = { default = 262144, aarch64 = 262144, thumbv8m = 16384, thumbv6m = 4096 } }
+# The WebSocket retention buffer (`RETAINED_BUF_CAP`: 2 MiB on aarch64,
+# 16 KiB elsewhere): the server-wide snapshot a joining fan-out client
+# replays. Only an instance whose graph wires `ws_in` allocates it, so only
+# such an instance is charged it; every other graph's cap, committed whole on
+# an MCU, no longer carries 16 KiB it never uses. Variants without `ws` omit
+# the port, and the rule with it.
+#
+# The exchange client's request queue (`client/provider.rs`): the heads that
+# wait their turn behind the exchanges being performed, `QUEUE_HEAD_BYTES`
+# (2048) each, `request_queue` (tag 134) of them; once, `QUEUE_FIXED_BYTES`
+# (6160, so one HEAD of a whole 8 KiB record always fits) and the block's own
+# 32 B of heap overhead. Taken only when `request_in` is wired, so only such
+# an instance is charged it; the variants without `exchange` omit the port and
+# the rule with it. It replaced a 10 KiB collector slot the `exchange` and
+# `h1_exchange` states carried inline whether a graph wired the port or not.
+heap_when_wired = [
+    { port = "ws_in", bytes = { default = 2097152, aarch64 = 2097152, thumbv8m = 16384, thumbv6m = 16384 } },
+    { port = "request_in", bytes = 6192, params = [
+        { tag = 134, default = { default = 4, aarch64 = 64, thumbv8m = 4, thumbv6m = 4 }, bytes_each = 2048 },
+    ] },
+]
+# The HTTP/3 state (`H3_HEAP_BYTES`: the server's stream and session tables,
+# or the client's exchange state, whichever is larger, with the heap's canary,
+# rounding and block header). Only an instance whose `h3` param (tag 100) is 1
+# takes it, at construction, so only such an instance is charged it: `h3` is a
+# 0/1 switch (construction refuses anything else) and its value is the count.
+# Every other graph's cap carries none of it; before, every `full` and
+# `exchange` instance held it inline in its state whether it spoke HTTP/3 or
+# not. The variants without `h3` restate the term at 0 bytes.
+heap_per_param = { params = [
+    { tag = 100, default = 0, bytes_each = { default = 192000, aarch64 = 192000, thumbv8m = 21200, thumbv6m = 21200 } },
+] }
 
 [[ports]]
 name = "net_in"
@@ -271,6 +327,15 @@ content_type = "ExchangeRequest"
 # records rather than bigger ones. A body of any size crosses as many records.
 max_record = 8192
 buffer_size = { default = 8192, aarch64 = 65536 }
+# The composer writes what the applications this port feeds take: the record
+# bound (the smallest `accepts_record`, into `app_record_limit`) and the
+# request body a HEAD carries inline (the smallest `inline_body`, into
+# `app_inline_body`). Bodies split into BODY records at the bound; a request
+# whose head cannot fit it is answered 431. The floor is
+# `server::app::APP_RECORD_FLOOR`.
+record_limit_param = "app_record_limit"
+record_floor = 1024
+inline_body_param = "app_inline_body"
 # The requests carry HTTP methods as their verbs: the application on the
 # other end speaks the HTTP binding.
 [ports.facts]
@@ -453,6 +518,13 @@ metrics = [
   #         fault; rising steadily means something between the client and
   #         this listener is rewriting authorities.
   "requests_host_refused",
+  # id 34 = credit_waits (http.send.credit_waits): sends that found their
+  #         connection's send credit spent and waited. The transport grants
+  #         credit (`net_proto::flag::CREDIT`) so that a peer that stops
+  #         reading parks its own connection's bytes rather than every
+  #         connection's commands on the lane; this counts those waits.
+  #         Always 0 below a transport that grants no credit (TLS, kernel TCP).
+  "credit_waits",
 ]
 # Span 0: one `http.server.request` span per request (head parsed -> response
 # drained), SERVER kind. Minted only when a telemetry consumer is subscribed
@@ -558,8 +630,9 @@ buffer_size = 16384
 # A 2xx means the origin accepted the request, not that anything was made
 # durable — HTTP has no durability contract to offer.
 ack         = "transport"
-# One request in flight at a time, so ordering is trivially preserved: there
-# is never a second request to reorder against.
+# One request in flight at a time over HTTP/1.1, the rest waiting in the
+# request queue in the order they came, so there is never a second request to
+# reorder against.
 ordering    = "single"
 # `flag::BROADCAST` is refused (400) rather than ignored. This client dials one
 # origin, and acking a fan-out that reached one destination would report a

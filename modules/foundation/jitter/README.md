@@ -29,15 +29,38 @@ medium has no wired output is dropped and counted.
 | Id | Name | Default | Meaning |
 | --- | --- | --- | --- |
 | 3 | `max_hold_ms` | 60 | How long a missing packet is waited for before it is declared lost |
+| 4 | `max_packets` | 16 | The window in packets (1 to 32768): depth ÷ packet interval. A packet this many or more ahead of the release point is refused while the window holds packets |
+| 5 | `pool_bytes` | 2624 | Payload pool bytes (1464 to 16 MiB): each held payload costs its length plus 4. Size it at depth (ms) × bytes per ms + 4 × `max_packets`, or `max_packets` × (largest payload + 4) |
 
 Ids 1 and 2 are closed — the ids are wire positions, so a gap stays a gap
 rather than being reused.
+
+## Storage
+
+The window's index (`max_packets` × 20 bytes) and payload pool (`pool_bytes`)
+are one heap block taken at construction; the manifest's
+`[capacities] heap_per_param` rule charges exactly that over a 64-byte base,
+so the cap follows the params. The defaults hold 16 packets of 20 ms PCMU
+(320 ms) in 3008 bytes of heap. Video sizes both up so the window spans a
+keyframe — 128 packets of 1200 bytes is `max_packets = 128`,
+`pool_bytes = 154112`. A pool below one maximum-size payload (1464 bytes), a
+window outside 1 to 32768, or a heap that cannot give the block refuses
+construction with a `[jit]` line saying which.
+
+Payloads are packed in arrival order into a byte ring and reclaimed as they
+are released; a packet that arrived early and pins the ring is worked around
+by compacting the held payloads, so a payload is dropped only when the held
+ones leave too few bytes for it. Such a drop refuses the incoming packet
+(as one beyond the window is), is counted, and is logged once per stream
+(`[jit] pool full, dropping`); the hole it leaves is skipped like any loss.
 
 ## Loss
 
 A hole in the sequence holds release until the packet arrives or
 `max_hold_ms` passes; then it is skipped and the next unit carries
-`DISCONTINUITY`. A video unit that lost a packet mid-way is closed with a
+`DISCONTINUITY`. A loss longer than the window does not stall the stream:
+once nothing is held, the next packet re-bases the window and carries the
+discontinuity. A video unit that lost a packet mid-way is closed with a
 `TRUNCATED` fragment and its remaining packets are dropped, so a decoder never
 decodes a damaged picture as a whole one. Concealment is the decoder's.
 

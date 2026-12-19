@@ -44,12 +44,17 @@ A submission is an exchange request:
   (`rcpt@example.test`, at most 256 bytes); a `mail-from: <sender>` header
   naming the envelope sender (at most 256 bytes); optionally a
   `mail-account: <name>` header naming the account to send from
-  ([Accounts](#accounts)); the message — its header
-  block and body, as they go after `DATA` — as the body. The body rides inline
-  when it fits; MORE says BODY records follow.
-- **BODY** — more of the message, never past the credit this module grants:
-  the rest of its 8176-byte chunk at once, then each chunk's worth again as it
-  reaches the wire. Neither this module nor its caller holds a whole message.
+  ([Accounts](#accounts)); MORE when a message follows. No body rides
+  inline: `request_in` declares `inline_body = 0`, and the composer writes
+  that into the requester (`inline_body_param`) or refuses it. A HEAD that
+  carries body bytes anyway is aborted (`CREDIT_OVERRUN`) and nothing of it
+  is taken. The whole record is at most 2048 bytes (`accepts_record`), which
+  the composer writes into a requester that splits what it sends; a header
+  block too long for it is the requester's to refuse (HTTP 431).
+- **BODY** — the message — its header block and body, as they go after
+  `DATA` — never past the credit this module grants: its 2032-byte chunk at
+  once, then each byte's room again as the byte is dot-stuffed onto the
+  wire. Neither this module nor its caller holds a whole message.
 - **CREDIT** — response credit for the answer's body.
 - **ABORT** — the caller gives up the submission: the conversation is closed
   where it stands and nothing more is written for it.
@@ -121,7 +126,7 @@ reads.
 | 2 | `helo` | EHLO domain |
 | 3 | `mail_from` | Envelope sender |
 | 4 | `rcpt_to` | Envelope recipient (one) |
-| 5 | `body` | Message headers and body; dot-stuffed on the way out |
+| 5 | `body` | Message headers and body; dot-stuffed on the way out. Held in a heap block of exactly its length (`heap_from_params`), so any length goes whole and none costs nothing; freed once the submission ends |
 | 6 | `auth_user` | SASL PLAIN username; its presence is what configures authentication |
 | 7 | `auth_pass` | SASL PLAIN password |
 | 8 | `channel_confidential` | u32 LE; non-zero asserts a `tls` node sits in front. Anything else, including absent, reads as zero |

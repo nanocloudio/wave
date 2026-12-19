@@ -16,8 +16,8 @@
 // attribute list names attributes the peer did not send, which for a
 // connectivity check means believing a path was verified when it was not.
 //
-// Requires `sha1` to be in scope at the mount site, as `ws_frame_core.rs`
-// requires it: MESSAGE-INTEGRITY is HMAC-SHA-1 and the standard fixes that.
+// MESSAGE-INTEGRITY is HMAC-SHA-1 and the standard fixes that. The HMAC is the
+// SDK's, named by full path: nothing needs to be in scope at the mount site.
 
 /// Fixed STUN header length.
 pub const STUN_HEADER_LEN: usize = 20;
@@ -409,39 +409,6 @@ pub fn parse_error_code(buf: &[u8], at: usize, len: usize) -> Option<u16> {
 
 // ---- MESSAGE-INTEGRITY ------------------------------------------------------
 
-/// HMAC-SHA-1 over `data` with `key`, as MESSAGE-INTEGRITY requires.
-///
-/// SHA-1 is not a choice here: RFC 8489 fixes it for this attribute, and the
-/// security of the check rests on the key rather than on collision resistance.
-pub fn stun_hmac_sha1(key: &[u8], data: &[u8], out: &mut [u8; 20]) {
-    const BLOCK: usize = 64;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = sha1(key);
-        k[..20].copy_from_slice(&digest);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5Cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    // Inner: H(ipad || data). Bounded by the caller's message size, which is
-    // one datagram.
-    let mut inner_in = [0u8; BLOCK + 1500];
-    let take = data.len().min(inner_in.len() - BLOCK);
-    inner_in[..BLOCK].copy_from_slice(&ipad);
-    inner_in[BLOCK..BLOCK + take].copy_from_slice(&data[..take]);
-    let inner = sha1(&inner_in[..BLOCK + take]);
-
-    let mut outer_in = [0u8; BLOCK + 20];
-    outer_in[..BLOCK].copy_from_slice(&opad);
-    outer_in[BLOCK..].copy_from_slice(&inner);
-    *out = sha1(&outer_in);
-}
-
 /// Append MESSAGE-INTEGRITY over the message built so far.
 ///
 /// The header length must already cover the attribute being added, which is
@@ -455,7 +422,7 @@ pub fn append_message_integrity(key: &[u8], out: &mut [u8], at: usize) -> Option
     }
     stun_set_length(out, end)?;
     let mut mac = [0u8; 20];
-    stun_hmac_sha1(key, &out[..at], &mut mac);
+    fluxor_sdk::crypto::hmac_sha1::hmac_sha1_parts(key, &[&out[..at]], &mut mac);
     append_attribute(ATTR_MESSAGE_INTEGRITY, &mac, out, at)
 }
 
@@ -474,22 +441,23 @@ pub fn verify_message_integrity(buf: &[u8], header: &StunHeader, key: &[u8]) -> 
     let attr_start = at - 4;
     // The HMAC covers the message up to the attribute, with the length field
     // as it was when the sender computed it: covering through this attribute
-    // and no further.
-    let mut scratch = [0u8; 1500];
-    if attr_start > scratch.len() {
+    // and no further. Streamed in three parts, so the message is not copied
+    // to patch that field.
+    if attr_start < STUN_HEADER_LEN {
         return false;
     }
-    scratch[..attr_start].copy_from_slice(&buf[..attr_start]);
     let covered = attr_start + 4 + STUN_INTEGRITY_LEN;
-    let Some(body) = covered.checked_sub(STUN_HEADER_LEN) else {
-        return false;
-    };
+    let body = covered - STUN_HEADER_LEN;
     if body > u16::MAX as usize {
         return false;
     }
-    scratch[2..4].copy_from_slice(&(body as u16).to_be_bytes());
+    let length = (body as u16).to_be_bytes();
     let mut expected = [0u8; 20];
-    stun_hmac_sha1(key, &scratch[..attr_start], &mut expected);
+    fluxor_sdk::crypto::hmac_sha1::hmac_sha1_parts(
+        key,
+        &[&buf[..2], &length, &buf[4..attr_start]],
+        &mut expected,
+    );
     let mut diff = 0u8;
     for i in 0..STUN_INTEGRITY_LEN {
         diff |= expected[i] ^ buf[at + i];

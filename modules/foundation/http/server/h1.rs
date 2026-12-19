@@ -26,8 +26,8 @@
 
 use super::super::abi::contracts::storage::fs;
 use super::super::connection::{
-    net_proto, stream_trace, NET_BUF_SIZE, NET_CMD_BIND, NET_MSG_ACCEPTED, NET_MSG_BOUND,
-    NET_MSG_CLOSED, NET_MSG_DATA, NET_MSG_ERROR, NET_MSG_TRACE_CTX,
+    net_proto, stream_credit, stream_trace, NET_BUF_SIZE, NET_CMD_BIND, NET_MSG_ACCEPTED,
+    NET_MSG_BOUND, NET_MSG_CLOSED, NET_MSG_DATA, NET_MSG_ERROR, NET_MSG_TRACE_CTX,
 };
 use super::super::wire;
 use super::body::{
@@ -40,8 +40,8 @@ use super::cache::{
 };
 use super::listeners::bind_payload;
 use super::proxy::{
-    begin_proxy, proxy_build_forward_head, proxy_connect_failed, proxy_dial, proxy_relay_step,
-    try_begin_dyn_proxy, PROXY_CONNECT_TIMEOUT_MS,
+    begin_proxy, proxy_build_forward_head, proxy_connect_failed, proxy_dial, proxy_dial_retry,
+    proxy_relay_step, try_begin_dyn_proxy,
 };
 use super::response::{
     build_error, build_error_416, build_header, build_header_fs_full, build_header_fs_partial,
@@ -839,7 +839,8 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     // still binding. Allocate a slot directly — the
                     // slot table is the queue. Multi-anchor demux: claim
                     // only accepts on our bound port (see the demux path).
-                    let Some((conn, port, generation)) = super::accepted_in_net_buf(s, payload_len)
+                    let Some((conn, port, generation, granted)) =
+                        super::accepted_in_net_buf(s, payload_len)
                     else {
                         return StepReturn::Burst;
                     };
@@ -847,6 +848,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         if let Some(idx) = alloc_free_slot(s, conn, generation) {
                             let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
                             slot.phase = Phase::RecvRequest;
+                            slot.credit = super::SendCredit::granted(granted);
                         } else {
                             close_net_conn(s, conn);
                         }
@@ -887,6 +889,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
                         slot.peer_closed = 1;
                     }
+                    return StepReturn::Burst;
+                }
+                stream_credit::MSG_SEND_CREDIT => {
+                    super::apply_send_credit(s, payload_len);
                     return StepReturn::Burst;
                 }
                 NET_MSG_TRACE_CTX => {
@@ -2606,6 +2612,13 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 Some(i) => i as i16,
                 None => return StepReturn::Continue,
             };
+            // A redial waits out its back-off, holding no dial ownership.
+            let now = dev_millis(&*s.syscalls) as u32;
+            if cur_slot(s).is_some_and(|c| {
+                c.proxy_dial_retries != 0 && (c.proxy_dial_due_ms.wrapping_sub(now) as i32) > 0
+            }) {
+                return StepReturn::Continue;
+            }
             if s.server.proxy_connect_owner >= 0 && s.server.proxy_connect_owner != me {
                 return StepReturn::Continue; // another slot mid-connect — retry next tick
             }
@@ -2613,25 +2626,31 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             if !proxy_dial(s) {
                 return StepReturn::Continue; // net_out full — retry next tick, keep ownership
             }
-            let now = dev_millis(&*s.syscalls) as u32;
             if let Some(cur) = cur_slot_mut(s) {
-                cur.proxy_connect_start_ms = now;
+                // The connect timeout runs from the first attempt: redials
+                // of a busy transport do not stretch it.
+                if cur.proxy_dial_retries == 0 {
+                    cur.proxy_connect_start_ms = now;
+                }
                 cur.phase = Phase::ProxyWaitConnect;
             }
             return StepReturn::Burst;
         }
 
         Phase::ProxyWaitConnect => {
-            let (connected, failed, start) = match cur_slot(s) {
+            let (connected, err, start) = match cur_slot(s) {
                 Some(c) => (
                     c.proxy_connected != 0,
-                    c.proxy_connect_failed != 0,
+                    c.proxy_connect_err,
                     c.proxy_connect_start_ms,
                 ),
                 None => return StepReturn::Continue,
             };
-            if failed {
-                proxy_connect_failed(s);
+            if err != 0 {
+                let now = dev_millis(&*s.syscalls) as u32;
+                if !proxy_dial_retry(s, err, start, now) {
+                    proxy_connect_failed(s);
+                }
                 return StepReturn::Burst;
             }
             if connected {
@@ -2647,7 +2666,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 return StepReturn::Burst;
             }
             let now = dev_millis(&*s.syscalls) as u32;
-            if now.wrapping_sub(start) >= PROXY_CONNECT_TIMEOUT_MS {
+            if now.wrapping_sub(start) >= super::super::connect_timeout_ms(s) {
                 proxy_connect_failed(s);
                 return StepReturn::Burst;
             }

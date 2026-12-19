@@ -28,7 +28,7 @@ use fluxor_rt::*;
 
 use abi::contracts::exchange::{
     kind, meta_fields, parse_request, write_request_head, MetaWriter, Record, Relayed, RequestHead,
-    RECORD_MAX,
+    PAYLOAD_MAX, RECORD_MAX,
 };
 
 /// Records moved per direction per step.
@@ -203,6 +203,9 @@ fn strip_head(rec: &[u8], scratch: &mut Scratch) -> usize {
         return 0;
     };
     // The body the HEAD carried rides on with it: the HEAD only got shorter.
+    // Its inline bytes are within what this relay takes (it declares no
+    // `inline_body`, so `PAYLOAD_MAX`), and `request_out` has no
+    // `inline_body_param`, so the composer refuses a provider taking less.
     let head = RequestHead {
         id: h.id,
         flags: h.flags,
@@ -214,7 +217,7 @@ fn strip_head(rec: &[u8], scratch: &mut Scratch) -> usize {
         resp_credit: h.resp_credit,
         body: h.body,
     };
-    write_request_head::<Relayed>(&head, &mut scratch.record).unwrap_or(0)
+    write_request_head::<Relayed>(&head, PAYLOAD_MAX, &mut scratch.record).unwrap_or(0)
 }
 
 /// A field that describes the inbound connection or its own signature, which

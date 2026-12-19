@@ -154,10 +154,9 @@ canonical request, which is built in fixed scratch: 64 query parameters and
 | `READ_RANGE_MAX` | 64 | the `Range` is not a single range, and the object is served whole |
 | `READ_COND_MAX` | 200 | `InvalidArgument` |
 | `S3_CHUNK_LINE_MAX` | `16 + 17 + 64 + 2` | `IncompleteBody` |
-| `MAX_EXCHANGES` (`s3_serve`) | 32 | `503 SlowDown` |
+| `MAX_EXCHANGES` (`s3_serve`) | 32 | `503 SlowDown`; also the ceiling of `work_areas`, past which construction is refused |
 | `MAX_UPLOADS` | 64 | `503 SlowDown` |
 | `HEAD_META_MAX` (`s3_serve`) | 1024 | the meta of a response HEAD this module writes: the content type's field and the module's own header lines; the module's fixed headers stay far below it, and a head whose meta would not fit is not written |
-| `MAX_COMPLETIONS` | 4 | `503 SlowDown` |
 | `ETAG_MAX` | 32 | `InternalError`; a listed part's longer tag is `InvalidPart` |
 | `UPLOAD_TTL_S` | 24 h | the upload's staging is reclaimed |
 | `LIST_RENDER_CAP` | `(LIST_PAGE_BUF - LIST_DOC_RESERVE) / LIST_EXPANSION` | a listing page is asked for no more entries |
@@ -174,10 +173,12 @@ The object and part ceilings are S3's; a deployment narrows the object one
 with `max_object_mib`. A key is bounded by the storage name it becomes, so
 the bound is the storage contract's, not a separate choice. The exchange and
 upload tables are what the module holds at once; past them a client is told
-to slow down rather than queued. A completion holds every listed part's number
-and entity tag, up to 10000 of them, so completions in progress have their
-own, smaller table. The heap is sized from the exchange and completion
-tables, so it cannot run out before they do. `ETAG_MAX` is the longest entity
+to slow down rather than queued. A listing or a completion also holds one of
+`work_areas` (default 4) work areas — a completion's holds every listed part's
+number and entity tag, up to 10000 of them — and one past them waits for an
+area rather than being refused: a waiting exchange holds nothing a running
+one needs, so it always starts. The heap is sized from the exchange table and
+the work areas, so it cannot run out before they do. `ETAG_MAX` is the longest entity
 tag a provider may answer — Fluxor's stores answer 32 bytes — and a longer
 one is an error rather than a prefix, since a prefix names nothing.
 
@@ -267,7 +268,6 @@ READ_RANGE_MAX | modules/foundation/s3_serve/mod.rs | 64
 READ_COND_MAX | modules/foundation/s3_serve/mod.rs | 200
 MAX_EXCHANGES | modules/foundation/s3_serve/mod.rs | 32
 MAX_UPLOADS | modules/foundation/s3_serve/mod.rs | 64
-MAX_COMPLETIONS | modules/foundation/s3_serve/mod.rs | 4
 ETAG_MAX | modules/foundation/s3_serve/mod.rs | 32
 UPLOAD_TTL_S | modules/foundation/s3_serve/mod.rs | 24 * 3600
 LIST_RENDER_CAP | modules/foundation/s3_serve/mod.rs | (LIST_PAGE_BUF - LIST_DOC_RESERVE) / LIST_EXPANSION

@@ -273,10 +273,18 @@ method is its verb (a CONNECT an OPEN, every other method a CALL), the request's
 header fields its meta, keyed by their lower-case names; the application
 answers with an outcome and the HTTP status as its detail (an answer with no
 detail is written with the outcome's canonical status), and its meta fields
-become the response's header lines. A request body already received whole that fits one record
-rides inline in the HEAD, which then ends the request; only a client waiting
-for `100 Continue`, or a body longer than a record, has its body follow on the
-application's credit. Every connection on every generation shares the one
+become the response's header lines. A request body already received whole that fits
+what the application takes inline rides in the HEAD, which then ends the
+request; a client waiting for `100 Continue`, or a body longer than that, has
+its body follow on the application's credit. How much is inline, and how
+large a record may be, the application declares and the composer writes into
+this module (`app_inline_body`, parameter 135, from the application's
+`inline_body` fact; `app_record_limit`, parameter 136, from its
+`accepts_record`): the smallest of every application `request_out` feeds. A
+body is split into BODY records at the record bound, and a request whose head
+— target, header fields and peer — cannot fit it is answered 431 without
+reaching the application. The composer refuses an application that accepts
+records below 1024 bytes (`record_floor`). Every connection on every generation shares the one
 channel pair, so each direction runs on credit rather than on channel
 backpressure:
 
@@ -392,8 +400,8 @@ full; in short:
 - **Refusals the client raises itself.** 400 for a request it will not perform,
   413 past its bounds (path 1024, headers 1024, body 8192 bytes), 502 for an
   origin that answers with something that does not parse or an open client's
-  failed connection, 503 while it holds as many requests as it takes or
-  drains, 504 for a deadline. After the HEAD has gone a failure is an ABORT.
+  failed connection, 503 while its request queue is full or it drains, 504
+  for a deadline, the wait for its turn included. After the HEAD has gone a failure is an ABORT.
 - **LINK.** A pinned client's origin is its backend link. A connection that
   cannot be opened, or drops before a response completes, is reported LINK
   DOWN instead of an answer: everything the client holds is unknowable, and
@@ -406,11 +414,18 @@ full; in short:
   each failure to 30 s — and reports LINK UP once a connection opens, always
   after any DOWN still owed. Over HTTP/3 the link is the QUIC session the
   transport announces.
-- **Concurrency.** Over HTTP/1.1 one request is performed at a time and one
-  more collected behind it; a third is answered 503. Over HTTP/2 up to 16
-  exchanges share one connection, one stream each, fewer when the origin's
-  `SETTINGS_MAX_CONCURRENT_STREAMS` says so, and one more is collected behind
-  them (below). A requester ABORT ends its exchange — over HTTP/1.1 by closing
+- **Concurrency.** Over HTTP/1.1 one request is performed at a time. Over
+  HTTP/2 up to 16 exchanges share one connection, one stream each, fewer when
+  the origin's `SETTINGS_MAX_CONCURRENT_STREAMS` says so (below). Behind them
+  up to `request_queue` (tag 134; 64 on aarch64, 4 on the MCUs) request HEADs
+  wait their turn in the order they came, in 2 KiB of heap each (and room for
+  one whole-record HEAD besides) taken when `request_in` is wired. A waiting request holds its head alone: the credit
+  for its body is granted only when it is next, so its body is sent only
+  then, straight into the fields it is performed from. A HEAD past the queue
+  is answered 503 (or, while nothing in flight could be waiting on a record
+  behind it, left on the channel); one that waits past its `client_total_ms`
+  (`connect_timeout_ms` when that is 0) is answered 504 unperformed. A
+  requester ABORT ends its exchange — over HTTP/1.1 by closing
   the connection under it, over HTTP/2 by resetting its stream — and nothing
   more is written for it. Drain answers what is held 503 (or ABORTs a
   response under way) and reports done once nothing is owed. Requests are
@@ -448,10 +463,11 @@ once its last one has ended.
   `PEER_GONE` once its head has gone. GOAWAY answers the streams past its last
   id 503 and lets the earlier ones finish.
 - **Waiting.** Up to the stream limit, requests open streams as they arrive,
-  and one more is collected behind them; past that a request is answered 503,
-  as over HTTP/1.1. While no stream is open — the connection still being
-  dialled — requests wait in the channel instead of being refused, so the
-  burst a requester opens with reaches the connection whole.
+  and up to `request_queue` more wait behind them; past that a request is
+  answered 503, as over HTTP/1.1. While no stream is open — the connection
+  still being dialled — and the queue is full, requests wait in the channel
+  instead of being refused, so the burst a requester opens with reaches the
+  connection whole.
 - **Deadlines.** `client_header_ms` bounds the wait for a stream's head,
   `client_total_ms` its whole exchange, `client_stall_ms` a response whose
   window is open and whose origin sends nothing; each answers that stream 504
@@ -564,6 +580,13 @@ contract — an `h3` ALPN is all it takes, since the transport has no responder 
 its own to displace; `http` with `h3 = 1` consumes them on its
 ordinary `net_in`/`net_out` (mux opcodes are disjoint from net_proto's, so one
 channel pair carries both). The full path interoperates with **aioquic**.
+
+The HTTP/3 state — the server's stream and session tables, or the client's
+exchange state — is taken from the heap at construction, and only when `h3` is
+1 (anything past 1 is refused). The composer charges it to exactly those
+instances through the manifest's `heap_per_param` term on tag 100
+(`H3_HEAP_BYTES`: 192 000 B on aarch64, 21 200 B on the MCUs); an instance that
+never speaks HTTP/3 carries none of it, in its state or its heap.
 
 **Handlers served over h3:** `HANDLER_STATIC` and `HANDLER_TEMPLATE`. Templates
 go through the *same* renderer h1 and h2 use — `render_template_route_into`,

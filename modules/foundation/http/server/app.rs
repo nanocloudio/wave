@@ -41,9 +41,9 @@
 //! application's credit.
 
 use super::super::exchange::{
-    abort as abort_reason, flag, link, meta_field_len, meta_get, op, seal_body, write_abort,
-    write_credit, write_request_head, ExchangeId, MetaWriter, Record, RequestHead, ResponseRecord,
-    BODY_MAX, HDR, RECORD_MAX, REQ_HEAD_FIXED,
+    abort as abort_reason, flag, link, meta_field_len, meta_get, op, request_inline_room,
+    seal_body, write_abort, write_credit, write_request_head, ExchangeId, MetaWriter, Record,
+    RequestHead, ResponseRecord, BODY_MAX, HDR, PAYLOAD_MAX, RECORD_MAX,
 };
 use super::super::exchange_http::{self as http_binding, Http};
 use super::super::wire::method;
@@ -611,14 +611,48 @@ pub(crate) enum Emit {
     BodyBad,
 }
 
-/// Request-body bytes a HEAD carrying these fields has room for inline. A
-/// header block's meta is never longer than the block, so the room is never
-/// overstated.
+/// The smallest record bound `request_out` works with (`record_floor` in the
+/// manifest): the composer refuses an application that accepts less. A
+/// request whose head cannot fit the bound the composer writes is answered
+/// 431, so the floor is where that would turn away ordinary requests: an
+/// API client's target and a browser's header block run to several hundred
+/// bytes, and a body record below a kilobyte spends more on its prefix
+/// than an application saves in buffer.
+pub const APP_RECORD_FLOOR: usize = 1024;
+
+/// The largest record this server writes on `request_out`: the bound the
+/// composer negotiated with the applications the port feeds (param 136).
+pub(crate) fn record_limit(s: &HttpState) -> usize {
+    (s.server.app_record_limit as usize).clamp(APP_RECORD_FLOOR, RECORD_MAX)
+}
+
+/// Request-body bytes a HEAD on `request_out` carries inline: the smallest
+/// `inline_body` among the applications the port feeds (param 135).
+pub(crate) fn inline_max(s: &HttpState) -> usize {
+    (s.server.app_inline_body as usize).min(PAYLOAD_MAX)
+}
+
+/// Request-body bytes one BODY record carries, before credit: a record
+/// within the negotiated bound.
+pub(crate) fn body_max(s: &HttpState) -> usize {
+    BODY_MAX.min(record_limit(s) - HDR)
+}
+
+/// Request-body bytes a HEAD carrying these fields has room for inline: no
+/// more than the applications take inline, nor than fits the record bound
+/// beside the fields. A header block's meta is never longer than the block,
+/// so the room is never overstated; 0 when the fields alone do not fit,
+/// which composing the HEAD then refuses as 431.
 #[cfg(any(feature = "h2", feature = "h3"))]
-pub(crate) fn inline_room(target: &[u8], headers: &[u8], peer: &[u8]) -> usize {
-    RECORD_MAX.saturating_sub(
-        HDR + REQ_HEAD_FIXED + target.len() + headers.len() + ROUTE_META_MAX + peer.len(),
+pub(crate) fn inline_room(s: &HttpState, target: &[u8], headers: &[u8], peer: &[u8]) -> usize {
+    request_inline_room(
+        target.len(),
+        headers.len() + ROUTE_META_MAX,
+        peer.len(),
+        record_limit(s),
+        inline_max(s),
     )
+    .unwrap_or(0)
 }
 
 /// Whether a request's header block asks for `100 Continue` before its body.
@@ -630,8 +664,14 @@ pub(crate) fn wants_continue(headers: &[u8]) -> bool {
 
 /// Compose a request HEAD into `rec`, its length or the refusal it earns:
 /// the header block becomes the HEAD's meta (each field keyed by its name in
-/// lower case), followed by the `:route` field for a delegated route.
-pub(crate) fn compose_head(req: &AppRequest<'_>, rec: &mut [u8]) -> Result<usize, Emit> {
+/// lower case), followed by the `:route` field for a delegated route. `rec`
+/// is cut to the record bound, so a head that does not fit it is 431; the
+/// inline body is at most `inline_max`.
+pub(crate) fn compose_head(
+    req: &AppRequest<'_>,
+    inline_max: usize,
+    rec: &mut [u8],
+) -> Result<usize, Emit> {
     if req.headers.len() > MAX_FWD_HEADERS || req.target.len() > MAX_TARGET {
         return Err(Emit::TooLarge);
     }
@@ -662,7 +702,7 @@ pub(crate) fn compose_head(req: &AppRequest<'_>, rec: &mut [u8]) -> Result<usize
         resp_credit: req.resp_credit,
         body: req.body,
     };
-    write_request_head::<Http>(&head, rec).ok_or(Emit::TooLarge)
+    write_request_head::<Http>(&head, inline_max, rec).ok_or(Emit::TooLarge)
 }
 
 /// Send a composed request HEAD, opening an exchange the application then
@@ -692,7 +732,8 @@ pub(crate) unsafe fn emit_head(s: &mut HttpState, head: &AppRequest<'_>) -> Emit
         return Emit::Unwired;
     }
     let mut rec = [0u8; RECORD_MAX];
-    match compose_head(head, &mut rec) {
+    let limit = record_limit(s);
+    match compose_head(head, inline_max(s), &mut rec[..limit]) {
         Ok(n) => send_head(s, &rec[..n]),
         Err(e) => e,
     }
@@ -986,23 +1027,26 @@ pub(crate) unsafe fn h1_begin(
         body: &[],
     };
     let mut rec = [0u8; RECORD_MAX];
-    let n = match compose_head(&head, &mut rec) {
+    let limit = record_limit(s);
+    let n = match compose_head(&head, inline_max(s), &mut rec[..limit]) {
         Ok(n) => n,
         Err(e) => return e,
     };
+    // Inline room: what the applications take inline, within the bound.
+    let room = (limit - n).min(inline_max(s));
     // The body is decoded straight into the record behind the head, which is
     // where an inline body sits; nothing is committed unless it goes.
     //
-    // A body is waited for only when its declared length fits both the record
-    // and `recv_buf`, so it is certain to arrive whole where it can be read.
-    // A chunked body goes inline only if it is already here whole: its length
-    // is not known until it ends.
+    // A body is waited for only when its declared length fits both the inline
+    // room and `recv_buf`, so it is certain to arrive whole where it can be
+    // read. A chunked body goes inline only if it is already here whole: its
+    // length is not known until it ends.
     let mut inline = None;
     if has_body {
         rec[1] = flag::MORE;
-        let fits = declared <= (RECORD_MAX - n) as u64 && declared <= recv_room;
+        let fits = declared <= room as u64 && declared <= recv_room;
         if !continue_first {
-            match super::reqbody::peek(s, &mut rec, n) {
+            match super::reqbody::peek(s, &mut rec[..n + room], n) {
                 Ok(p) if p.done => {
                     rec[1] = 0;
                     inline = Some(p);
@@ -1010,8 +1054,9 @@ pub(crate) unsafe fn h1_begin(
                 Ok(_) | Err(super::reqbody::BodyStep::Wait) if fits => return Emit::Waiting,
                 Err(super::reqbody::BodyStep::TooLarge) => return Emit::BodyTooLarge,
                 Err(super::reqbody::BodyStep::Bad) => return Emit::BodyBad,
-                // Longer than the record or `recv_buf`, or of no declared
-                // length: the HEAD goes alone and the body follows on credit.
+                // Longer than the inline room or `recv_buf`, or of no
+                // declared length: the HEAD goes alone and the body follows
+                // on credit.
                 _ => {}
             }
         }
@@ -1252,7 +1297,7 @@ unsafe fn h1_forward(s: &mut HttpState) -> Option<StepReturn> {
     let mut step = super::reqbody::BodyStep::Wait;
     for _ in 0..FORWARDS_PER_STEP {
         let credit = cur_slot(s).map(|c| c.app.req_credit).unwrap_or(0);
-        let cap = HDR + (credit as usize).min(BODY_MAX);
+        let cap = HDR + (credit as usize).min(body_max(s));
         step = match super::reqbody::peek(s, &mut rec[..cap], HDR) {
             Ok(p) if p.produced == 0 && !p.done => super::reqbody::commit(s, p),
             Ok(p) => {

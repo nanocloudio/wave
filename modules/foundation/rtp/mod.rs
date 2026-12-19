@@ -14,7 +14,7 @@
 //! an `authority` and auto-starts.
 //!
 //! **Params (TLV v2):**
-//!   tag 22: authority (str, `host[:port]` of the media peer, port 5004 when
+//!   tag 26: authority (str, `host[:port]` of the media peer, port 5004 when
 //!           it names none — a DNS name the network provider resolves, or a
 //!           dotted quad. Required without ctrl; a SET_ENDPOINT replaces it)
 //!   tag 3: local_port (u16, default 5004)
@@ -32,6 +32,8 @@
 //!   tag 23: turn_relay (str, `host[:port]` of an optional relay, port 3478)
 //!   tag 24: turn_peer (str, `host[:port]` permitted at the relay, port 5004)
 //!   tag 17: dtls_srtp_export (56 bytes, DTLS-SRTP exporter material)
+//!   tag 22: dtls_srtp_context (DTLS-SRTP context record: session, generation,
+//!           role, profile and exporter material; `dtls_srtp_wire.rs`)
 //!   tag 18: dtls_srtp_role (u8, 0 = client, 1 = server)
 //!   tag 19: route (38 bytes: mid_len, MID[32], PT, SSRC)
 //!   tag 20: dtls_srtp_cm_export (60 bytes, AES-CM master key/salt material)
@@ -89,7 +91,6 @@ use rtp_wire::{
 };
 
 pub mod turn_wire {
-    use fluxor_sdk::crypto::sha1::sha1;
     include!("../../common/stun_core.rs");
     include!("../../common/turn_core.rs");
     include!("../../common/turn_media.rs");
@@ -149,34 +150,74 @@ unsafe fn __aeabi_memmove(dest: *mut u8, src: *const u8, n: usize) {
 // datagram opcodes / DG_V4_PREFIX / DG_AF_INET come from
 // fluxor_rt (`../fluxor/crates/fluxor-rt/src/net.rs`, shared across consumers).
 
-/// Framing scratch: the largest metadata-bearing receive record plus its
-/// NetProto envelope.
+/// Framing scratch for every frame this module WRITES: the largest is a
+/// `net_out` record (`NET_OUT_MAX_RECORD`), which also holds a framed receive
+/// record (`NET_FRAME_HDR + RX_RECORD_MAX`) for `packets`.
 ///
-/// Sized for a full PCMU packet and its metadata prefix, not for the control
-/// frames alone — a scratch that fits only the latter refuses ordinary media
-/// silently, which reads as a dead receive path rather than as a buffer bound.
-const NET_BUF_SIZE: usize = 2048;
+/// Inbound frames are never read into it — `rx_buf` takes those — so it is
+/// sized by what goes out, not by `net_in`'s `accepts_record`.
+const NET_BUF_SIZE: usize = NET_OUT_MAX_RECORD;
 
 /// Largest RTP payload we TRANSMIT. What we send is a policy choice: 1200
 /// bytes leaves room under a 1500-byte MTU for IP, UDP, SRTP and a TURN
 /// envelope, which is the budget WebRTC peers assume.
 const TX_MTU: usize = 1200;
 
-/// Total packet buffer (header + max payload)
-const PKT_BUF_SIZE: usize = RTP_HEADER_SIZE + TX_MTU + srtp_core::SRTP_AUTH_TAG_LEN;
+/// What a TURN Send indication adds around the packet it carries: the STUN
+/// header, an IPv4 XOR-PEER-ADDRESS, the DATA attribute header and its
+/// padding to four bytes, and FINGERPRINT. ChannelData adds only its 4-byte
+/// header, which this covers.
+const TURN_SEND_OVERHEAD: usize = turn_wire::STUN_HEADER_LEN + 12 + 4 + 3 + 8;
+
+/// Transmit packet buffer: the header, the largest payload, the SRTP tag, and
+/// the TURN envelope the relayed path writes around them in place. The
+/// packetizer writes each payload straight into it after the header, so there
+/// is no separate payload buffer to copy from.
+const PKT_BUF_SIZE: usize =
+    RTP_HEADER_SIZE + TX_MTU + srtp_core::SRTP_AUTH_TAG_LEN + TURN_SEND_OVERHEAD;
 
 /// Largest `UNIT` fragment payload the media input accepts — the `max_payload`
 /// fact on `audio_in` / `video_in`. A larger access unit arrives as several
-/// fragments, so this bounds the carry, not the unit.
+/// fragments. Nothing holds a fragment whole: it is read through `media_piece`
+/// in pieces, so this is a validity bound on the record, not a buffer size.
 const MEDIA_FRAGMENT_MAX: usize = 4096;
 
-/// Carry for the encoded-media record stream: one whole record at most, since
-/// a record is packetized as soon as it is complete.
-const MEDIA_CARRY: usize = enc::UNIT_HEADER + MEDIA_FRAGMENT_MAX;
+/// Largest `STREAM` configuration accepted, and the size of `media_piece`.
+/// The configuration is the one record part that must be held whole, since
+/// `Packetizer::stream` reads it as one slice. What the contract admits for
+/// the payload formats carried here: none for PCMU, PCMA, VP8 and Annex B
+/// H.264; a 19-byte OpusHead plus at most a 255-entry channel mapping table
+/// (276 bytes); an avcC of 7 bytes plus its parameter sets, which the
+/// packetizer keeps up to `rtp_payload::CONFIG_MAX` (256). An hvcC with one
+/// VPS, SPS and PPS is typically 100-200 bytes. 512 holds every one of those
+/// with room; a larger configuration is a record-stream fault.
+const MEDIA_CONFIG_MAX: usize = 512;
 
-/// Media records packetized per step. Bounds the step while comfortably
+/// The scratch each piece of a `UNIT` payload is read into before the
+/// packetizer takes it, and where a `STREAM` configuration is gathered. The
+/// two never overlap: a record is one or the other.
+const MEDIA_PIECE: usize = MEDIA_CONFIG_MAX;
+const _: () = assert!(MEDIA_PIECE >= rtp_payload::CONFIG_MAX);
+
+/// Media records finished per step. Bounds the step while comfortably
 /// outrunning any admitted media cadence.
 const TX_RECORD_BUDGET: u32 = 8;
+
+/// Media channel reads per step. Every pass of the ingest loop makes exactly
+/// one read, so this bounds the loop. A small record costs three (kind byte,
+/// rest of the header, payload), so eight records fit; a 4096-byte fragment
+/// costs eight pieces besides its header, so a step still moves at least one
+/// whole fragment.
+const TX_READ_BUDGET: u32 = 32;
+
+/// Where the media record reader is (`RtpState::media_at`).
+const MEDIA_AT_HEADER: u8 = 0;
+/// Gathering a `STREAM` configuration into `media_piece`.
+const MEDIA_AT_CONFIG: u8 = 1;
+/// Streaming a `UNIT` payload through the packetizer.
+const MEDIA_AT_PAYLOAD: u8 = 2;
+/// Reading past a record's remaining bytes by count.
+const MEDIA_AT_SKIP: u8 = 3;
 const MAX_RX_SSRC: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -212,8 +253,28 @@ impl RxSsrcState {
 /// on a standard link can exceed this.
 const RX_MAX_PAYLOAD: usize = 1472 - RTP_HEADER_SIZE;
 
-/// Receive scratch: NetProto frame header + datagram source prefix + packet.
-const RX_BUF_SIZE: usize = NET_FRAME_HDR + DG_V4_PREFIX + RTP_HEADER_SIZE + RX_MAX_PAYLOAD;
+/// The largest frame `net_in` accepts: NetProto frame header + datagram
+/// source prefix + packet — the 1483 bytes a transport writes for one
+/// Ethernet MTU of UDP payload. `net_in`'s `accepts_record`.
+const RX_FRAME_MAX: usize = NET_FRAME_HDR + DG_V4_PREFIX + RTP_HEADER_SIZE + RX_MAX_PAYLOAD;
+
+/// The largest receive record on `packets`: the metadata prefix (with a MID)
+/// and the largest payload.
+const RX_RECORD_MAX: usize = RTP_RX_META_MID_LEN + RX_MAX_PAYLOAD;
+
+/// Receive buffer. A frame is read into it, and the record it yields is laid
+/// out in place over the packet, so the same bytes hold a record the
+/// `packets` channel refused until it is re-offered. Holds either.
+const RX_BUF_SIZE: usize = if RX_FRAME_MAX > RX_RECORD_MAX {
+    RX_FRAME_MAX
+} else {
+    RX_RECORD_MAX
+};
+
+// The framing scratch writes both record kinds whole: a framed receive record,
+// and the largest datagram send — the packet buffer behind its envelope.
+const _: () = assert!(NET_BUF_SIZE >= NET_FRAME_HDR + RX_RECORD_MAX);
+const _: () = assert!(NET_OUT_MAX_RECORD >= NET_FRAME_HDR + DG_V4_PREFIX + PKT_BUF_SIZE);
 
 // ============================================================================
 // Control Channel Protocol (8-byte messages, little-endian)
@@ -306,7 +367,10 @@ struct RtpState {
     srtp_salt: [u8; 12],
     srtp_key_set: u8,
     srtp_salt_set: u8,
-    srtp_auth_key: [u8; 20],
+    /// The AES-CM/SHA1-80 auth key with its HMAC pads already compressed:
+    /// built once where the key is installed, so a packet costs its own
+    /// SHA-1 blocks and not the key's. The key bytes are not kept.
+    srtp_auth: fluxor_sdk::crypto::hmac_sha1::HmacSha1Key,
     srtp_cm_salt: [u8; 14],
     srtp_auth_set: u8,
     srtp_cm_salt_set: u8,
@@ -348,14 +412,28 @@ struct RtpState {
     pending_type: u8,
     // Buffers
     ctrl_buf: [u8; CTRL_MSG_SIZE],
-    /// The packet payload `send_rtp_packet` sends.
-    acc_buf: [u8; TX_MTU],
+    /// The packet `send_rtp_packet` sends: header, then the payload the
+    /// packetizer wrote at `RTP_HEADER_SIZE`, then the tag or TURN envelope.
     pkt_buf: [u8; PKT_BUF_SIZE],
+    /// One inbound frame, then the receive record built over it in place —
+    /// and that record while `pending_out` parks it on backpressure.
     rx_buf: [u8; RX_BUF_SIZE],
-    out_buf: [u8; RTP_RX_META_MID_LEN + RX_MAX_PAYLOAD],
     net_buf: [u8; NET_BUF_SIZE],
-    media_carry: [u8; MEDIA_CARRY],
-    media_carry_len: u16,
+    /// The fixed header of the media record being read: `media_hdr_len`
+    /// bytes so far, gathered across steps when the channel holds fewer.
+    media_hdr: [u8; enc::UNIT_HEADER],
+    media_hdr_len: u8,
+    /// That header as the contract decodes it (`enc::parse_header`), once
+    /// whole: what the record's body is read under.
+    media_head: enc::Header,
+    /// `MEDIA_AT_*`: which part of the record is being read.
+    media_at: u8,
+    /// Bytes of the current record's body still in the channel.
+    media_left: u32,
+    /// Configuration bytes of the current `STREAM` gathered in `media_piece`.
+    media_cfg_len: u16,
+    /// One piece of a `UNIT` payload, or a whole `STREAM` configuration.
+    media_piece: [u8; MEDIA_PIECE],
     tx_sequence: enc::Sequence,
     packetizer: rtp_payload::Packetizer,
 }
@@ -422,17 +500,30 @@ impl RtpState {
         let mut master_salt = [0u8; 14];
         master_key.copy_from_slice(&self.dtls_srtp_cm_export[key_off..key_off + 16]);
         master_salt.copy_from_slice(&self.dtls_srtp_cm_export[salt_off..salt_off + 14]);
+        let mut auth_key = [0u8; 20];
         srtp_core::derive_aes_cm_session_keys(
             &master_key,
             &master_salt,
             &mut self.srtp_key,
-            &mut self.srtp_auth_key,
+            &mut auth_key,
             &mut self.srtp_cm_salt,
         );
+        self.install_srtp_auth_key(&mut auth_key);
         self.srtp_key_set = 1;
-        self.srtp_auth_set = 1;
         self.srtp_cm_salt_set = 1;
         self.srtp_profile = 1;
+    }
+
+    /// Install the AES-CM/SHA1-80 session auth key: prepare its HMAC state
+    /// once, for every packet after. The caller's copy of the key is wiped
+    /// once prepared: only the prepared states remain.
+    fn install_srtp_auth_key(&mut self, key: &mut [u8; 20]) {
+        // The key it replaces is wiped first: its states are as good as
+        // that key, and an assignment drops them unwiped.
+        self.srtp_auth.wipe();
+        self.srtp_auth = fluxor_sdk::crypto::hmac_sha1::HmacSha1Key::new(key);
+        fluxor_sdk::crypto::zeroize::zeroize(key);
+        self.srtp_auth_set = 1;
     }
 
     fn init(&mut self, syscalls: *const SyscallTable) {
@@ -471,7 +562,8 @@ impl RtpState {
         self.srtp_salt = [0; 12];
         self.srtp_key_set = 0;
         self.srtp_salt_set = 0;
-        self.srtp_auth_key = [0; 20];
+        // No key yet: the states are zero, not those of some placeholder key.
+        self.srtp_auth.wipe();
         self.srtp_cm_salt = [0; 14];
         self.srtp_auth_set = 0;
         self.srtp_cm_salt_set = 0;
@@ -501,7 +593,13 @@ impl RtpState {
         self.pending_out = 0;
         self.pending_offset = 0;
         self.pending_type = REC_RTP_RX_META;
-        self.media_carry_len = 0;
+        self.media_hdr = [0; enc::UNIT_HEADER];
+        self.media_hdr_len = 0;
+        self.media_head = enc::Header::End;
+        self.media_at = MEDIA_AT_HEADER;
+        self.media_left = 0;
+        self.media_cfg_len = 0;
+        self.media_piece = [0; MEDIA_PIECE];
         self.tx_sequence = enc::Sequence::new();
         self.packetizer = rtp_payload::Packetizer::new();
         self.tx_marker = 0;
@@ -611,7 +709,11 @@ mod params_def {
 
         10, srtp_auth_key, u8, 0
             => |s, d, len| {
-                if len == 20 { core::ptr::copy_nonoverlapping(d, s.srtp_auth_key.as_mut_ptr(), 20); s.srtp_auth_set = 1; }
+                if len == 20 {
+                    let mut key = [0u8; 20];
+                    core::ptr::copy_nonoverlapping(d, key.as_mut_ptr(), 20);
+                    s.install_srtp_auth_key(&mut key);
+                }
             };
 
         11, srtp_cm_salt, u8, 0
@@ -703,7 +805,7 @@ mod params_def {
 
 fluxor_rt::module_facts! {
     state: RtpState,
-    records: [in 0 NET_IN_ACCEPTS_RECORD = NET_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = 1603],
+    records: [in 0 NET_IN_ACCEPTS_RECORD = RX_FRAME_MAX, out 0 NET_OUT_MAX_RECORD = 1603],
 }
 
 /// # Safety
@@ -977,8 +1079,15 @@ unsafe fn step_bind_wait(s: &mut RtpState) -> StepReturn {
         return StepReturn::Continue;
     }
 
-    let buf = s.net_buf.as_mut_ptr();
-    let (msg_type, payload_len) = net_read_frame(sys, s.net_in_chan, buf, NET_BUF_SIZE);
+    // `rx_buf` is free until `Running`, and it is the buffer sized to what
+    // `net_in` accepts. Whole-frame, so a frame too large for it leaves no
+    // tail to misparse as the next.
+    let buf = s.rx_buf.as_mut_ptr();
+    let (msg_type, payload_len, declared_len) =
+        net_read_frame_sized(sys, s.net_in_chan, buf, RX_FRAME_MAX);
+    if declared_len > payload_len {
+        return StepReturn::Continue;
+    }
 
     let mine = dev_requester_tag(sys);
     if msg_type == DG_MSG_ERROR {
@@ -1077,21 +1186,58 @@ unsafe fn step_running(s: &mut RtpState) -> StepReturn {
 // TX: encoded-media records in, RTP packets out
 // ============================================================================
 
-/// A parsed media record, reduced to values and carry offsets so the carry
-/// can be released before the packets go out.
-enum MediaRecord {
-    Stream {
-        codec: u8,
-        packing: u8,
-        clock_rate: u32,
-        config: (usize, usize),
-    },
-    Unit {
-        flags: u8,
-        pts: i64,
-        payload: (usize, usize),
-    },
-    End,
+// The media input is read straight from the channel, record by record: the
+// fixed header into `media_hdr`, then the body by count. A `UNIT` payload goes
+// to the packetizer piece by piece as it is read — the packetizer carries
+// everything that spans a piece boundary (a length prefix, start-code zeros,
+// one MTU of pending payload) — so no record is ever held whole, and only a
+// `STREAM` configuration is gathered before use.
+//
+// Decoding and validation are the contract's own, the piecewise reading it
+// describes: the completed header goes through `enc::parse_header` with the
+// port's record bound, which refuses an unknown kind, bad flags and a
+// declared length past the bound with the faults parsing the whole record
+// would give, and `Sequence::admit_header` applies the record-order rules
+// from the header alone. A unit is admitted at its header, a stream once its
+// configuration is whole and `stream_is_valid` has passed it — the order
+// `parse` checks them in. Recovery is the contract's too: a refused record
+// is skipped by `enc::record_len` and the sequence discards to the next
+// `STREAM` (`Sequence::resync` / `is_discarding`). The one judgement the
+// contract leaves the reader is how long a skip it accepts: none past the
+// port's bound, where the reader looks for a header at the next byte.
+
+/// The fixed header bytes of a record whose kind byte is `kind`, once the
+/// kind byte is in (`have > 0`); one byte before. An unknown kind is complete
+/// at its kind byte, and `enc::parse_header` refuses it.
+fn media_header_len(kind: u8, have: usize) -> usize {
+    if have == 0 {
+        return 1;
+    }
+    match kind {
+        enc::KIND_STREAM => enc::STREAM_HEADER,
+        enc::KIND_UNIT => enc::UNIT_HEADER,
+        _ => enc::END_LEN,
+    }
+}
+
+/// The largest record the media input trusts a length for: the port's
+/// bound, a `UNIT` of the largest fragment (`max_payload`). A header
+/// declaring more cannot be a record's: trusting it would skip that far, up
+/// to 4 GiB of later records.
+const MEDIA_RECORD_MAX: usize = enc::UNIT_HEADER + MEDIA_FRAGMENT_MAX;
+
+/// The body bytes to skip past the whole header in `media_hdr`, by the
+/// contract's `record_len` (RECOVERY), whether or not the record is one this
+/// reader admits. 0 where no length can be read (an unknown kind) or where
+/// the skip is one this reader refuses as too long: past the port's bound,
+/// which no record of this port can be. Either way the boundary is lost, and
+/// the reader looks for a header at the next byte.
+fn media_skippable(s: &RtpState) -> u32 {
+    let have = (s.media_hdr_len as usize).min(enc::UNIT_HEADER);
+    match enc::record_len(&s.media_hdr[..have]) {
+        Some(len) if len <= MEDIA_RECORD_MAX as u64 => (len as usize - have) as u32,
+        _ => 0,
+    }
 }
 
 unsafe fn step_tx(s: &mut RtpState) {
@@ -1099,135 +1245,237 @@ unsafe fn step_tx(s: &mut RtpState) {
     if s.media_chan < 0 {
         return;
     }
-    let len = s.media_carry_len as usize;
-    if len < MEDIA_CARRY {
-        let n = (sys.channel_read)(
-            s.media_chan,
-            s.media_carry.as_mut_ptr().add(len),
-            MEDIA_CARRY - len,
-        );
-        if n > 0 {
-            s.media_carry_len += n as u16;
-        }
-    }
-    let mut budget = TX_RECORD_BUDGET;
-    while budget > 0 {
-        budget -= 1;
-        let carried = s.media_carry_len as usize;
-        let parsed = match enc::parse(&s.media_carry[..carried], MEDIA_CARRY) {
-            enc::Parse::NeedMore => return,
-            enc::Parse::Fault(_) => None,
-            enc::Parse::Record { record, consumed } => {
-                if s.tx_sequence.admit(&record).is_err() {
-                    None
-                } else {
-                    let start =
-                        |part: &[u8]| part.as_ptr() as usize - s.media_carry.as_ptr() as usize;
-                    Some((
-                        match record {
-                            enc::Record::Stream(st) => {
-                                let at = start(st.config);
-                                MediaRecord::Stream {
-                                    codec: st.codec,
-                                    packing: st.packing,
-                                    clock_rate: st.clock_rate,
-                                    config: (at, at + st.config.len()),
-                                }
-                            }
-                            enc::Record::Unit(u) => {
-                                let at = start(u.payload);
-                                MediaRecord::Unit {
-                                    flags: u.flags,
-                                    pts: u.pts,
-                                    payload: (at, at + u.payload.len()),
-                                }
-                            }
-                            enc::Record::End => MediaRecord::End,
-                        },
-                        consumed,
-                    ))
+    let mut records = TX_RECORD_BUDGET;
+    let mut reads = TX_READ_BUDGET;
+    while records > 0 && reads > 0 {
+        reads -= 1;
+        let done = if s.media_at == MEDIA_AT_HEADER {
+            let have = (s.media_hdr_len as usize).min(enc::UNIT_HEADER);
+            let need = media_header_len(s.media_hdr[0], have);
+            let n = (sys.channel_read)(
+                s.media_chan,
+                s.media_hdr.as_mut_ptr().add(have),
+                need - have,
+            );
+            if n <= 0 {
+                return;
+            }
+            let have = have + (n as usize).min(need - have);
+            s.media_hdr_len = have as u8;
+            if have < media_header_len(s.media_hdr[0], have) {
+                continue;
+            }
+            media_header(s)
+        } else {
+            let left = s.media_left as usize;
+            let at = if s.media_at == MEDIA_AT_CONFIG {
+                (s.media_cfg_len as usize).min(MEDIA_PIECE)
+            } else {
+                0
+            };
+            let want = left.min(MEDIA_PIECE - at);
+            if want == 0 {
+                return;
+            }
+            let n = (sys.channel_read)(s.media_chan, s.media_piece.as_mut_ptr().add(at), want);
+            if n <= 0 {
+                return;
+            }
+            let n = (n as usize).min(want);
+            s.media_left -= n as u32;
+            match s.media_at {
+                MEDIA_AT_CONFIG => {
+                    s.media_cfg_len = (at + n) as u16;
+                    if s.media_left == 0 {
+                        media_stream(s);
+                    }
+                    s.media_left == 0
                 }
+                MEDIA_AT_PAYLOAD => media_unit_piece(s, n),
+                _ => media_skip(s, s.media_left),
             }
         };
-        let Some((record, consumed)) = parsed else {
-            // The record boundary is lost, or the producer broke the record
-            // order. Nothing after it can be trusted until a new STREAM.
-            s.tx_faults = s.tx_faults.wrapping_add(1);
-            s.media_carry_len = 0;
-            s.tx_sequence = enc::Sequence::new();
-            s.tx_stream_ok = 0;
-            s.tx_in_unit = 0;
-            dev_log(sys, 2, b"[rtp] media stream fault".as_ptr(), 24);
-            return;
-        };
-        match record {
-            MediaRecord::Stream {
-                codec,
-                packing,
-                clock_rate,
-                config,
-            } => {
-                let ok = codec == s.codec
-                    && rtp_payload::rtp_clock(codec) == Some(clock_rate)
-                    && s.packetizer.stream(
-                        codec,
-                        packing,
-                        &s.media_carry[config.0..config.1],
-                        TX_MTU,
-                    );
-                s.tx_stream_ok = u8::from(ok);
-                s.tx_in_unit = 0;
-                if !ok {
-                    s.tx_refused_streams = s.tx_refused_streams.wrapping_add(1);
-                    let m = b"[rtp] media stream refused: not the negotiated codec and clock";
-                    dev_log(sys, 2, m.as_ptr(), m.len());
-                }
-            }
-            MediaRecord::Unit {
-                flags,
-                pts,
-                payload,
-            } => {
-                if s.tx_stream_ok != 0 {
-                    send_unit_fragment(s, flags, pts, payload);
-                }
-            }
-            MediaRecord::End => {
-                s.tx_stream_ok = 0;
-                s.tx_in_unit = 0;
-            }
+        if done {
+            records -= 1;
         }
-        let remaining = s.media_carry_len as usize - consumed;
-        s.media_carry.copy_within(consumed..consumed + remaining, 0);
-        s.media_carry_len = remaining as u16;
     }
 }
 
-/// Packetize one `UNIT` fragment held at `payload` in the carry and send every
-/// packet it completes. The unit's RTP timestamp is its `pts`: the stream
-/// contract puts it in ticks at the stream clock, and the stream was admitted
-/// only if that clock is the payload format's.
-unsafe fn send_unit_fragment(s: &mut RtpState, flags: u8, pts: i64, payload: (usize, usize)) {
-    if s.tx_in_unit == 0 {
-        s.packetizer.begin_unit(flags);
-        s.timestamp = pts as u32;
+/// The record is spent: read the next one's header.
+fn media_next_record(s: &mut RtpState) {
+    s.media_at = MEDIA_AT_HEADER;
+    s.media_hdr_len = 0;
+    s.media_left = 0;
+}
+
+/// Read past `left` more bytes of the current record. `true` when none are
+/// left, and the record is done.
+fn media_skip(s: &mut RtpState, left: u32) -> bool {
+    if left == 0 {
+        media_next_record(s);
+        return true;
     }
-    let last = flags & enc::FLAG_CONTINUES == 0;
+    s.media_at = MEDIA_AT_SKIP;
+    s.media_left = left;
+    false
+}
+
+/// The producer broke the record stream: count it, forget the stream, and
+/// skip the `left` body bytes the faulting record declared. The sequence then
+/// discards to the next `STREAM` (`Sequence::resync`, the contract's
+/// RECOVERY): later records are skipped by `record_len`, uncounted, until one
+/// arrives. Where the boundary is lost (`left` 0 from `media_skippable`) the
+/// reader drops the header and looks for one at the next byte.
+unsafe fn media_fault(s: &mut RtpState, left: u32) -> bool {
+    let sys = &*s.syscalls;
+    s.tx_faults = s.tx_faults.wrapping_add(1);
+    s.tx_sequence.resync();
+    s.tx_stream_ok = 0;
+    s.tx_in_unit = 0;
+    dev_log(sys, 2, b"[rtp] media stream fault".as_ptr(), 24);
+    media_skip(s, left)
+}
+
+/// A record header is complete in `media_hdr`: decode, validate and admit
+/// it, and set up reading its body. `true` when the record is already done.
+unsafe fn media_header(s: &mut RtpState) -> bool {
+    let have = (s.media_hdr_len as usize).min(enc::UNIT_HEADER);
+    let discarding = s.tx_sequence.is_discarding();
+    let head = match enc::parse_header(&s.media_hdr[..have], MEDIA_RECORD_MAX) {
+        enc::HeaderParse::Header(head) => head,
+        // Refused: skipped by `record_len` where its boundary is intact,
+        // counted unless the sequence is already discarding.
+        _ if discarding => return media_skip(s, media_skippable(s)),
+        _ => return media_fault(s, media_skippable(s)),
+    };
+    s.media_head = head;
+    let body = head.body_len();
+    // While discarding only a `STREAM` the module can take opens a new
+    // stream (`admit_header` admits it); every other record is skipped by
+    // its length, uncounted.
+    if discarding
+        && (!matches!(head, enc::Header::Stream { .. }) || body as usize > MEDIA_CONFIG_MAX)
+    {
+        return media_skip(s, body);
+    }
+    match head {
+        enc::Header::End => {
+            if s.tx_sequence.admit_header(&head).is_err() {
+                return media_fault(s, 0);
+            }
+            s.tx_stream_ok = 0;
+            s.tx_in_unit = 0;
+            media_next_record(s);
+            true
+        }
+        enc::Header::Stream { config_len, .. } => {
+            if config_len as usize > MEDIA_CONFIG_MAX {
+                return media_fault(s, config_len);
+            }
+            s.media_cfg_len = 0;
+            if config_len == 0 {
+                media_stream(s);
+                return true;
+            }
+            s.media_at = MEDIA_AT_CONFIG;
+            s.media_left = config_len;
+            false
+        }
+        enc::Header::Unit { flags, pts, .. } => {
+            if s.tx_sequence.admit_header(&head).is_err() {
+                return media_fault(s, body);
+            }
+            if s.tx_stream_ok == 0 {
+                return media_skip(s, body);
+            }
+            if s.tx_in_unit == 0 {
+                s.packetizer.begin_unit(flags);
+                // The unit's RTP timestamp is its `pts`: the stream contract
+                // puts it in ticks at the stream clock, and the stream was
+                // admitted only if that clock is the payload format's.
+                s.timestamp = pts as u32;
+            }
+            s.media_at = MEDIA_AT_PAYLOAD;
+            s.media_left = body;
+            if body == 0 {
+                return media_unit_piece(s, 0);
+            }
+            false
+        }
+    }
+}
+
+/// A `STREAM` record is whole: its header in `media_head`, its configuration
+/// in `media_piece`. Validate and admit it, and configure the packetizer.
+unsafe fn media_stream(s: &mut RtpState) {
+    let sys = &*s.syscalls;
+    let n = (s.media_cfg_len as usize).min(MEDIA_PIECE);
+    let head = s.media_head;
+    let enc::Header::Stream {
+        codec,
+        packing,
+        channels,
+        clock_rate,
+        ..
+    } = head
+    else {
+        return;
+    };
+    media_next_record(s);
+    let config = &s.media_piece[..n];
+    let admitted = enc::stream_is_valid(codec, packing, channels, clock_rate, config)
+        && s.tx_sequence.admit_header(&head).is_ok();
+    if !admitted {
+        media_fault(s, 0);
+        return;
+    }
+    let ok = codec == s.codec
+        && rtp_payload::rtp_clock(codec) == Some(clock_rate)
+        && s.packetizer
+            .stream(codec, packing, &s.media_piece[..n], TX_MTU);
+    s.tx_stream_ok = u8::from(ok);
+    s.tx_in_unit = 0;
+    if !ok {
+        s.tx_refused_streams = s.tx_refused_streams.wrapping_add(1);
+        let m = b"[rtp] media stream refused: not the negotiated codec and clock";
+        dev_log(sys, 2, m.as_ptr(), m.len());
+    }
+}
+
+/// Packetize the `n` payload bytes just read into `media_piece` and send every
+/// packet they complete. The fragment's last piece is the unit's last only
+/// when the fragment does not set `CONTINUES`. `true` when the fragment is
+/// done.
+unsafe fn media_unit_piece(s: &mut RtpState, n: usize) -> bool {
+    let n = n.min(MEDIA_PIECE);
+    let fragment_done = s.media_left == 0;
+    let continues = match s.media_head {
+        enc::Header::Unit { flags, .. } => flags & enc::FLAG_CONTINUES != 0,
+        _ => false,
+    };
+    let last = fragment_done && !continues;
     let mut used = 0usize;
+    // Each payload is written where it is sent from: after the header in
+    // `pkt_buf`, which `send_rtp_packet` completes around it.
     while let Some(packet) = s.packetizer.next(
-        &s.media_carry[payload.0..payload.1],
+        &s.media_piece[..n],
         &mut used,
         last,
-        &mut s.acc_buf,
+        &mut s.pkt_buf[RTP_HEADER_SIZE..RTP_HEADER_SIZE + TX_MTU],
     ) {
         s.tx_marker = u8::from(packet.marker);
         send_rtp_packet(s, packet.len);
     }
     s.tx_marker = 0;
+    if !fragment_done {
+        return false;
+    }
     s.tx_in_unit = u8::from(!last);
     if last && s.packetizer.dropped_oversize() {
         s.tx_oversize_units = s.tx_oversize_units.wrapping_add(1);
     }
+    media_next_record(s);
+    true
 }
 
 // ============================================================================
@@ -1253,7 +1501,7 @@ unsafe fn step_rx(s: &mut RtpState) {
             sys,
             out_chan,
             s.pending_type,
-            s.out_buf.as_ptr(),
+            s.rx_buf.as_ptr(),
             s.pending_out as usize,
             s.net_buf.as_mut_ptr(),
             NET_BUF_SIZE,
@@ -1352,7 +1600,7 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
     // would be misparsed: one oversized datagram costing the whole stream
     // rather than itself.
     let (msg_type, payload_len, declared_len) =
-        net_read_frame_sized(sys, s.net_in_chan, buf, RX_BUF_SIZE);
+        net_read_frame_sized(sys, s.net_in_chan, buf, RX_FRAME_MAX);
     if declared_len > payload_len {
         // Loud, not silent: a truncated packet is a lost audio frame, and a
         // receiver that drops media quietly turns a peer misconfiguration into
@@ -1450,9 +1698,9 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
             .unwrap_or(h.seq as u64);
         let roc = srtp_core::estimate_roc(prior, h.seq) as u32;
         let index = srtp_core::packet_index(roc, h.seq);
-        let Some(plain_len) = srtp_core::unprotect_aes_cm_sha1_80(
+        let Some(plain_len) = srtp_core::unprotect_aes_cm_sha1_80_keyed(
             &s.srtp_key,
-            &s.srtp_auth_key,
+            &s.srtp_auth,
             &s.srtp_cm_salt,
             h.ssrc,
             index,
@@ -1519,8 +1767,8 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
 
     // Extract payload
     let payload_len = payload_end - header_len;
-    // Bound by what we ACCEPT, not by what we transmit. `out_buf` is
-    // `RX_MAX_PAYLOAD`, and the buffer sizing above already makes this
+    // Bound by what we ACCEPT, not by what we transmit. A record holds at
+    // most `RX_MAX_PAYLOAD`, and the frame bound above already makes this
     // unreachable for an unfragmented datagram — it stays as the bound that
     // makes the copy provably in-range rather than as live clamping.
     let copy_len = if payload_len > RX_MAX_PAYLOAD {
@@ -1548,35 +1796,40 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
         marker: h.marker,
         codec: s.codec,
     };
+    // The prefix is built aside first: `mid` points into the packet header
+    // that the record is about to overwrite.
+    let mut prefix = [0u8; RTP_RX_META_MID_LEN];
     let (record_type, prefix_len) = if mid.is_empty() {
-        (REC_RTP_RX_META, put_rtp_rx_meta(&mut s.out_buf, meta))
+        (REC_RTP_RX_META, put_rtp_rx_meta(&mut prefix, meta))
     } else {
         (
             REC_RTP_RX_META_MID,
-            put_rtp_rx_meta_mid(&mut s.out_buf, meta, mid),
+            put_rtp_rx_meta_mid(&mut prefix, meta, mid),
         )
     };
     let Some(prefix_len) = prefix_len else {
         return true;
     };
-    __aeabi_memcpy(
-        s.out_buf.as_mut_ptr().add(prefix_len),
-        pkt.add(header_len),
-        copy_len,
-    );
+    // The record is laid out in place, over the packet it came from: the
+    // payload slides to follow the prefix (either way — the prefix may be
+    // shorter or longer than the RTP header), then the prefix goes in front.
+    // `RX_BUF_SIZE` holds `RX_RECORD_MAX`, and the record is at most that.
+    __aeabi_memmove(pkt.add(prefix_len), pkt.add(header_len), copy_len);
+    __aeabi_memcpy(pkt, prefix.as_ptr(), prefix_len);
     let rec_len = prefix_len + copy_len;
     let wrote = net_write_frame(
         sys,
         out_chan,
         record_type,
-        s.out_buf.as_ptr(),
+        s.rx_buf.as_ptr(),
         rec_len,
         s.net_buf.as_mut_ptr(),
         NET_BUF_SIZE,
     );
     if wrote == 0 {
-        // Refused whole: park the payload; the retry above re-offers it.
-        // Reading further frames this step would overwrite `out_buf`.
+        // Refused whole: park the record where it is; the retry above
+        // re-offers it. Reading further frames would overwrite it in `rx_buf`,
+        // so nothing more is read until it goes.
         s.pending_out = rec_len as u16;
         s.pending_type = record_type;
         return false;
@@ -1622,8 +1875,9 @@ unsafe fn close_connection(s: &mut RtpState) {
 // RTP Packet Construction and Send
 // ============================================================================
 
-/// Send `acc_buf[..payload_len]` as one RTP packet at the current timestamp,
-/// with the marker in `tx_marker`.
+/// Send the payload the packetizer left at `pkt_buf[RTP_HEADER_SIZE..]`,
+/// `payload_len` bytes, as one RTP packet at the current timestamp, with the
+/// marker in `tx_marker`.
 unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
     let sys = &*s.syscalls;
     if payload_len == 0 || payload_len > TX_MTU {
@@ -1651,9 +1905,6 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
     *pkt.add(10) = ((s.ssrc >> 8) & 0xFF) as u8;
     *pkt.add(11) = (s.ssrc & 0xFF) as u8;
 
-    // Copy payload after header
-    __aeabi_memcpy(pkt.add(RTP_HEADER_SIZE), s.acc_buf.as_ptr(), payload_len);
-
     // Send packet via CMD_DG_SEND_TO:
     //   [0x21][len_lo][len_hi][ep_id:1][af:1=4][dst_addr:4 BE][dst_port:2 LE][rtp_packet...]
     let plain_len = RTP_HEADER_SIZE + payload_len;
@@ -1662,17 +1913,23 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
         && s.srtp_auth_set != 0
         && s.srtp_cm_salt_set != 0
     {
-        srtp_core::protect_aes_cm_sha1_80(
-            &s.srtp_key,
-            &s.srtp_auth_key,
-            &s.srtp_cm_salt,
-            s.ssrc,
-            s.seq_num as u64,
-            core::slice::from_raw_parts_mut(pkt, PKT_BUF_SIZE),
-            RTP_HEADER_SIZE,
-            plain_len,
-        )
-        .unwrap_or(0)
+        // The packet and the tag's room behind it; `PKT_BUF_SIZE` holds a
+        // `TX_MTU` payload's.
+        let protected = plain_len + srtp_core::SRTP_AES_CM_TAG_LEN;
+        if protected <= PKT_BUF_SIZE {
+            srtp_core::protect_aes_cm_sha1_80_keyed(
+                &s.srtp_key,
+                &s.srtp_auth,
+                &s.srtp_cm_salt,
+                s.ssrc,
+                s.seq_num as u64,
+                core::slice::from_raw_parts_mut(pkt, protected),
+                RTP_HEADER_SIZE,
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        }
     } else if s.srtp_profile == 0 && s.srtp_key_set != 0 && s.srtp_salt_set != 0 {
         srtp_core::protect_aes128_gcm(
             &s.srtp_key,

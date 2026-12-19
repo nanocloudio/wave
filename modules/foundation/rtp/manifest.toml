@@ -14,11 +14,14 @@ hardware_targets = ["rp2350", "bcm2712", "linux"]
 # transmission itself, this must be revisited before it is `agnostic` again.
 timer_class = "agnostic"
 
+# The largest frame the receive path reads (`RX_FRAME_MAX`): an IPv4
+# `MSG_DG_RX_FROM` of one Ethernet MTU of UDP payload, the 1483 bytes the
+# transports write. A larger frame is drained and counted, never read in part.
 [[ports]]
 name = "net_in"
 direction = "input"
 content_type = "NetProto"
-accepts_record = 2048
+accepts_record = 1483
 
 # Media to send (in[1] or in[2] — one, never both: one instance is one RTP
 # stream). The fluxor encoded-media record stream; its STREAM record must name
