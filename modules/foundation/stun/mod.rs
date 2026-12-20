@@ -37,7 +37,9 @@ use core::ffi::c_void;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
-use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
+use fluxor_rt::datagram_endpoint::{
+    dg_recv, net_in_readable, BindPhase, DatagramEndpoint, DgEvent,
+};
 use fluxor_rt::*;
 
 // The message mechanics, included FLAT rather than mounted as a submodule, so
@@ -178,7 +180,12 @@ fluxor_rt::module_facts! { state: StunState }
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
-        (*(state as *mut StunState)).draining = 1;
+        let s = &mut *(state as *mut StunState);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
         0
     }
 }
@@ -674,6 +681,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(-1);
         }
         if !ensure_bound(s) {
+            arm_wake(s);
             return StepReturn::Continue;
         }
         pump(s);
@@ -686,6 +694,47 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.draining == 1 && s.reply_owed == 0 && s.res_owed == 0 {
             return StepReturn::Done;
         }
+        arm_wake(s);
         StepReturn::Continue
     }
+}
+
+/// The longest one armed wait runs; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Arm what the next step waits on.
+///
+/// A step reads one datagram, so one still unread wakes the module for the
+/// next, unless an owed reply holds the server half back (the reply's channel
+/// wakes it when it drains). Otherwise it sleeps to its deadline: the end of
+/// a bind back-off while unbound, and the client transaction's next
+/// retransmission or give-up once bound. A transmission the channel refused
+/// is offered again when the channel drains.
+unsafe fn arm_wake(s: &StunState) {
+    let sys = &*s.syscalls;
+    let bound = s.ep.is_ready();
+    let reads = !bound || s.reply_owed == 0 || client_armed(s);
+    if reads && s.net_in >= 0 && {
+        let poll = (sys.channel_poll)(s.net_in, POLL_IN);
+        poll > 0 && (poll as u32) & POLL_IN != 0
+    } {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let due = if !bound {
+        if s.ep.phase != BindPhase::Backoff {
+            return;
+        }
+        let left_us = s.ep.backoff_until_micros.saturating_sub(dev_micros(sys));
+        now.saturating_add(left_us / 1000 + 1)
+    } else if s.txn_active != 0 && s.txn.done == 0 && s.res_owed == 0 && s.txn.due_ms > now {
+        s.txn.due_ms
+    } else {
+        return;
+    };
+    dev_wake_in(
+        sys,
+        (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
+    );
 }

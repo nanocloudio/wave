@@ -22,7 +22,9 @@ use core::ffi::c_void;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
-use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
+use fluxor_rt::datagram_endpoint::{
+    dg_recv, net_in_readable, BindPhase, DatagramEndpoint, DgEvent,
+};
 use fluxor_rt::*;
 
 // Tested logic cores, mounted by `#[path]` so the module and host tests compile
@@ -739,6 +741,66 @@ unsafe fn step_sip(s: &mut SipModState) {
     }
 }
 
+/// Whether `chan` holds bytes to read.
+unsafe fn readable(sys: &SyscallTable, chan: i32) -> bool {
+    if chan < 0 {
+        return false;
+    }
+    let poll = (sys.channel_poll)(chan, POLL_IN);
+    poll > 0 && (poll as u32) & POLL_IN != 0
+}
+
+/// The longest one armed wait runs; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Arm what the next step waits on.
+///
+/// A step acts on at most one command, one trigger or one datagram, so input
+/// still unread wakes the module for the next. Otherwise it sleeps to the
+/// earliest deadline it holds: the end of a bind back-off, the T1 timer of a
+/// transaction in flight, and the state beat while telemetry is collected.
+/// Writes a full channel refused wake it when the channel drains.
+unsafe fn arm_wake(s: &SipModState) {
+    let sys = &*s.syscalls;
+    let more = if s.sip_ep.is_ready() {
+        (s.command_in >= 0 && s.event_owed == 0 && readable(sys, s.command_in))
+            || readable(sys, s.call_ctrl_in)
+            || readable(sys, s.sip_net_in)
+    } else {
+        readable(sys, s.sip_net_in)
+    };
+    if more {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let mut due = u64::MAX;
+    if dev_telemetry_enabled(sys) {
+        due = due.min(s.dbg_last_ms.wrapping_add(1000));
+    }
+    if s.sip_ep.phase == BindPhase::Backoff {
+        let left_us = s
+            .sip_ep
+            .backoff_until_micros
+            .saturating_sub(dev_micros(sys));
+        due = due.min(now.saturating_add(left_us / 1000 + 1));
+    }
+    if s.sip_ep.is_ready()
+        && matches!(
+            s.fsm.state(),
+            SipState::Inviting | SipState::WaitAck | SipState::ByeSent
+        )
+    {
+        due = due.min(s.last_retransmit_ms.wrapping_add(T1_MS));
+    }
+    if due != u64::MAX {
+        dev_wake_in(
+            sys,
+            (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Media control — drive the rtp transmitter and the jitter adapter over
 // the shared control records (fanned by the graph).
@@ -945,6 +1007,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             flush_rtp_ctrl(s);
             // And the one event the last transition owes.
             flush_event(s);
+            arm_wake(s);
         }
         StepReturn::Continue
     }

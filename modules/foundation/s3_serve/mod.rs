@@ -576,17 +576,45 @@ struct State {
     tlm_errors: u64,
     tlm_aborts: u64,
     tlm_refused: u64,
+    /// Steps taken: what tells a chunk the provider refused in this step
+    /// from one it refused in an earlier one (`Exchange::refused_at`).
     steps: u32,
+    /// When the last telemetry report went out (`dev_millis`).
+    tlm_ms: u32,
+    /// The step left work of its own for the next pass: a page of a walk
+    /// done, or more of the credentials file to read.
+    wake_next: bool,
+    /// The earliest clock deadline (`dev_millis`) the step tested and found
+    /// not yet due; `u64::MAX` when none.
+    wake_ms: u64,
 }
 
-/// Steps between telemetry reports.
-const TLM_PERIOD: u32 = 5000;
+/// Least time between two telemetry reports, on the clock.
+const TLM_PERIOD_MS: u32 = 5000;
 
+/// How soon the trusted clock is asked again while it vouches for nothing.
+const CLOCK_WAIT_MS: u64 = 250;
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Note a clock deadline (`dev_millis`) the step tested and found not yet
+/// due: the step's wake is armed for the earliest one noted.
+fn wake_by(s: &mut State, at_ms: u64) {
+    if at_ms < s.wake_ms {
+        s.wake_ms = at_ms;
+    }
+}
+
+/// Telemetry, once per `TLM_PERIOD_MS` of a module that is stepped. The
+/// counters are cumulative, so a report a quiet module skips loses nothing.
 unsafe fn report(s: &mut State) {
     s.steps = s.steps.wrapping_add(1);
-    if !s.steps.is_multiple_of(TLM_PERIOD) || !dev_telemetry_enabled(&*s.syscalls) {
+    let now = dev_millis(&*s.syscalls) as u32;
+    if now.wrapping_sub(s.tlm_ms) < TLM_PERIOD_MS || !dev_telemetry_enabled(&*s.syscalls) {
         return;
     }
+    s.tlm_ms = now;
     let sys = &*s.syscalls;
     let me = dev_self_index(sys);
     if me < 0 {
@@ -857,6 +885,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: every syscall below goes through the table set in `module_new`.
     unsafe {
+        s.wake_next = false;
+        s.wake_ms = u64::MAX;
+        let boot = s.boot;
         match s.boot {
             Boot::Load => load(s),
             Boot::Verify => verify(s),
@@ -876,9 +907,27 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if worked {
             StepReturn::Burst
         } else {
+            arm_wake(s, s.boot != boot);
             StepReturn::Continue
         }
     }
+}
+
+/// Arm the wake a waiting step leaves. A boot stage passed, or work left
+/// for the next pass, runs the next pass; otherwise the earliest clock the
+/// step tested. Records in, a drained `response_out` and a provider's
+/// completion of a "not yet" wake the module through the kernel.
+unsafe fn arm_wake(s: &mut State, advanced: bool) {
+    let sys = &*s.syscalls;
+    if advanced || s.wake_next {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.wake_ms == u64::MAX {
+        return;
+    }
+    let wait_ms = s.wake_ms.saturating_sub(dev_millis(sys)).min(WAIT_MAX_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1001,6 +1050,7 @@ unsafe fn load(s: &mut State) {
     }
     if n > 0 {
         s.file_len += n as usize;
+        s.wake_next = true;
         return;
     }
     call(
@@ -1084,6 +1134,8 @@ unsafe fn parse_creds(s: &mut State) -> bool {
 /// on any chain that does not verify.
 unsafe fn verify(s: &mut State) {
     let Some(clk) = clock(s) else {
+        let at = now_ms(s).saturating_add(CLOCK_WAIT_MS);
+        wake_by(s, at);
         return;
     };
     for i in 0..s.cred_count {
@@ -1246,6 +1298,8 @@ unsafe fn reclaim(s: &mut State) {
             s.reclaim_cursor[..next_len].copy_from_slice(&next[..next_len]);
             s.reclaim_cursor_len = next_len;
         }
+        // One page per step: the next is asked next pass.
+        s.wake_next = true;
         return;
     }
     s.boot = Boot::Probe;
@@ -3767,10 +3821,14 @@ unsafe fn complete_open(s: &mut State, i: usize) -> bool {
 unsafe fn complete_copy(s: &mut State, i: usize) -> bool {
     // Whitespace keeps the response alive while the copy runs.
     let now = now_ms(s);
-    if now.saturating_sub(s.ex[i].keepalive_ms) >= KEEPALIVE_MS && s.ex[i].resp_credit > 0 {
-        s.ex[i].keepalive_ms = now;
-        stage_body(s, i, b" ", false);
-        return true;
+    if s.ex[i].resp_credit > 0 {
+        if now.saturating_sub(s.ex[i].keepalive_ms) >= KEEPALIVE_MS {
+            s.ex[i].keepalive_ms = now;
+            stage_body(s, i, b" ", false);
+            return true;
+        }
+        let at = s.ex[i].keepalive_ms.saturating_add(KEEPALIVE_MS);
+        wake_by(s, at);
     }
     let w = wk(s, i);
     let k = w.part_at;
@@ -4022,6 +4080,11 @@ unsafe fn sweep(s: &mut State) {
             }
         }
     }
+    // The next look is due only while an upload could expire by it.
+    if s.uploads.iter().any(|u| u.used && !u.busy) {
+        let at = s.sweep_at.saturating_mul(1000);
+        wake_by(s, at);
+    }
     if s.reap_len == 0 {
         return;
     }
@@ -4080,9 +4143,11 @@ unsafe fn sweep(s: &mut State) {
             next_len = p.cursor().len().min(NAME_MAX);
             next[..next_len].copy_from_slice(&p.cursor()[..next_len]);
         }
+        // One page per step: the next is asked next pass.
         if next_len > 0 {
             s.reap_cursor[..next_len].copy_from_slice(&next[..next_len]);
             s.reap_cursor_len = next_len;
+            s.wake_next = true;
             return;
         }
         s.reap_cursor_len = 0;
@@ -4090,6 +4155,7 @@ unsafe fn sweep(s: &mut State) {
             // Walk again from the start: the marker goes once a walk finds
             // nothing left under it.
             s.reap_dirty = false;
+            s.wake_next = true;
             return;
         }
     }
@@ -4106,6 +4172,7 @@ unsafe fn sweep(s: &mut State) {
         }
     }
     pop_reap(s);
+    s.wake_next = s.reap_len != 0;
 }
 
 /// A housekeeping delete's answer: false while it is still to be asked

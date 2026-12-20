@@ -37,7 +37,9 @@ use core::ffi::c_void;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
-use fluxor_rt::datagram_endpoint::{dg_recv, net_in_readable, DatagramEndpoint, DgEvent};
+use fluxor_rt::datagram_endpoint::{
+    dg_recv, net_in_readable, BindPhase, DatagramEndpoint, DgEvent,
+};
 use fluxor_rt::*;
 
 // Where the reports go, named once as `host[:port]` — the same core the
@@ -255,7 +257,12 @@ fluxor_rt::module_facts! { state: RtcpState }
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
-        (*(state as *mut RtcpState)).draining = 1;
+        let s = &mut *(state as *mut RtcpState);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
         0
     }
 }
@@ -783,6 +790,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(-1);
         }
         if !ensure_bound(s) {
+            arm_wake(s);
             return StepReturn::Continue;
         }
         let now = dev_millis(&*s.syscalls);
@@ -790,11 +798,61 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         pump_net(s, now);
         if now >= s.next_report_ms && s.draining == 0 {
             send_report(s, now);
+            // A report that could not be built waits out the interval, as one
+            // the channel refused does.
+            if now >= s.next_report_ms {
+                s.next_report_ms = now.wrapping_add(schedule(s));
+            }
         }
         flush_report(s);
         if s.draining == 1 && s.report_owed == 0 {
             return StepReturn::Done;
         }
+        arm_wake(s);
         StepReturn::Continue
     }
+}
+
+/// Whether `chan` holds bytes to read.
+unsafe fn readable(sys: &SyscallTable, chan: i32) -> bool {
+    if chan < 0 {
+        return false;
+    }
+    let poll = (sys.channel_poll)(chan, POLL_IN);
+    poll > 0 && (poll as u32) & POLL_IN != 0
+}
+
+/// The longest one armed wait runs; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Arm what the next step waits on.
+///
+/// A step reads one datagram and a bounded run of stats records, so input
+/// still unread wakes the module for the next. Otherwise it sleeps to its
+/// one deadline: the end of a bind back-off while unbound, the next report
+/// once bound. A report a full channel refused wakes it when the channel
+/// drains.
+unsafe fn arm_wake(s: &RtcpState) {
+    let sys = &*s.syscalls;
+    let bound = s.ep.is_ready();
+    if readable(sys, s.net_in) || (bound && readable(sys, s.stats_in)) {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let due = if !bound {
+        if s.ep.phase != BindPhase::Backoff {
+            return;
+        }
+        let left_us = s.ep.backoff_until_micros.saturating_sub(dev_micros(sys));
+        now.saturating_add(left_us / 1000 + 1)
+    } else if s.draining == 0 && s.net_out >= 0 && s.peer.is_set() {
+        s.next_report_ms
+    } else {
+        return;
+    };
+    dev_wake_in(
+        sys,
+        (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
+    );
 }

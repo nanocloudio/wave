@@ -282,10 +282,15 @@ struct HttpState {
     /// ALPN (see docs/architecture/http3-ownership.md).
     h3_mode: u8,
 
-    /// Monotonic step counter feeding the tlm cadence.
-    step_count: u32,
+    /// The earliest clock deadline (`dev_millis`) a step tested and found
+    /// not yet due ([`wake_by`]); `u64::MAX` when none. The step's wake is
+    /// armed for it ([`arm_wake`]).
+    wake_ms: u64,
+    /// 1 when a step stopped with work of its own left for the next pass
+    /// ([`wake_next_pass`]).
+    wake_next: u8,
     /// Hot-path counters emitted as `[http] tlm dt=… rx=… tx=… idle=… bp=…`
-    /// every `HTTP_TLM_PERIOD` steps. `rx` counts MSG_DATA payload
+    /// every `HTTP_TLM_PERIOD_MS`. `rx` counts MSG_DATA payload
     /// bytes drained off `net_in_chan`; `tx` counts response bytes
     /// pushed onto `net_out_chan` from the send-file / send-response
     /// paths. `bp` increments when `step_send_file` short-writes.
@@ -312,8 +317,37 @@ struct HttpState {
     h3_client: *mut client::h3::H3Client,
 }
 
-/// Cadence for the `[http] tlm` line.
-const HTTP_TLM_PERIOD: u32 = 5000;
+/// Least time between two `[http] tlm` lines, on the clock. The telemetry
+/// metrics and the `[http] state` line ride the same beat.
+const HTTP_TLM_PERIOD_MS: u32 = 5000;
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const HTTP_WAIT_MAX_MS: u64 = 60_000;
+
+/// Note a clock deadline (`dev_millis`, ms) the step tested and found not
+/// yet due: the step's wake is armed for the earliest one noted.
+#[inline(always)]
+pub(crate) fn wake_by(s: &mut HttpState, at_ms: u64) {
+    if at_ms < s.wake_ms {
+        s.wake_ms = at_ms;
+    }
+}
+
+/// [`wake_by`] for a budget of `budget_ms` running from `start_ms`; a budget
+/// of 0 is off and notes nothing.
+#[inline(always)]
+pub(crate) fn wake_after(s: &mut HttpState, start_ms: u64, budget_ms: u64) {
+    if budget_ms != 0 {
+        wake_by(s, start_ms.saturating_add(budget_ms));
+    }
+}
+
+/// The step stopped with work of its own left that no input, drained output
+/// or provider answer will wake it for: it is stepped again next pass.
+#[inline(always)]
+pub(crate) fn wake_next_pass(s: &mut HttpState) {
+    s.wake_next = 1;
+}
 
 // ── Parameter schema ───────────────────────────────────────────────────────
 //
@@ -1162,547 +1196,618 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(-1);
         }
-
-        s.step_count = s.step_count.wrapping_add(1);
-        let rx_pre = s.tlm.bytes_in;
-        let tx_pre = s.tlm.bytes_out;
-        let bp_pre = s.tlm.bp_steps;
-
-        // Retention idle-tick: bumped every step; reset to 0 in
-        // `ws_drain_fanout_input` on a fresh capture. Lets the next
-        // captured envelope decide whether to wipe the buffer (idle
-        // gap exceeded → new producer state) or append (still
-        // streaming the same burst). Server-mode only — client mode
-        // never enters the retention path.
-        if s.mode == MODE_SERVER {
-            s.server.retained_idle_ticks = s.server.retained_idle_ticks.saturating_add(1);
-            // Peer identities arrive on their own schedule — one per
-            // handshake, ahead of the request that will carry them — so they
-            // are drained every step rather than at request time. An identity
-            // still in the channel when a request is serialised makes an
-            // authenticated caller anonymous for that request alone, which is
-            // a fault that reproduces only under the timing that caused it.
-            server::drain_peer_identities(s);
+        s.wake_ms = u64::MAX;
+        s.wake_next = 0;
+        let mark = progress_mark(s);
+        let rc = step_body(s);
+        arm_wake(s, mark);
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        #[cfg(feature = "exchange")]
+        if s.mode == MODE_CLIENT && client::provider::refused(s) != 0 {
+            return StepReturn::error(client::provider::refused(s));
         }
+        rc
+    }
+}
 
-        // A CLOSE the transport refused leaves `conn_present` set; retry it
-        // here so every terminal path in the protocol steps gets the retry for
-        // free rather than each having to carry one.
-        if s.mode == MODE_CLIENT
-            && s.client.conn_present != 0
-            && (s.client.phase == client::Phase::Error
-                || (s.client.phase == client::Phase::Done
-                    && (s.client.keep_alive == 0 || !s.client.response.reusable)))
-        {
-            let _ = client::send_close_frame(s);
-        }
+/// One step of the progress-mark fold: FNV-style multiply, then mix `v` in.
+#[inline(always)]
+pub(crate) fn fold(h: u64, v: u64) -> u64 {
+    h.wrapping_mul(0x100_0000_01B3) ^ v
+}
 
-        let rc: StepReturn = if s.mode == MODE_CLIENT {
-            // Graph-driven client: read `request_in` and place what is owed on
-            // `response_out` every step, then start the next request when the
-            // phase machine is free, so an idle client picks work up promptly
-            // and a busy one still hears its requester's credit and aborts.
-            #[cfg(feature = "exchange")]
-            if client::provider::armed(s) {
-                client::provider::service(s);
-                if s.client.draining != 0 {
-                    client::provider::drain(s);
-                    #[cfg(feature = "h2")]
-                    client::h2_streams::drain(s);
-                    #[cfg(feature = "h3")]
-                    let closed = if s.h3_mode != 0 {
-                        client::h3::close_session(s)
-                    } else {
-                        client::send_close_frame(s)
-                    };
-                    #[cfg(not(feature = "h3"))]
-                    let closed = client::send_close_frame(s);
-                    #[cfg(feature = "h2")]
-                    let closed = closed && client::h2_streams::quiet(s);
-                    return if closed && client::provider::quiet(s) {
-                        StepReturn::Done
-                    } else {
-                        StepReturn::Continue
-                    };
-                }
-                // HTTP/2 carries many exchanges on one connection, and runs
-                // the connection itself: dial, preface, streams, answers.
+/// A fold of what a step moves: bytes either way, the client's exchange,
+/// every live connection's phase, buffers and session stage, and the
+/// server-wide queues. Unchanged across a step, the step made no progress.
+unsafe fn progress_mark(s: &HttpState) -> u64 {
+    let mut h = u64::from(s.tlm.bytes_in) | u64::from(s.tlm.bytes_out) << 32;
+    if s.mode == MODE_CLIENT {
+        let c = &s.client;
+        h = fold(
+            h,
+            c.phase as u64
+                | u64::from(c.h2_phase) << 8
+                | u64::from(c.conn_present) << 16
+                | u64::from(c.parked_present) << 24
+                | u64::from(c.dial_retries) << 32
+                | u64::from(c.headers_done) << 40
+                | u64::from(c.ws_done) << 48
+                | u64::from(c.window_update_pending) << 56,
+        );
+        h = fold(
+            h,
+            u64::from(c.recv_len)
+                | u64::from(c.pending_offset) << 16
+                | u64::from(c.h1_input_len) << 32
+                | u64::from(c.h1_input_offset) << 48,
+        );
+        h = fold(
+            h,
+            u64::from(c.request_sent)
+                | u64::from(c.request_body_sent) << 16
+                | u64::from(c.bytes_received) << 32,
+        );
+        h = fold(h, client::progress_mark(s));
+    } else {
+        h = fold(h, server::progress_mark(s));
+    }
+    h
+}
+
+/// Arm the wake a step leaves. Progress, or work the step left for the next
+/// pass ([`wake_next_pass`]), runs the next pass: a phase entered, bytes
+/// moved or a buffer filled is work the next step may take further.
+/// Otherwise the earliest clock the step tested ([`wake_by`]) and the
+/// `[http] tlm` beat while traffic is unreported. Frames in, an output that
+/// drains after a refused write and a provider's completion of a "not yet"
+/// wake the module through the kernel.
+unsafe fn arm_wake(s: &mut HttpState, mark: u64) {
+    let sys = &*s.syscalls;
+    if s.wake_next != 0 || progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    if s.tlm.bytes_in != 0 || s.tlm.bytes_out != 0 || s.tlm.bp_steps != 0 {
+        let due = tlm_due_in_ms(&s.tlm, now as u32, HTTP_TLM_PERIOD_MS);
+        wake_by(s, now.saturating_add(u64::from(due)));
+    }
+    if s.wake_ms == u64::MAX {
+        return;
+    }
+    let wait_ms = s.wake_ms.saturating_sub(now).min(HTTP_WAIT_MAX_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
+}
+
+/// One step's work, in either mode.
+unsafe fn step_body(s: &mut HttpState) -> StepReturn {
+    let rx_pre = s.tlm.bytes_in;
+    let tx_pre = s.tlm.bytes_out;
+    let bp_pre = s.tlm.bp_steps;
+
+    if s.mode == MODE_SERVER {
+        // Peer identities arrive on their own schedule — one per
+        // handshake, ahead of the request that will carry them — so they
+        // are drained every step rather than at request time. An identity
+        // still in the channel when a request is serialised makes an
+        // authenticated caller anonymous for that request alone, which is
+        // a fault that reproduces only under the timing that caused it.
+        server::drain_peer_identities(s);
+    }
+
+    // A CLOSE the transport refused leaves `conn_present` set; retry it
+    // here so every terminal path in the protocol steps gets the retry for
+    // free rather than each having to carry one.
+    if s.mode == MODE_CLIENT
+        && s.client.conn_present != 0
+        && (s.client.phase == client::Phase::Error
+            || (s.client.phase == client::Phase::Done
+                && (s.client.keep_alive == 0 || !s.client.response.reusable)))
+    {
+        let _ = client::send_close_frame(s);
+    }
+
+    let rc: StepReturn = if s.mode == MODE_CLIENT {
+        // Graph-driven client: read `request_in` and place what is owed on
+        // `response_out` every step, then start the next request when the
+        // phase machine is free, so an idle client picks work up promptly
+        // and a busy one still hears its requester's credit and aborts.
+        #[cfg(feature = "exchange")]
+        if client::provider::armed(s) {
+            client::provider::service(s);
+            if s.client.draining != 0 {
+                client::provider::drain(s);
                 #[cfg(feature = "h2")]
-                if client::h2_streams::holds_requests(s) {
-                    client::h2_streams::step(s);
-                    tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-                    return StepReturn::Continue;
-                }
-                if !client::provider::busy(s) && !client::provider::probing(s) {
-                    #[cfg(feature = "h3")]
-                    if s.h3_mode != 0 {
-                        client::h3::idle(s);
-                    }
-                    if s.h3_mode == 0 {
-                        if client::preferred_generation(s) == client::GEN_H1 {
-                            client::h1::idle(s);
-                        } else {
-                            // h2 has no idle step of its own, and an armed client
-                            // with nothing in flight returns below without ever
-                            // reaching one. Its share of a fanned lane still has
-                            // to be drained, so do the part that is true whatever
-                            // the protocol.
-                            client::drain_unowned(s);
-                        }
-                    }
-                    // A connection kept for reuse must be idle before another
-                    // request goes on it.
-                    let held = s.client.conn_present != 0
-                        && (s.client.keep_alive == 0
-                            || s.client.phase != client::Phase::Done
-                            || !s.client.response.reusable);
-                    if held || !client::provider::start(s) {
-                        tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-                        return StepReturn::Continue;
-                    }
-                }
-                // A probe of a lost link is a TCP connection and nothing more,
-                // whichever generation the requests then ride.
-                if client::provider::probing(s) {
-                    let _ = client::h1::step(s);
-                    tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-                    return StepReturn::Continue;
-                }
-            }
-
-            // HTTP/3 client: the request rides the `mux` contract, exactly as
-            // the server path does, so the transport stays protocol-free.
-            #[cfg(feature = "h3")]
-            if s.h3_mode != 0 {
-                let r = client::h3::step_mux_client(s);
-                #[cfg(feature = "exchange")]
-                let r = if client::provider::armed(s) {
-                    client::provider::flush_partial(s);
-                    StepReturn::Continue
+                client::h2_streams::drain(s);
+                #[cfg(feature = "h3")]
+                let closed = if s.h3_mode != 0 {
+                    client::h3::close_session(s)
                 } else {
-                    r
+                    client::send_close_frame(s)
                 };
-                tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-                return r;
+                #[cfg(not(feature = "h3"))]
+                let closed = client::send_close_frame(s);
+                #[cfg(feature = "h2")]
+                let closed = closed && client::h2_streams::quiet(s);
+                return if closed && client::provider::quiet(s) {
+                    StepReturn::Done
+                } else {
+                    StepReturn::Continue
+                };
             }
-            // A graph-driven client reaches here only for HTTP/1.1: its
-            // HTTP/2 runs through the streams above. The one-shot param
-            // client takes the generation it is configured for.
+            // HTTP/2 carries many exchanges on one connection, and runs
+            // the connection itself: dial, preface, streams, answers.
             #[cfg(feature = "h2")]
-            let r = if s.client.protocol == 1 && !client_armed(s) {
-                client::h2::step(s)
-            } else {
-                client::h1::step(s)
-            };
-            // Without h2, `protocol: 1` (h2c client) cannot be served;
-            // config validation should have rejected it, but fail
-            // closed rather than silently speaking h1 on an h2 wire.
-            #[cfg(not(feature = "h2"))]
-            let r = if s.client.protocol == 1 {
-                StepReturn::error(-1)
-            } else {
-                client::h1::step(s)
-            };
-            // Whatever the generation came to, the requester is answered: the
-            // response ends, or the failure is reported, and a record still
-            // composing goes out rather than waiting for a fuller one.
+            if client::h2_streams::holds_requests(s) {
+                client::h2_streams::step(s);
+                tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
+                return StepReturn::Continue;
+            }
+            if !client::provider::busy(s) && !client::provider::probing(s) {
+                #[cfg(feature = "h3")]
+                if s.h3_mode != 0 {
+                    client::h3::idle(s);
+                }
+                if s.h3_mode == 0 {
+                    if client::preferred_generation(s) == client::GEN_H1 {
+                        client::h1::idle(s);
+                    } else {
+                        // h2 has no idle step of its own, and an armed client
+                        // with nothing in flight returns below without ever
+                        // reaching one. Its share of a fanned lane still has
+                        // to be drained, so do the part that is true whatever
+                        // the protocol.
+                        client::drain_unowned(s);
+                    }
+                }
+                // A connection kept for reuse must be idle before another
+                // request goes on it.
+                let held = s.client.conn_present != 0
+                    && (s.client.keep_alive == 0
+                        || s.client.phase != client::Phase::Done
+                        || !s.client.response.reusable);
+                if held || !client::provider::start(s) {
+                    tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
+                    return StepReturn::Continue;
+                }
+            }
+            // A probe of a lost link is a TCP connection and nothing more,
+            // whichever generation the requests then ride.
+            if client::provider::probing(s) {
+                let _ = client::h1::step(s);
+                tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
+                return StepReturn::Continue;
+            }
+        }
+
+        // HTTP/3 client: the request rides the `mux` contract, exactly as
+        // the server path does, so the transport stays protocol-free.
+        #[cfg(feature = "h3")]
+        if s.h3_mode != 0 {
+            let r = client::h3::step_mux_client(s);
             #[cfg(feature = "exchange")]
             let r = if client::provider::armed(s) {
-                if r.is_error() || s.client.phase == client::Phase::Error {
-                    s.client.phase = client::Phase::Error;
-                    client::provider::fail(s, s.client.fail_cause);
-                } else if s.client.phase == client::Phase::Done {
-                    let _ = client::provider::end(s);
-                }
                 client::provider::flush_partial(s);
                 StepReturn::Continue
             } else {
                 r
             };
-
-            // Drain completion. The step above ran first, so an exchange that
-            // was one frame from finishing has already finished.
-            //
-            // Anything still in flight is then FAILED rather than waited on. A
-            // one-shot client mid-exchange is waiting on a peer, and drain is
-            // the graph being reconfigured underneath both of them — so waiting
-            // means waiting on a clock, and a client whose deadline has not yet
-            // fired would hold the reconfiguration open until the scheduler's
-            // forced-drain timeout. Failing explicitly gives the caller the one
-            // terminal outcome it is owed and makes the drain bounded without
-            // depending on a clock at all.
-            if s.client.draining != 0 {
-                if !matches!(
-                    s.client.phase,
-                    client::Phase::Init | client::Phase::Done | client::Phase::Error
-                ) {
-                    s.client.phase = client::Phase::Error;
-                }
-                // Quiescence is also the CLOSE having been taken: a refused one
-                // retries next step rather than abandoning the connection.
-                if client::send_close_frame(s) {
-                    StepReturn::Done
-                } else {
-                    StepReturn::Continue
-                }
-            } else {
-                r
-            }
+            tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
+            return r;
+        }
+        // A graph-driven client reaches here only for HTTP/1.1: its
+        // HTTP/2 runs through the streams above. The one-shot param
+        // client takes the generation it is configured for.
+        #[cfg(feature = "h2")]
+        let r = if s.client.protocol == 1 && !client_armed(s) {
+            client::h2::step(s)
         } else {
-            // Server mode. With `h3 = 1` the module speaks HTTP/3 over the
-            // `mux` contract instead of HTTP/1+2 over net_proto — same ports,
-            // disjoint opcode ranges (../fluxor/crates/fluxor-abi/src/contracts/net/mux.rs).
-            //
-            // One clock read per pass, ahead of either path: every lifetime
-            // deadline and progress stamp in this step compares against it.
-            // A platform whose timer answers 0 leaves every deadline at zero
-            // elapsed — the failure mode of a missing clock is a connection
-            // kept, never one cut.
-            s.server.now_ms = dev_millis(&*s.syscalls);
-            #[cfg(feature = "h3")]
-            let r = if s.h3_mode != 0 {
-                server::h3::step_mux(s)
-            } else {
-                server::step(s)
-            };
-            #[cfg(not(feature = "h3"))]
-            // Without the h3 feature there is no HTTP/3 to serve; fail closed
-            // rather than silently serving h1 on a graph that asked for h3.
-            let r = if s.h3_mode != 0 {
-                StepReturn::error(-1)
-            } else {
-                server::step(s)
-            };
+            client::h1::step(s)
+        };
+        // Without h2, `protocol: 1` (h2c client) cannot be served;
+        // config validation should have rejected it, but fail
+        // closed rather than silently speaking h1 on an h2 wire.
+        #[cfg(not(feature = "h2"))]
+        let r = if s.client.protocol == 1 {
+            StepReturn::error(-1)
+        } else {
+            client::h1::step(s)
+        };
+        // Whatever the generation came to, the requester is answered: the
+        // response ends, or the failure is reported, and a record still
+        // composing goes out rather than waiting for a fuller one.
+        #[cfg(feature = "exchange")]
+        let r = if client::provider::armed(s) {
+            if r.is_error() || s.client.phase == client::Phase::Error {
+                s.client.phase = client::Phase::Error;
+                client::provider::fail(s, s.client.fail_cause);
+            } else if s.client.phase == client::Phase::Done {
+                let _ = client::provider::end(s);
+            }
+            client::provider::flush_partial(s);
+            StepReturn::Continue
+        } else {
             r
         };
 
-        tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-        let sys = &*s.syscalls;
-        let scratch_ptr = s.tlm_scratch.as_mut_ptr();
-        let scratch_len = s.tlm_scratch.len();
-        dev_tlm_maybe_emit(
-            sys,
-            b"[http]",
-            &mut s.tlm,
-            s.step_count,
-            HTTP_TLM_PERIOD,
-            scratch_ptr,
-            scratch_len,
-        );
+        // Drain completion. The step above ran first, so an exchange that
+        // was one frame from finishing has already finished.
+        //
+        // Anything still in flight is then FAILED rather than waited on. A
+        // one-shot client mid-exchange is waiting on a peer, and drain is
+        // the graph being reconfigured underneath both of them — so waiting
+        // means waiting on a clock, and a client whose deadline has not yet
+        // fired would hold the reconfiguration open until the scheduler's
+        // forced-drain timeout. Failing explicitly gives the caller the one
+        // terminal outcome it is owed and makes the drain bounded without
+        // depending on a clock at all.
+        if s.client.draining != 0 {
+            if !matches!(
+                s.client.phase,
+                client::Phase::Init | client::Phase::Done | client::Phase::Error
+            ) {
+                s.client.phase = client::Phase::Error;
+            }
+            // Quiescence is also the CLOSE having been taken: a refused one
+            // retries next step rather than abandoning the connection.
+            if client::send_close_frame(s) {
+                StepReturn::Done
+            } else {
+                StepReturn::Continue
+            }
+        } else {
+            r
+        }
+    } else {
+        // Server mode. With `h3 = 1` the module speaks HTTP/3 over the
+        // `mux` contract instead of HTTP/1+2 over net_proto — same ports,
+        // disjoint opcode ranges (../fluxor/crates/fluxor-abi/src/contracts/net/mux.rs).
+        //
+        // One clock read per pass, ahead of either path: every lifetime
+        // deadline and progress stamp in this step compares against it.
+        // A platform whose timer answers 0 leaves every deadline at zero
+        // elapsed — the failure mode of a missing clock is a connection
+        // kept, never one cut.
+        s.server.now_ms = dev_millis(&*s.syscalls);
+        #[cfg(feature = "h3")]
+        let r = if s.h3_mode != 0 {
+            server::h3::step_mux(s)
+        } else {
+            server::step(s)
+        };
+        #[cfg(not(feature = "h3"))]
+        // Without the h3 feature there is no HTTP/3 to serve; fail closed
+        // rather than silently serving h1 on a graph that asked for h3.
+        let r = if s.h3_mode != 0 {
+            StepReturn::error(-1)
+        } else {
+            server::step(s)
+        };
+        r
+    };
 
-        // Module-scope telemetry: emit cumulative counters to the kernel
-        // telemetry ring on the tlm cadence (no-op when no consumer is
-        // subscribed). ids follow `[observability].metrics`: 0=bytes_in, 1=bytes_out.
-        if dev_telemetry_enabled(&*s.syscalls) && s.step_count.is_multiple_of(HTTP_TLM_PERIOD) {
-            let me = dev_self_index(sys);
-            if me >= 0 {
-                let midx = me as u16;
-                let t = dev_micros(sys);
-                let counter = abi::contracts::telemetry::METRIC_COUNTER;
-                dev_telemetry_metric(sys, -1, midx, t, counter, 0, s.tlm.bytes_in as u64);
-                dev_telemetry_metric(sys, -1, midx, t, counter, 1, s.tlm.bytes_out as u64);
-                // id 2 = http.routes.dropped — dynamic-route arena or
-                // backend-set overflow. Degradation is surfaced through
-                // telemetry rather than through a store key, so a reader
-                // sees it without consulting the route store. Cumulative;
-                // 0 when the dyn-route feature is off.
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    2,
-                    server::dyn_routes_dropped(s) as u64,
-                );
-                // id 3 = http.proxy.retries, id 4 = http.proxy.5xx —
-                // proxy-relay failover and terminal 5xx, surfaced through
-                // telemetry rather than a store key. Cumulative; 0 when no
-                // relay is configured.
-                dev_telemetry_metric(sys, -1, midx, t, counter, 3, s.server.proxy_retries as u64);
-                dev_telemetry_metric(sys, -1, midx, t, counter, 4, s.server.proxy_5xx as u64);
-                // id 5 = http.backpressure.steps. Counted at every send seam
-                // and, until now, read only by the idle heuristic — so a
-                // module quietly refusing work looked BUSY to the scheduler
-                // and looked fine to the operator. It is the single most
-                // informative load signal a bounded module has: the
-                // difference between "fast" and "shedding".
-                dev_telemetry_metric(sys, -1, midx, t, counter, 5, s.tlm.bp_steps as u64);
-                // ids 6/7 = http.conns.refused.slots / .arena. Two different
-                // ceilings with two different fixes; reported as one number
-                // they are unactionable (see `alloc_free_slot`).
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    6,
-                    s.server.conns_refused_slots as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    7,
-                    s.server.conns_refused_arena as u64,
-                );
-                // id 8 = http.demux.stalls — head-of-line blocking, which does
-                // not show in throughput until it is already severe.
-                dev_telemetry_metric(sys, -1, midx, t, counter, 8, s.server.demux_stalls as u64);
-                // ids 9..11 = the application fan-out: exchanges the
-                // application let lapse, its records for exchanges no longer
-                // open, and records that do not parse.
-                dev_telemetry_metric(sys, -1, midx, t, counter, 9, s.server.app_timeouts as u64);
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    10,
-                    s.server.app_records_stale as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    11,
-                    s.server.app_records_malformed as u64,
-                );
-                // id 12 = http.ws.envelopes.dropped, id 13 =
-                // http.h2.streams.refused.
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    12,
-                    s.server.ws_envelopes_dropped as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    13,
-                    s.server.h2_streams_refused as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    14,
-                    s.server.h3_handler_unavailable as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    15,
-                    s.server.h3_field_limit_refused as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    16,
-                    s.server.ws_events_dropped as u64,
-                );
-                dev_telemetry_metric(sys, -1, midx, t, counter, 17, s.server.peers_unbound as u64);
-                // id 18 = requests_total: every completed request, sampled
-                // or not.
-                dev_telemetry_metric(sys, -1, midx, t, counter, 18, s.server.requests_total);
-                // id 19 = request_latency_us: 16 cumulative bucket counts
-                // against `server::body::LAT_BOUNDS_US`. The id-table ships
-                // the bounds; the record carries counts alone.
-                dev_telemetry_histogram16(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    19,
-                    abi::contracts::telemetry::DIM_NONE,
-                    &s.server.lat_hist,
-                );
-                // ids 20-23: connections closed by a lifetime deadline
-                // (header / idle / stall) and idle keepalives evicted to
-                // admit a new caller. Each names a different remedy — a
-                // rising header count is a slow or hostile client, a rising
-                // eviction count is a table sized below the working set.
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    20,
-                    s.server.conns_timeout_header as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    21,
-                    s.server.conns_timeout_idle as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    22,
-                    s.server.conns_timeout_stall as u64,
-                );
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    23,
-                    s.server.conns_evicted_idle as u64,
-                );
-                // ids 24-28: the session anchor. `sessions_moved` is the
-                // count continuity delivered; `swaps_refused` the count it
-                // declined to risk. All zero on a variant without `session`.
-                let sm = server::session::metrics(s);
-                for (k, v) in sm.iter().enumerate() {
-                    dev_telemetry_metric(sys, -1, midx, t, counter, 24 + k as u16, *v as u64);
-                }
-                // ids 29-32: the application exchange surface — rule
-                // violations, aborts sent, exchanges opened — and bodies
-                // refused at a route's ceiling.
-                let ex = [
-                    s.server.app_violations,
-                    s.server.app_aborts,
-                    s.server.app_exchanges,
-                    s.server.bodies_refused,
-                ];
-                for (k, v) in ex.iter().enumerate() {
-                    dev_telemetry_metric(sys, -1, midx, t, counter, 29 + k as u16, *v as u64);
-                }
-                // id 33 = requests_host_refused (http.requests.host_refused): two authorities named, or
-                // one past the route-key ceiling.
-                dev_telemetry_metric(
-                    sys,
-                    -1,
-                    midx,
-                    t,
-                    counter,
-                    33,
-                    s.server.requests_host_refused as u64,
-                );
-                // id 34 = credit_waits (http.send.credit_waits): sends a
-                // connection's spent send credit held back.
-                dev_telemetry_metric(sys, -1, midx, t, counter, 34, s.server.credit_waits as u64);
-            }
-        }
+    tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
+    let sys = &*s.syscalls;
+    // The `[http] tlm` beat, read before the line resets its clock: the
+    // telemetry metrics and the state line below go out on it too.
+    let beat = tlm_due_in_ms(&s.tlm, dev_millis(sys) as u32, HTTP_TLM_PERIOD_MS) == 0;
+    let scratch_ptr = s.tlm_scratch.as_mut_ptr();
+    let scratch_len = s.tlm_scratch.len();
+    dev_tlm_maybe_emit(
+        sys,
+        b"[http]",
+        &mut s.tlm,
+        HTTP_TLM_PERIOD_MS,
+        scratch_ptr,
+        scratch_len,
+    );
 
-        // Phase-machine snapshot — fires every tlm period so when the
-        // server appears unresponsive we can see exactly which Phase
-        // it sat in (e.g. ph=19 = WsActive, pca>0 = stale WS holding
-        // queued accepts). The structured tlm line shows bytes/idle
-        // but doesn't surface the FSM state, and the wedge surface
-        // recurs often enough that having this on by default is the
-        // only cheap way to characterise the next regression without
-        // round-tripping a redeploy.
-        if s.mode == MODE_SERVER && s.step_count.is_multiple_of(HTTP_TLM_PERIOD) {
-            let mut buf = [0u8; 128];
-            let p = buf.as_mut_ptr();
-            let prefix = b"[http] state ph=";
-            let mut q = 0usize;
-            while q < prefix.len() {
-                *p.add(q) = prefix[q];
-                q += 1;
+    // Module-scope telemetry: emit cumulative counters to the kernel
+    // telemetry ring on the tlm beat (no-op when no consumer is
+    // subscribed). ids follow `[observability].metrics`: 0=bytes_in, 1=bytes_out.
+    if dev_telemetry_enabled(&*s.syscalls) && beat {
+        let me = dev_self_index(sys);
+        if me >= 0 {
+            let midx = me as u16;
+            let t = dev_micros(sys);
+            let counter = abi::contracts::telemetry::METRIC_COUNTER;
+            dev_telemetry_metric(sys, -1, midx, t, counter, 0, s.tlm.bytes_in as u64);
+            dev_telemetry_metric(sys, -1, midx, t, counter, 1, s.tlm.bytes_out as u64);
+            // id 2 = http.routes.dropped — dynamic-route arena or
+            // backend-set overflow. Degradation is surfaced through
+            // telemetry rather than through a store key, so a reader
+            // sees it without consulting the route store. Cumulative;
+            // 0 when the dyn-route feature is off.
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                2,
+                server::dyn_routes_dropped(s) as u64,
+            );
+            // id 3 = http.proxy.retries, id 4 = http.proxy.5xx —
+            // proxy-relay failover and terminal 5xx, surfaced through
+            // telemetry rather than a store key. Cumulative; 0 when no
+            // relay is configured.
+            dev_telemetry_metric(sys, -1, midx, t, counter, 3, s.server.proxy_retries as u64);
+            dev_telemetry_metric(sys, -1, midx, t, counter, 4, s.server.proxy_5xx as u64);
+            // id 5 = http.backpressure.steps. Counted at every send seam
+            // and, until now, read only by the idle heuristic — so a
+            // module quietly refusing work looked BUSY to the scheduler
+            // and looked fine to the operator. It is the single most
+            // informative load signal a bounded module has: the
+            // difference between "fast" and "shedding".
+            dev_telemetry_metric(sys, -1, midx, t, counter, 5, s.tlm.bp_steps as u64);
+            // ids 6/7 = http.conns.refused.slots / .arena. Two different
+            // ceilings with two different fixes; reported as one number
+            // they are unactionable (see `alloc_free_slot`).
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                6,
+                s.server.conns_refused_slots as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                7,
+                s.server.conns_refused_arena as u64,
+            );
+            // id 8 = http.demux.stalls — head-of-line blocking, which does
+            // not show in throughput until it is already severe.
+            dev_telemetry_metric(sys, -1, midx, t, counter, 8, s.server.demux_stalls as u64);
+            // ids 9..11 = the application fan-out: exchanges the
+            // application let lapse, its records for exchanges no longer
+            // open, and records that do not parse.
+            dev_telemetry_metric(sys, -1, midx, t, counter, 9, s.server.app_timeouts as u64);
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                10,
+                s.server.app_records_stale as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                11,
+                s.server.app_records_malformed as u64,
+            );
+            // id 12 = http.ws.envelopes.dropped, id 13 =
+            // http.h2.streams.refused.
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                12,
+                s.server.ws_envelopes_dropped as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                13,
+                s.server.h2_streams_refused as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                14,
+                s.server.h3_handler_unavailable as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                15,
+                s.server.h3_field_limit_refused as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                16,
+                s.server.ws_events_dropped as u64,
+            );
+            dev_telemetry_metric(sys, -1, midx, t, counter, 17, s.server.peers_unbound as u64);
+            // id 18 = requests_total: every completed request, sampled
+            // or not.
+            dev_telemetry_metric(sys, -1, midx, t, counter, 18, s.server.requests_total);
+            // id 19 = request_latency_us: 16 cumulative bucket counts
+            // against `server::body::LAT_BOUNDS_US`. The id-table ships
+            // the bounds; the record carries counts alone.
+            dev_telemetry_histogram16(
+                sys,
+                -1,
+                midx,
+                t,
+                19,
+                abi::contracts::telemetry::DIM_NONE,
+                &s.server.lat_hist,
+            );
+            // ids 20-23: connections closed by a lifetime deadline
+            // (header / idle / stall) and idle keepalives evicted to
+            // admit a new caller. Each names a different remedy — a
+            // rising header count is a slow or hostile client, a rising
+            // eviction count is a table sized below the working set.
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                20,
+                s.server.conns_timeout_header as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                21,
+                s.server.conns_timeout_idle as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                22,
+                s.server.conns_timeout_stall as u64,
+            );
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                23,
+                s.server.conns_evicted_idle as u64,
+            );
+            // ids 24-28: the session anchor. `sessions_moved` is the
+            // count continuity delivered; `swaps_refused` the count it
+            // declined to risk. All zero on a variant without `session`.
+            let sm = server::session::metrics(s);
+            for (k, v) in sm.iter().enumerate() {
+                dev_telemetry_metric(sys, -1, midx, t, counter, 24 + k as u16, *v as u64);
             }
-            q += fmt_u32_raw(p.add(q), server::cur_phase(s) as u32);
-            let mc = b" conn=";
-            let mut t = 0usize;
-            while t < mc.len() {
-                *p.add(q) = mc[t];
-                q += 1;
-                t += 1;
+            // ids 29-32: the application exchange surface — rule
+            // violations, aborts sent, exchanges opened — and bodies
+            // refused at a route's ceiling.
+            let ex = [
+                s.server.app_violations,
+                s.server.app_aborts,
+                s.server.app_exchanges,
+                s.server.bodies_refused,
+            ];
+            for (k, v) in ex.iter().enumerate() {
+                dev_telemetry_metric(sys, -1, midx, t, counter, 29 + k as u16, *v as u64);
             }
-            q += fmt_u32_raw(p.add(q), server::cur_conn_id(s) as u32);
-            let mpc = b" pc=";
-            let mut t = 0usize;
-            while t < mpc.len() {
-                *p.add(q) = mpc[t];
-                q += 1;
-                t += 1;
-            }
-            let peer_closed = server::cur_slot(s).map(|c| c.peer_closed).unwrap_or(0);
-            q += fmt_u32_raw(p.add(q), peer_closed as u32);
-            let mrl = b" rl=";
-            let mut t = 0usize;
-            while t < mrl.len() {
-                *p.add(q) = mrl[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), server::cur_recv_len(s) as u32);
-            let mso = b" so=";
-            let mut t = 0usize;
-            while t < mso.len() {
-                *p.add(q) = mso[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), server::cur_send_offset(s) as u32);
-            let msl = b" sl=";
-            let mut t = 0usize;
-            while t < msl.len() {
-                *p.add(q) = msl[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), server::cur_send_len(s) as u32);
-            let mac = b" act=";
-            let mut t = 0usize;
-            while t < mac.len() {
-                *p.add(q) = mac[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), server::active_slot_count(s) as u32);
-            // Peak occupancy since boot beside the live count: a scale-down
-            // capture reads `act=0 hw=N` and knows the table filled AND
-            // emptied, which neither number says alone.
-            let mhw = b" hw=";
-            let mut t = 0usize;
-            while t < mhw.len() {
-                *p.add(q) = mhw[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.server.slots_high_water as u32);
-            dev_log(sys, 3, p, q);
+            // id 33 = requests_host_refused (http.requests.host_refused): two authorities named, or
+            // one past the route-key ceiling.
+            dev_telemetry_metric(
+                sys,
+                -1,
+                midx,
+                t,
+                counter,
+                33,
+                s.server.requests_host_refused as u64,
+            );
+            // id 34 = credit_waits (http.send.credit_waits): sends a
+            // connection's spent send credit held back.
+            dev_telemetry_metric(sys, -1, midx, t, counter, 34, s.server.credit_waits as u64);
         }
-        // Work signal for the pacer: if the request/response path
-        // moved bytes this step, keep the pacer hot. Redundant-but-harmless when
-        // the sub-step already returned Burst (rc==2); fixes the case where it
-        // did work but returned Continue.
-        if s.tlm.bytes_in != rx_pre || s.tlm.bytes_out != tx_pre {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
-        rc
     }
+
+    // Phase-machine snapshot — fires on the tlm beat so when the
+    // server appears unresponsive we can see exactly which Phase
+    // it sat in (e.g. ph=19 = WsActive, pca>0 = stale WS holding
+    // queued accepts). The structured tlm line shows bytes/idle
+    // but doesn't surface the FSM state, and the wedge surface
+    // recurs often enough that having this on by default is the
+    // only cheap way to characterise the next regression without
+    // round-tripping a redeploy.
+    if s.mode == MODE_SERVER && beat {
+        let mut buf = [0u8; 128];
+        let p = buf.as_mut_ptr();
+        let prefix = b"[http] state ph=";
+        let mut q = 0usize;
+        while q < prefix.len() {
+            *p.add(q) = prefix[q];
+            q += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::cur_phase(s) as u32);
+        let mc = b" conn=";
+        let mut t = 0usize;
+        while t < mc.len() {
+            *p.add(q) = mc[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::cur_conn_id(s) as u32);
+        let mpc = b" pc=";
+        let mut t = 0usize;
+        while t < mpc.len() {
+            *p.add(q) = mpc[t];
+            q += 1;
+            t += 1;
+        }
+        let peer_closed = server::cur_slot(s).map(|c| c.peer_closed).unwrap_or(0);
+        q += fmt_u32_raw(p.add(q), peer_closed as u32);
+        let mrl = b" rl=";
+        let mut t = 0usize;
+        while t < mrl.len() {
+            *p.add(q) = mrl[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::cur_recv_len(s) as u32);
+        let mso = b" so=";
+        let mut t = 0usize;
+        while t < mso.len() {
+            *p.add(q) = mso[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::cur_send_offset(s) as u32);
+        let msl = b" sl=";
+        let mut t = 0usize;
+        while t < msl.len() {
+            *p.add(q) = msl[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::cur_send_len(s) as u32);
+        let mac = b" act=";
+        let mut t = 0usize;
+        while t < mac.len() {
+            *p.add(q) = mac[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), server::active_slot_count(s) as u32);
+        // Peak occupancy since boot beside the live count: a scale-down
+        // capture reads `act=0 hw=N` and knows the table filled AND
+        // emptied, which neither number says alone.
+        let mhw = b" hw=";
+        let mut t = 0usize;
+        while t < mhw.len() {
+            *p.add(q) = mhw[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.server.slots_high_water as u32);
+        dev_log(sys, 3, p, q);
+    }
+    rc
 }
 
 /// Drain marks the server for graceful shutdown — the next time it
@@ -1736,6 +1841,10 @@ pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
             // keep-alive connection drains after the exchange in flight
             // rather than serving another.
             s.client.draining = 1;
+        }
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
         }
     }
     0

@@ -106,6 +106,9 @@ pub(crate) mod session {
     pub(crate) fn metrics(_s: &HttpState) -> [u32; 5] {
         [0; 5]
     }
+    pub(crate) fn progress_mark(_s: &HttpState) -> u64 {
+        0
+    }
     #[inline]
     pub(crate) unsafe fn cur_may_forward(_s: &HttpState) -> bool {
         true
@@ -481,8 +484,9 @@ pub(crate) struct ConnSlot {
     /// Kept because the request buffer is reused while the decision is
     /// outstanding, and the key it was derived from would be gone.
     pub(crate) ws_accept: [u8; 28],
-    /// Ticks spent awaiting a decision, against `WS_ADMIT_TIMEOUT_TICKS`.
-    pub(crate) ws_admit_ticks: u16,
+    /// When the wait for a decision began (`now_ms`, at least 1), against
+    /// `WS_ADMIT_TIMEOUT_MS`; 0 until the first step that waits.
+    pub(crate) ws_admit_since_ms: u64,
     /// The RFC 6455 close code observed for this connection, or 0 when it
     /// ended without one.
     pub(crate) ws_close_code: u16,
@@ -511,11 +515,12 @@ pub(crate) struct ConnSlot {
     pub(crate) file_index: i16,
     pub(crate) file_count: u16,
     pub(crate) index_pos: u16,
-    /// Steps an fs wait has answered `RETRY` — FS_OPEN / FS_OPENDIR in
-    /// `DispatchRoute`, FS_STAT / FS_SEEK in `AwaitFsStat`, FS_READDIR in
-    /// `FsList`. Zeroed as each wait begins; bounded by
-    /// `h1::FS_WAIT_TIMEOUT_TICKS`.
-    pub(crate) fs_stat_ticks: u16,
+    /// When the current fs wait first answered "not now" (`now_ms`, at
+    /// least 1) —
+    /// FS_OPEN / FS_OPENDIR in `DispatchRoute`, FS_STAT / FS_SEEK in
+    /// `AwaitFsStat`, FS_READDIR in `FsList`. Zeroed as each wait begins;
+    /// bounded by `h1::FS_WAIT_TIMEOUT_MS`.
+    pub(crate) fs_wait_since_ms: u64,
     /// The file `fs_root` serves is a directory's `index.html`, which the
     /// request path names no extension for: it is served as `text/html`.
     #[cfg(feature = "fs_root")]
@@ -919,6 +924,8 @@ pub(crate) unsafe fn drain_peer_identities(s: &mut HttpState) {
             s.server.peers_unbound = s.server.peers_unbound.wrapping_add(1);
         }
     }
+    // Every round taken: records left are read next pass.
+    super::wake_next_pass(s);
 }
 
 /// The verified peer fingerprint bound to `conn_id`, if any.
@@ -1293,7 +1300,7 @@ pub(crate) struct ServerState {
     //
     // Single subscriber by design: the producer emits once per state
     // change; the server retains the latest "complete" snapshot
-    // (defined by an idle gap > `RETAIN_RESET_TICKS`). New connects
+    // (defined by an idle gap > `RETAIN_RESET_MS`). New connects
     // see the snapshot immediately; live envelopes mid-capture also
     // see the live stream via the normal `ws_drain_fanout_input`
     // path.
@@ -1301,13 +1308,12 @@ pub(crate) struct ServerState {
     pub(crate) retained_cap: u32,
     pub(crate) retained_used: u32,
     pub(crate) retained_envelope_count: u16,
-    /// Ticks since the last `ws_in` envelope was captured. Reset to
-    /// 0 on capture; saturating-incremented every step. When it
-    /// exceeds `RETAIN_RESET_TICKS` the next captured envelope
-    /// triggers a wipe of `retained_used` so the buffer holds the
-    /// fresh post-idle snapshot instead of growing without bound.
-    pub(crate) retained_idle_ticks: u16,
-    _retained_pad: [u8; 2],
+    _retained_pad: [u8; 6],
+    /// When the last `ws_in` envelope was captured (`now_ms`). A capture
+    /// more than `RETAIN_RESET_MS` after it wipes `retained_used` first, so
+    /// the buffer holds the fresh post-idle snapshot instead of growing
+    /// without bound.
+    pub(crate) retained_at_ms: u64,
 
     /// Last-connection-wins: index of the slot that most recently
     /// completed a fan-out WS upgrade, or `-1` when no fan-out
@@ -1901,14 +1907,16 @@ pub(crate) fn count_deadline(s: &mut HttpState, kind: DeadlineKind) {
 /// expired one: the failure mode of a clock fault is a connection kept,
 /// never a connection cut.
 pub(crate) unsafe fn enforce_slot_deadline(s: &mut HttpState) -> bool {
-    // Entering a phase is progress: the clock for the new phase starts now.
+    // Entering a phase is progress: the clock for the new phase starts now,
+    // and the phase is not cut in the step that entered it.
     let now = s.server.now_ms;
+    let mut entered = false;
     if let Some(cur) = cur_slot_mut(s) {
         let ph = cur.phase as u8;
         if cur.deadline_phase != ph {
             cur.deadline_phase = ph;
             cur.progress_ms = now;
-            return false;
+            entered = true;
         }
     }
     let (limit, kind) = slot_deadline_limit(s);
@@ -1930,7 +1938,8 @@ pub(crate) unsafe fn enforce_slot_deadline(s: &mut HttpState) -> bool {
         None => return false,
     };
     let elapsed = s.server.now_ms.saturating_sub(since);
-    if elapsed < limit as u64 {
+    if entered || elapsed < limit as u64 {
+        super::wake_after(s, since, limit as u64);
         return false;
     }
     count_deadline(s, kind);
@@ -2166,6 +2175,87 @@ pub(crate) unsafe fn cur_conn_id(s: &HttpState) -> u16 {
     dead_code,
     reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
 )]
+/// The server's share of the step's progress mark (`progress_mark` in the
+/// module root): every live connection's phase, buffers, session stage and
+/// exchange, its HTTP/2 streams, the HTTP/3 streams, and the server-wide
+/// queues. Clocks and cursors that move on every step are left out, so a
+/// step that only waited leaves the mark as it was.
+pub(crate) unsafe fn progress_mark(s: &HttpState) -> u64 {
+    let mut h = u64::from(s.server.bound)
+        | u64::from(s.server.ws_event_len) << 8
+        | (s.server.proxy_connect_owner as u16 as u64) << 24
+        | (s.server.file_chan_owner as u16 as u64) << 40;
+    h = super::fold(h, u64::from(s.server.retained_used));
+    h = super::fold(h, session::progress_mark(s));
+    #[cfg(feature = "app")]
+    {
+        h = super::fold(h, u64::from(s.server.abort_len));
+    }
+    for w in s.server.ready_bits.iter() {
+        h = super::fold(h, *w);
+    }
+    for i in 0..MAX_CONCURRENT_CONNS {
+        let c = &*s.server.slots.as_ptr().add(i);
+        if c.is_free() {
+            continue;
+        }
+        h = super::fold(
+            h,
+            c.phase as u64
+                | u64::from(c.sc_phase) << 8
+                | u64::from(c.peer_closed) << 16
+                | u64::from(c.backend_closed) << 24
+                | u64::from(c.proxy_connected) << 32
+                | u64::from(c.ws_admit_sent) << 40
+                | u64::from(c.body_pending) << 48
+                | u64::from(c.served) << 56,
+        );
+        h = super::fold(
+            h,
+            u64::from(c.recv_len)
+                | u64::from(c.send_offset) << 16
+                | u64::from(c.send_len) << 32
+                | u64::from(c.ws_frag_offset) << 48,
+        );
+        h = super::fold(h, u64::from(c.fs_sent) | u64::from(c.tmpl_pos) << 32);
+        h = super::fold(
+            h,
+            u64::from(c.retained_replay_offset)
+                | u64::from(c.index_pos) << 32
+                | u64::from(c.proxy_creq_off) << 48,
+        );
+        h = super::fold(h, c.body_total);
+        h = super::fold(
+            h,
+            u64::from(c.credit.limit) | u64::from(c.backend_credit.limit) << 32,
+        );
+        h = super::fold(
+            h,
+            u64::from(c.credit.sent) | u64::from(c.backend_credit.sent) << 32,
+        );
+        h = super::fold(
+            h,
+            c.proxy_connect_err as u8 as u64
+                | (c.backend_conn_id as u32 as u64) << 8
+                | (c.fs_file as u32 as u64) << 40,
+        );
+        #[cfg(feature = "app")]
+        {
+            h = super::fold(h, c.app.mark());
+            h = super::fold(h, c.app_queue.mark());
+        }
+        #[cfg(feature = "h2")]
+        if !c.h2.is_null() {
+            h = super::fold(h, h2::progress_mark(&*c.h2));
+        }
+    }
+    #[cfg(feature = "h3")]
+    {
+        h = super::fold(h, h3::progress_mark(s));
+    }
+    h
+}
+
 pub(crate) unsafe fn active_slot_count(s: &HttpState) -> usize {
     let mut count = 0;
     for i in 0..MAX_CONCURRENT_CONNS {
@@ -2787,6 +2877,8 @@ unsafe fn demux_inbound(s: &mut HttpState) {
     let mut moved = 0usize;
     for round in 0..CAP {
         if round >= FLOOR && moved >= grant {
+            // The grant bound: frames left on the channel are read next pass.
+            super::wake_next_pass(s);
             return;
         }
         let poll = (sys.channel_poll)(chan, POLL_IN);
@@ -3091,6 +3183,8 @@ unsafe fn demux_inbound(s: &mut HttpState) {
             _ => {}
         }
     }
+    // Every round taken: frames left on the channel are read next pass.
+    super::wake_next_pass(s);
 }
 
 /// Outer step loop. Drains inbound messages once via the demux,

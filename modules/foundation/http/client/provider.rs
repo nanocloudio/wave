@@ -259,6 +259,10 @@ pub(crate) struct Provider {
     /// Grants, refusals and LINK records, beside the response in hand.
     ctl_rec: [u8; CTL_MAX],
     ctl_box: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is sent once it is set, and the step
+    /// fails with it.
+    refused: i32,
 
     /// An exchange is being performed, or its terminal record is leaving.
     live: u8,
@@ -357,6 +361,41 @@ pub(crate) fn quiet(s: &HttpState) -> bool {
         && x.owe_up == 0
 }
 
+/// The provider's share of the step's progress mark: the queue, the
+/// staged request, the records held for `response_out`, and the exchange's
+/// stage.
+pub(crate) fn progress_mark(s: &HttpState) -> u64 {
+    let x = &s.client.ex;
+    let mut m = u64::from(x.queue_used) | u64::from(x.queue_heads) << 32;
+    m = super::super::fold(
+        m,
+        u64::from(x.staging)
+            | u64::from(x.staged_more) << 8
+            | u64::from(x.staged_held) << 16
+            | u64::from(x.live) << 24
+            | u64::from(x.head_given) << 32
+            | u64::from(x.ended) << 40
+            | u64::from(x.abandoned) << 48
+            | u64::from(x.abort_owed) << 56,
+    );
+    m = super::super::fold(
+        m,
+        u64::from(x.link_down)
+            | u64::from(x.owe_down) << 8
+            | u64::from(x.owe_up) << 16
+            | u64::from(x.probing) << 24
+            | u64::from(x.out_head) << 32
+            | u64::from(x.out_len) << 40,
+    );
+    m = super::super::fold(m, x.out_box.len as u64 | (x.ctl_box.len as u64) << 32);
+    m = super::super::fold(
+        m,
+        u64::from(x.staged_credit) | u64::from(x.resp_credit) << 32,
+    );
+    m = super::super::fold(m, x.staged_len);
+    m
+}
+
 /// Whether the exchange in hand asked to be held open.
 pub(crate) fn held(s: &HttpState) -> bool {
     s.client.ex.held != 0
@@ -373,14 +412,24 @@ fn pinned(s: &HttpState) -> bool {
 unsafe fn ctl_send(s: &mut HttpState, len: usize) -> bool {
     let sys = &*s.syscalls;
     let x = &mut s.client.ex;
-    !x.ctl_box.holding() && {
-        x.ctl_box.send(sys, x.response_chan, &x.ctl_rec, len);
-        true
+    if x.ctl_box.holding() {
+        return false;
     }
+    if x.refused == 0 {
+        if let Err(rc) = x.ctl_box.send(sys, x.response_chan, &x.ctl_rec, len) {
+            x.refused = rc;
+        }
+    }
+    true
 }
 
 /// Refuse `id` with `code`, raised here and nothing else, on the control record.
+/// False when the control record before it is still leaving: the held record
+/// is not written over.
 unsafe fn ctl_refuse(s: &mut HttpState, id: ExchangeId, code: u16) -> bool {
+    if s.client.ex.ctl_box.holding() {
+        return false;
+    }
     let Some(n) = exchange_http::write_refusal(&id, code, &mut s.client.ex.ctl_rec) else {
         return false;
     };
@@ -495,12 +544,16 @@ unsafe fn expire_waiting(s: &mut HttpState) {
             return;
         }
         s.client.ex.staging = 0;
+    } else if x.staging != 0 {
+        let since = x.staged_since_ms;
+        super::super::wake_after(s, since, limit);
     }
     while s.client.ex.queue_heads != 0 {
         let x = &s.client.ex;
         let (len, _, since) = entry_at(x, 0);
         if now.wrapping_sub(since) < limit {
             // Oldest first: nothing behind it has waited longer.
+            super::super::wake_after(s, since, limit);
             break;
         }
         let Some(id) = record_id(entry_record(x, 0, len)) else {
@@ -522,16 +575,18 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
     let sys = &*s.syscalls;
     {
         let x = &mut s.client.ex;
-        x.ctl_box.flush(sys, x.response_chan, &x.ctl_rec);
-        x.out_box.flush(sys, x.response_chan, &x.out_rec);
+        if let Err(rc) = x.ctl_box.flush(sys, x.response_chan, &x.ctl_rec) {
+            x.refused = rc;
+        }
     }
+    out_free(s);
     // An ABORT waits behind the record that was leaving when it was owed.
     if s.client.ex.abort_owed != 0 && !s.client.ex.out_box.holding() {
         let x = &mut s.client.ex;
         if let Some(n) = write_abort(&x.id, x.abort_owed, &mut x.out_rec) {
-            x.out_box.send(sys, x.response_chan, &x.out_rec, n);
+            out_send(s, n);
         }
-        x.abort_owed = 0;
+        s.client.ex.abort_owed = 0;
     }
     let x = &mut s.client.ex;
     if x.live != 0 && x.ended != 0 && x.abort_owed == 0 && !x.out_box.holding() {
@@ -564,7 +619,8 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
     if !s.client.ex.ctl_box.holding() && s.client.ex.owe_down == 0 && s.client.ex.owe_up == 0 {
         expire_waiting(s);
     }
-    for _ in 0..RECORDS_PER_STEP {
+    let mut taken = 0;
+    while taken < RECORDS_PER_STEP {
         let x = &s.client.ex;
         // A request read while a LINK is owed would be read before the
         // requester hears it, and a DOWN must invalidate only what came
@@ -598,6 +654,11 @@ pub(crate) unsafe fn service(s: &mut HttpState) {
             break;
         }
         take_record(s, n as usize);
+        taken += 1;
+    }
+    // The record bound left records waiting: they are read next pass.
+    if taken == RECORDS_PER_STEP {
+        super::super::wake_next_pass(s);
     }
     // A requester abort ends the exchange where it stands: the connection is
     // closed under it and nothing more is written for it.
@@ -779,7 +840,9 @@ pub(crate) unsafe fn start(s: &mut HttpState) -> bool {
     }
     if s.client.ex.link_down != 0 && pinned(s) && s.h3_mode == 0 {
         let now = dev_millis(&*s.syscalls);
-        if now >= s.client.ex.probe_at_ms {
+        if now < s.client.ex.probe_at_ms {
+            super::super::wake_by(s, s.client.ex.probe_at_ms);
+        } else {
             s.client.ex.probing = 1;
             let n = s.client.authority_len as usize;
             s.client.conn_authority[..n].copy_from_slice(&s.client.authority[..n]);
@@ -1188,7 +1251,6 @@ pub(crate) unsafe fn head_from_fields(s: &mut HttpState, code: u16) -> bool {
 /// Offer the record in hand with MORE set or not. It leaves now or is held,
 /// and either way a new one may be composed only once the outbox is clear.
 unsafe fn send_out(s: &mut HttpState, more: bool) {
-    let sys = &*s.syscalls;
     let x = &mut s.client.ex;
     let len = x.out_len as usize;
     if len == 0 {
@@ -1202,7 +1264,7 @@ unsafe fn send_out(s: &mut HttpState, more: bool) {
         return;
     }
     x.out_len = 0;
-    x.out_box.send(sys, x.response_chan, &x.out_rec, len);
+    out_send(s, len);
 }
 
 /// Take response body bytes, as many as the requester's credit and the record
@@ -1217,13 +1279,12 @@ pub(crate) unsafe fn body(s: &mut HttpState, src: *const u8, len: usize) -> usiz
     if !answering(s) || !head_given(s) {
         return len;
     }
-    let sys = &*s.syscalls;
     let mut taken = 0usize;
     while taken < len {
-        let x = &mut s.client.ex;
-        if x.out_box.holding() && !x.out_box.flush(sys, x.response_chan, &x.out_rec) {
+        if !out_free(s) {
             break;
         }
+        let x = &mut s.client.ex;
         let at = if x.out_len == 0 {
             HDR
         } else {
@@ -1277,11 +1338,10 @@ pub(crate) unsafe fn end(s: &mut HttpState) -> bool {
         refuse_live(s, status::BAD_GATEWAY);
         return true;
     }
-    let sys = &*s.syscalls;
-    let x = &mut s.client.ex;
-    if x.out_box.holding() && !x.out_box.flush(sys, x.response_chan, &x.out_rec) {
+    if !out_free(s) {
         return false;
     }
+    let x = &mut s.client.ex;
     if x.out_len == 0 {
         x.out_len = HDR as u16;
         x.out_head = 0;
@@ -1298,13 +1358,13 @@ pub(crate) unsafe fn end(s: &mut HttpState) -> bool {
 /// Refuse the exchange in flight with `code`, raised here, before any of its
 /// response has gone.
 unsafe fn refuse_live(s: &mut HttpState, code: u16) {
-    let sys = &*s.syscalls;
     let x = &mut s.client.ex;
     x.out_len = 0;
     x.ended = 1;
     if let Some(n) = exchange_http::write_refusal(&x.id, code, &mut x.out_rec) {
-        x.out_box.send(sys, x.response_chan, &x.out_rec, n);
+        out_send(s, n);
     }
+    let x = &mut s.client.ex;
     if !x.out_box.holding() {
         x.live = 0;
     }
@@ -1361,14 +1421,14 @@ pub(crate) unsafe fn fail(s: &mut HttpState, why: u8) {
 
 /// Place an owed ABORT now if the outbox allows.
 unsafe fn service_abort(s: &mut HttpState) {
-    let sys = &*s.syscalls;
     let x = &mut s.client.ex;
     if x.abort_owed == 0 || x.out_box.holding() {
         return;
     }
     if let Some(n) = write_abort(&x.id, x.abort_owed, &mut x.out_rec) {
-        x.out_box.send(sys, x.response_chan, &x.out_rec, n);
+        out_send(s, n);
     }
+    let x = &mut s.client.ex;
     x.abort_owed = 0;
     if !x.out_box.holding() {
         x.live = 0;
@@ -1455,19 +1515,39 @@ pub(crate) fn link_restored(s: &mut HttpState) {
 // helper composes one whole record and offers it, or returns false when the
 // record before it is still leaving, in which case nothing was composed.
 
-/// Whether a response record can be composed now.
-#[cfg(feature = "h2")]
+/// Whether a response record can be composed now: the one held, if any, has
+/// left. A held record that can never land is recorded in `refused`, and
+/// nothing is composed behind it.
 pub(crate) unsafe fn out_free(s: &mut HttpState) -> bool {
     let sys = &*s.syscalls;
     let x = &mut s.client.ex;
-    !x.out_box.holding() || x.out_box.flush(sys, x.response_chan, &x.out_rec)
+    match x.out_box.flush(sys, x.response_chan, &x.out_rec) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            x.refused = rc;
+            false
+        }
+    }
 }
 
-#[cfg(feature = "h2")]
+/// Offer the `n`-byte response record composed in `out_rec`: placed now, or
+/// held for [`out_free`]. One that can never land is recorded in `refused`,
+/// and nothing more is sent this step.
 unsafe fn out_send(s: &mut HttpState, n: usize) {
     let sys = &*s.syscalls;
     let x = &mut s.client.ex;
-    x.out_box.send(sys, x.response_chan, &x.out_rec, n);
+    if x.refused != 0 {
+        return;
+    }
+    if let Err(rc) = x.out_box.send(sys, x.response_chan, &x.out_rec, n) {
+        x.refused = rc;
+    }
+}
+
+/// The answer a record `response_out` can never carry was refused with, or
+/// 0. The step fails with it.
+pub(crate) fn refused(s: &HttpState) -> i32 {
+    s.client.ex.refused
 }
 
 /// The response HEAD for `id` from the fields [`note_field`] recorded.
@@ -1610,7 +1690,7 @@ pub(crate) unsafe fn drain(s: &mut HttpState) {
             x.ended = 1;
             x.abort_owed = abort::DRAINING;
             service_abort(s);
-        } else {
+        } else if out_free(s) {
             refuse_live(s, status::SERVICE_UNAVAILABLE);
         }
     }

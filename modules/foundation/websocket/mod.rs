@@ -246,7 +246,12 @@ fluxor_rt::module_facts! {
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
-        (*(state as *mut WsState)).draining = 1;
+        let s = &mut *(state as *mut WsState);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
         0
     }
 }
@@ -723,8 +728,124 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if done {
             StepReturn::Done
         } else {
+            arm_wake(s, sys, now);
             StepReturn::Continue
         }
+    }
+}
+
+/// The longest one armed wait runs; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Whether `chan` holds bytes to read.
+unsafe fn readable(sys: &SyscallTable, chan: i32) -> bool {
+    if chan < 0 {
+        return false;
+    }
+    let poll = (sys.channel_poll)(chan, 0x01);
+    poll > 0 && (poll as u32 & 0x01) != 0
+}
+
+/// Whether `chan` has room to write. A poll that finds none arms the wake
+/// for when it drains.
+unsafe fn writable(sys: &SyscallTable, chan: i32) -> bool {
+    if chan < 0 {
+        return false;
+    }
+    let poll = (sys.channel_poll)(chan, 0x02);
+    poll > 0 && (poll as u32 & 0x02) != 0
+}
+
+/// Whether link `i` can take a message to send now.
+fn takes_message(s: &WsState, i: usize) -> bool {
+    let l = &s.links[i];
+    l.phase == WsPhase::Ready && l.closing == 0 && l.req_sent == l.req_len
+}
+
+/// Whether link `i` holds a whole frame `drain_messages` would act on now.
+fn frame_waiting(s: &WsState, i: usize) -> bool {
+    let l = &s.links[i];
+    if !takes_message(s, i) || l.assembled_ready != 0 {
+        return false;
+    }
+    match ws_decode_header(&l.acc[..l.acc_len as usize]) {
+        WsHeaderParse::Incomplete => false,
+        WsHeaderParse::Invalid => true,
+        WsHeaderParse::Header(h) => {
+            h.masked
+                || h.payload_len > MESSAGE_MAX as u64
+                || h.header_len + h.payload_len as usize <= l.acc_len as usize
+        }
+    }
+}
+
+/// Arm what the next step waits on.
+///
+/// Each step bounds what it reads and sends, so work it left is a reason to
+/// step again: transport frames with room to take them, an open record, a
+/// message (held or unread) for a link that can now carry it, request bytes,
+/// whole frames a budget stopped short of, staged bytes the transport will
+/// take, and a link waiting to dial. Otherwise the module sleeps to its
+/// earliest deadline: a connect, an upgrade reply, or a close handshake. A
+/// write a full channel refused, or a poll that found one full, wakes it when
+/// the channel drains.
+unsafe fn arm_wake(s: &WsState, sys: &SyscallTable, now: u64) {
+    let mut more = room_for_a_frame(s) && readable(sys, s.net_in);
+    if s.draining == 0 {
+        more = more || readable(sys, s.open_in);
+        if s.ws_in >= 0 {
+            more = more
+                || if s.pending_len == 0 {
+                    readable(sys, s.ws_in)
+                } else {
+                    let i = wsf::conn_id(&s.pending) as usize;
+                    i >= WS_LINKS || takes_message(s, i)
+                };
+        }
+        more = more
+            || (s.request_in >= 0
+                && (0..WS_LINKS).any(|i| takes_message(s, i))
+                && readable(sys, s.request_in));
+        // A dial the transport refused waits for it to drain: the poll that
+        // finds it full arms that wake.
+        more = more
+            || (dialling(s).is_none()
+                && (0..WS_LINKS)
+                    .any(|i| s.links[i].phase == WsPhase::Disconnected && s.links[i].wanted != 0)
+                && writable(sys, s.net_out));
+    }
+    let mut i = 0usize;
+    while !more && i < WS_LINKS {
+        let l = &s.links[i];
+        more = frame_waiting(s, i)
+            || (l.conn_present != 0 && l.req_sent < l.req_len && writable(sys, s.net_out));
+        i += 1;
+    }
+    if more {
+        dev_wake_self(sys);
+        return;
+    }
+    let mut due = u64::MAX;
+    for l in s.links.iter() {
+        match l.phase {
+            // A budget is exceeded once strictly more than it has passed.
+            WsPhase::Connecting => {
+                due = due.min(l.started_ms.saturating_add(CONNECT_TIMEOUT_MS + 1))
+            }
+            WsPhase::AwaitUpgrade => {
+                due = due.min(l.started_ms.saturating_add(REPLY_TIMEOUT_MS + 1))
+            }
+            _ => {}
+        }
+        if l.closing == 2 {
+            due = due.min(l.close_started_ms.saturating_add(CLOSE_TIMEOUT_MS));
+        }
+    }
+    if due != u64::MAX {
+        dev_wake_in(
+            sys,
+            (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
+        );
     }
 }
 

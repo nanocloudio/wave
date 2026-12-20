@@ -482,7 +482,12 @@ unsafe fn params_body_len(p: *const u8, len: usize) -> usize {
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
-        (*(state as *mut SmtpState)).draining = 1;
+        let s = &mut *(state as *mut SmtpState);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
         0
     }
 }
@@ -1730,6 +1735,56 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             return StepReturn::Done;
         }
+        arm_wake(s, now);
         StepReturn::Continue
     }
+}
+
+/// The longest one armed wait runs; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Arm what the next step waits on.
+///
+/// Work this step left for the next: request records still unread, a credit
+/// grant decided after the records were taken, and the next span of a body
+/// once the last one went. Otherwise the module sleeps to the deadline of the
+/// phase it is in: the account read, the connect or the reply awaited. A
+/// write a full channel refused wakes it when the channel drains, and an
+/// account the provider is still reading when the provider completes.
+unsafe fn arm_wake(s: &SmtpState, now: u64) {
+    let sys = &*s.syscalls;
+    let takes = s.request_in >= 0 && s.response_out >= 0 && s.ctl_len == 0 && s.refusal == 0;
+    let records = takes && {
+        let poll = (sys.channel_poll)(s.request_in, 0x01);
+        poll > 0 && (poll as u32 & 0x01) != 0
+    };
+    let credit = takes && s.credit_owed != 0 && s.answerable != 0 && s.abandoned == 0;
+    let body = s.phase == SmtpPhase::Body
+        && s.conn_present != 0
+        && s.req_sent == s.req_len
+        && !s.stuff.terminated()
+        && if s.answerable == 0 && !s.pbody.is_null() {
+            true
+        } else {
+            s.chunk_len != 0 || s.more_body == 0
+        };
+    if records || credit || body {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.op_active == 0 {
+        return;
+    }
+    let budget = match s.phase {
+        SmtpPhase::Disconnected if s.res_produced == 0 && s.account_len != 0 => REPLY_TIMEOUT_MS,
+        SmtpPhase::Disconnected | SmtpPhase::Done | SmtpPhase::Failed => return,
+        SmtpPhase::Connecting => CONNECT_TIMEOUT_MS,
+        _ => REPLY_TIMEOUT_MS,
+    };
+    // A budget is exceeded once strictly more than it has passed.
+    let due = s.started_ms.saturating_add(budget + 1);
+    dev_wake_in(
+        sys,
+        (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
+    );
 }

@@ -89,6 +89,10 @@ struct State {
     /// gated on `dev_millis` since this adapter has no per-step counter).
     tlm: TlmCounters,
     tlm_last_ms: u64,
+    /// The counters as the last metrics carried them: bytes counted since
+    /// are what keep the beat armed.
+    tlm_sent_in: u32,
+    tlm_sent_out: u32,
     active_conn_id: u32,
     has_conn: bool,
     /// Outbound retry buffer: a fully-framed WsFrame waiting to be
@@ -149,6 +153,8 @@ pub extern "C" fn module_new(
     s.rx_out = unsafe { dev_channel_port(sys_ref, 1, 1) };
     s.tlm = TlmCounters::new();
     s.tlm_last_ms = 0;
+    s.tlm_sent_in = 0;
+    s.tlm_sent_out = 0;
     // `CONN_UNCLAIMED` (all ones) is stamped on outbound envelopes when no
     // inbound frame has arrived yet. The HTTP server's
     // `ws_drain_fanout_input` recognises the sentinel and delivers to the
@@ -163,6 +169,30 @@ pub extern "C" fn module_new(
     s.scratch = [0u8; FRAME_BUF_BYTES];
     s.rx_scratch_len = 0;
     0
+}
+
+/// How often the byte counters go out while telemetry is collected.
+const TLM_PERIOD_MS: u64 = 5000;
+
+/// Arm the metrics beat, and only while it has something to say: telemetry
+/// is collected and bytes moved since the last metrics. Everything else this
+/// module waits on is an input write or an output draining, which wake it by
+/// themselves.
+fn arm_wake(s: &State) {
+    // SAFETY: `s.syscalls` was null-checked by `module_step`; the table
+    // outlives the call.
+    unsafe {
+        let sys = &*s.syscalls;
+        if !dev_telemetry_enabled(sys) {
+            return;
+        }
+        if s.tlm.bytes_in == s.tlm_sent_in && s.tlm.bytes_out == s.tlm_sent_out {
+            return;
+        }
+        let due = s.tlm_last_ms.wrapping_add(TLM_PERIOD_MS);
+        let left = due.saturating_sub(dev_millis(sys)).min(TLM_PERIOD_MS);
+        dev_wake_in(sys, left as u32 * 1000);
+    }
 }
 
 /// Module-scope telemetry: emit cumulative `bytes_in` / `bytes_out` counters to
@@ -181,7 +211,7 @@ fn maybe_emit_telemetry(s: &mut State) {
             return;
         }
         let now = dev_millis(sys);
-        if now.wrapping_sub(s.tlm_last_ms) < 5000 {
+        if now.wrapping_sub(s.tlm_last_ms) < TLM_PERIOD_MS {
             return;
         }
         s.tlm_last_ms = now;
@@ -194,6 +224,8 @@ fn maybe_emit_telemetry(s: &mut State) {
         let counter = abi::contracts::telemetry::METRIC_COUNTER;
         dev_telemetry_metric(sys, -1, midx, t, counter, 0, s.tlm.bytes_in as u64);
         dev_telemetry_metric(sys, -1, midx, t, counter, 1, s.tlm.bytes_out as u64);
+        s.tlm_sent_in = s.tlm.bytes_in;
+        s.tlm_sent_out = s.tlm.bytes_out;
     }
 }
 
@@ -474,6 +506,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
+    arm_wake(s);
     StepReturn::Continue
 }
 

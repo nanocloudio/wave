@@ -664,6 +664,15 @@ pub(crate) unsafe fn step_mux_client(s: &mut super::super::HttpState) -> StepRet
             s.client.fail_cause = super::CAUSE_TIMEOUT;
         }
         (*c).state = H3ClientState::Failed;
+    } else if !(*c).body_emitted && (*c).state != H3ClientState::Failed {
+        let total = (s.client.request_start_ms, s.client.client_total_ms);
+        let stall = (s.client.progress_ms, s.client.client_stall_ms);
+        super::super::wake_after(s, total.0, u64::from(total.1));
+        super::super::wake_after(s, stall.0, u64::from(stall.1));
+        if (*c).fin_sent && (*c).status == 0 {
+            let head = (s.client.response_start_ms, s.client.client_header_ms);
+            super::super::wake_after(s, head.0, u64::from(head.1));
+        }
     }
     if (*c).state == H3ClientState::Failed {
         #[cfg(feature = "exchange")]

@@ -96,14 +96,59 @@ pub(crate) const REQUEST_BODY_SIZE: usize = 256;
 #[cfg(feature = "exchange")]
 pub(crate) const REQUEST_BODY_SIZE: usize = super::exchange::PAYLOAD_MAX;
 
+/// The client's share of the step's progress mark beyond the exchange
+/// fields the module root folds: the graph-driven provider, its HTTP/2
+/// streams, and the HTTP/3 exchange.
+pub(crate) fn progress_mark(s: &HttpState) -> u64 {
+    let m = u64::from(s.client.response.has_head());
+    #[cfg(feature = "exchange")]
+    let m = super::fold(m, provider::progress_mark(s));
+    #[cfg(all(feature = "exchange", feature = "h2"))]
+    let m = super::fold(m, h2_streams::progress_mark(s));
+    #[cfg(feature = "h3")]
+    // SAFETY: null, or the block `alloc_h3` initialised and never frees.
+    let m = match unsafe { s.h3_client.as_ref() } {
+        Some(c) => {
+            let m = super::fold(
+                m,
+                c.state as u64
+                    | u64::from(c.request_sent) << 8
+                    | u64::from(c.fin_sent) << 9
+                    | u64::from(c.body_emitted) << 10
+                    | (c.request_offset as u64) << 16,
+            );
+            let m = super::fold(m, c.recv_len as u64 | (c.body_len as u64) << 32);
+            super::fold(m, c.total_body)
+        }
+        None => m,
+    };
+    m
+}
+
 /// The connect timeout in force, in the client's clock unit.
 pub(crate) fn connect_timeout(s: &HttpState) -> u64 {
     u64::from(super::connect_timeout_ms(s))
 }
 
 /// Whether a dial may go now: no back-off is pending, or it has run out.
-pub(crate) fn dial_due(s: &HttpState, now: u64) -> bool {
-    s.client.dial_retries == 0 || now >= s.client.dial_due_ms
+/// While one is pending the step's wake is armed for its end.
+pub(crate) fn dial_due(s: &mut HttpState, now: u64) -> bool {
+    if s.client.dial_retries == 0 || now >= s.client.dial_due_ms {
+        return true;
+    }
+    super::wake_by(s, s.client.dial_due_ms);
+    false
+}
+
+/// Whether a dial begun at `start` has run past the connect timeout at
+/// `now`; while it has not, the step's wake is armed for when it will.
+pub(crate) fn connect_expired(s: &mut HttpState, start: u64, now: u64) -> bool {
+    let timeout = connect_timeout(s);
+    if now.wrapping_sub(start) >= timeout {
+        return true;
+    }
+    super::wake_after(s, start, timeout);
+    false
 }
 
 /// The clock a dial's connect timeout runs from: the first attempt's, kept

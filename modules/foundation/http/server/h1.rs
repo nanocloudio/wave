@@ -55,7 +55,7 @@ use super::routes::{
 };
 use super::ws::{
     begin_ws_upgrade, ws_begin_close, ws_compose_accept, ws_drain_fanout_input, ws_offer_admission,
-    ws_poll_admission, ws_report_event, ws_validate_upgrade, AdmitPoll, WS_ADMIT_TIMEOUT_TICKS,
+    ws_poll_admission, ws_report_event, ws_validate_upgrade, AdmitPoll, WS_ADMIT_TIMEOUT_MS,
 };
 use super::ws::{
     http_status_line, ws_process_inbound, ws_queue_envelope_on_active, RETAINED_ENVELOPE_HDR,
@@ -80,10 +80,9 @@ use super::{
 #[cfg(feature = "h2")]
 use super::{cur_h2_mut, ensure_h2_state};
 
-/// Steps an fs wait may answer "not now" before the server gives up on it
-/// (~30 s on pi5 4 kHz). Each wait — open, stat/seek, a directory walk —
-/// starts its own count.
-pub(crate) const FS_WAIT_TIMEOUT_TICKS: u16 = 1500;
+/// How long an fs wait may answer "not now" before the server gives up on
+/// it. Each wait — open, stat/seek, a directory walk — starts its own clock.
+pub(crate) const FS_WAIT_TIMEOUT_MS: u64 = 30_000;
 
 /// The fs contract's "not decided yet" answers: `RETRY` (nothing taken, ask
 /// again) and `IN_PROGRESS` (taken, re-ask the same request). Neither is a
@@ -109,15 +108,23 @@ unsafe fn source_failed(s: &mut HttpState) {
     }
 }
 
-/// Count one pending answer against the current fs wait. True once the
-/// wait has run past `FS_WAIT_TIMEOUT_TICKS`.
+/// Charge one pending answer to the current fs wait, whose clock starts at
+/// its first. True once the wait has run past `FS_WAIT_TIMEOUT_MS`;
+/// otherwise the step's wake is armed for when it will have.
 unsafe fn fs_wait_expired(s: &mut HttpState) -> bool {
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.fs_stat_ticks = cur.fs_stat_ticks.saturating_add(1);
-        cur.fs_stat_ticks >= FS_WAIT_TIMEOUT_TICKS
-    } else {
-        false
+    let now = s.server.now_ms;
+    let Some(cur) = cur_slot_mut(s) else {
+        return false;
+    };
+    if cur.fs_wait_since_ms == 0 {
+        cur.fs_wait_since_ms = now.max(1);
     }
+    let since = cur.fs_wait_since_ms;
+    if now.saturating_sub(since) >= FS_WAIT_TIMEOUT_MS {
+        return true;
+    }
+    super::super::wake_after(s, since, FS_WAIT_TIMEOUT_MS);
+    false
 }
 
 /// An FS_OPEN / FS_OPENDIR in `DispatchRoute` answered pending: no handle
@@ -316,7 +323,7 @@ unsafe fn begin_fs_root(s: &mut HttpState) -> StepReturn {
         cur.fs_file = file;
         cur.fs_sent = 0;
         cur.fs_total = 0;
-        cur.fs_stat_ticks = 0;
+        cur.fs_wait_since_ms = 0;
         cur.phase = Phase::AwaitFsStat;
     }
     StepReturn::Continue
@@ -1170,7 +1177,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.keepalive = if keepalive { 1 } else { 0 };
                         cur.header_end_off = head_len as u16;
-                        cur.fs_stat_ticks = 0;
+                        cur.fs_wait_since_ms = 0;
                         cur.phase = Phase::DispatchRoute;
                         let flags = match header_ctx {
                             Some((tid, pid, flags)) => {
@@ -1248,7 +1255,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 reqbody::BodyStep::Done => {
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.body_pending = 0;
-                        cur.fs_stat_ticks = 0;
+                        cur.fs_wait_since_ms = 0;
                         cur.phase = Phase::DispatchRoute;
                     }
                     return StepReturn::Burst;
@@ -1637,7 +1644,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         cur.fs_total = 0;
                     }
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.fs_stat_ticks = 0;
+                        cur.fs_wait_since_ms = 0;
                     }
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.phase = Phase::AwaitFsStat;
@@ -1817,7 +1824,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             cur.fs_file = file;
                             cur.fs_sent = 0;
                             cur.fs_total = 0;
-                            cur.fs_stat_ticks = 0;
+                            cur.fs_wait_since_ms = 0;
                             cur.phase = Phase::AwaitFsStat;
                         }
                         return StepReturn::Continue;
@@ -1877,7 +1884,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         cur.fs_file = dir_file;
                         cur.fs_sent = prefix.len() as u32;
                         cur.fs_total = 0;
-                        cur.fs_stat_ticks = 0;
+                        cur.fs_wait_since_ms = 0;
                         cur.phase = Phase::FsList;
                     }
                     return StepReturn::Burst;
@@ -1914,7 +1921,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             cur.ws_accept = accept;
                             cur.ws_admit_pending = 1;
                             cur.ws_admit_sent = 0;
-                            cur.ws_admit_ticks = 0;
+                            cur.ws_admit_since_ms = 0;
                             cur.ws_fan_out = 1;
                             // Session semantics: a fresh connection must never
                             // be replayed a previous one's frames.
@@ -2001,12 +2008,20 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                 }
                 AdmitPoll::Waiting => {
-                    let expired = if let Some(cur) = cur_slot_mut(s) {
-                        cur.ws_admit_ticks = cur.ws_admit_ticks.saturating_add(1);
-                        cur.ws_admit_ticks >= WS_ADMIT_TIMEOUT_TICKS
-                    } else {
-                        false
+                    let now = s.server.now_ms;
+                    let since = match cur_slot_mut(s) {
+                        Some(cur) => {
+                            if cur.ws_admit_since_ms == 0 {
+                                cur.ws_admit_since_ms = now.max(1);
+                            }
+                            cur.ws_admit_since_ms
+                        }
+                        None => now,
                     };
+                    let expired = now.saturating_sub(since) >= WS_ADMIT_TIMEOUT_MS;
+                    if !expired {
+                        super::super::wake_after(s, since, WS_ADMIT_TIMEOUT_MS);
+                    }
                     if expired {
                         // The refusal is this module's, and it says so rather
                         // than leaving the peer holding an upgrade forever.
@@ -2035,7 +2050,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             //   NO_DEVICE → fetch failed; commit 502.
             //   RETRY → not decided yet (headers in flight, entry not
             //            cached); keep polling up to
-            //            `FS_WAIT_TIMEOUT_TICKS`, then 504.
+            //            `FS_WAIT_TIMEOUT_MS`, then 504.
             use super::super::abi::kernel_abi::answer;
             let sys = &*s.syscalls;
             let mut stat = [0u8; fs::stat::LEN];
@@ -2613,10 +2628,14 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 None => return StepReturn::Continue,
             };
             // A redial waits out its back-off, holding no dial ownership.
-            let now = dev_millis(&*s.syscalls) as u32;
-            if cur_slot(s).is_some_and(|c| {
-                c.proxy_dial_retries != 0 && (c.proxy_dial_due_ms.wrapping_sub(now) as i32) > 0
-            }) {
+            let now_ms = dev_millis(&*s.syscalls);
+            let now = now_ms as u32;
+            let backoff = cur_slot(s)
+                .filter(|c| c.proxy_dial_retries != 0)
+                .map(|c| c.proxy_dial_due_ms.wrapping_sub(now) as i32)
+                .filter(|left| *left > 0);
+            if let Some(left) = backoff {
+                super::super::wake_by(s, now_ms.saturating_add(left as u64));
                 return StepReturn::Continue;
             }
             if s.server.proxy_connect_owner >= 0 && s.server.proxy_connect_owner != me {
@@ -2665,11 +2684,14 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 }
                 return StepReturn::Burst;
             }
-            let now = dev_millis(&*s.syscalls) as u32;
-            if now.wrapping_sub(start) >= super::super::connect_timeout_ms(s) {
+            let now_ms = dev_millis(&*s.syscalls);
+            let elapsed = (now_ms as u32).wrapping_sub(start);
+            let timeout = super::super::connect_timeout_ms(s);
+            if elapsed >= timeout {
                 proxy_connect_failed(s);
                 return StepReturn::Burst;
             }
+            super::super::wake_by(s, now_ms.saturating_add(u64::from(timeout - elapsed)));
             return StepReturn::Continue;
         }
 

@@ -297,6 +297,92 @@ struct S3State {
     records_stale: u32,
     /// Records that do not parse (dropped).
     records_malformed: u32,
+    /// The earliest clock deadline (`dev_millis`) the step tested and found
+    /// not yet due; `u64::MAX` when none.
+    wake_ms: u64,
+}
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Note a progress deadline running `budget` ms from `progress_ms`: it fires
+/// once the idle time is past it, and the step's wake is armed for then.
+fn wake_after(s: &mut S3State, budget: u64) {
+    let at = s.progress_ms.saturating_add(budget).saturating_add(1);
+    if at < s.wake_ms {
+        s.wake_ms = at;
+    }
+}
+
+/// A fold of what a step moves: the transport, the bytes either way, the
+/// records in and out, and the exchange's stage and credits. Unchanged
+/// across a step, the step made no progress.
+fn progress_mark(s: &S3State) -> u64 {
+    let f = |h: u64, v: u64| h.wrapping_mul(0x100_0000_01B3) ^ v;
+    let mut h = u64::from(s.phase)
+        | u64::from(s.conn_present) << 8
+        | u64::from(s.cmd) << 16
+        | u64::from(s.eof) << 24
+        | u64::from(s.ex) << 32
+        | u64::from(s.rs) << 40
+        | u64::from(s.pend_overrun) << 48
+        | u64::from(s.out_terminal) << 56;
+    h = f(
+        h,
+        u64::from(s.head_queued)
+            | u64::from(s.final_queued) << 8
+            | u64::from(s.req_sent) << 16
+            | u64::from(s.in_queue) << 24
+            | u64::from(s.head_owed) << 32
+            | u64::from(s.head_sent) << 40
+            | u64::from(s.abort_owed) << 48
+            | u64::from(s.sfx_len) << 56,
+    );
+    h = f(
+        h,
+        u64::from(s.rx_at) | u64::from(s.rx_end) << 16 | u64::from(s.inrec_len) << 32,
+    );
+    h = f(
+        h,
+        u64::from(s.pend_len) | u64::from(s.cmd_len) << 16 | u64::from(s.out_len) << 32,
+    );
+    h = f(
+        h,
+        u64::from(s.tx_len) | u64::from(s.tx_sent) << 16 | u64::from(s.data_len) << 32,
+    );
+    h = f(
+        h,
+        u64::from(s.data_sent)
+            | u64::from(s.chunk_len) << 16
+            | u64::from(s.resp_head_len) << 32
+            | u64::from(s.sfx_sent) << 48,
+    );
+    h = f(h, u64::from(s.status_owed) | u64::from(s.credit_owed) << 16);
+    h = f(h, s.req_got ^ s.req_credit.rotate_left(32));
+    h = f(h, s.resp_credit ^ s.resp_remaining.rotate_left(32));
+    h = f(h, s.pend_credit);
+    h = f(h, u64::from(s.admitted) | u64::from(s.terminated) << 32);
+    f(
+        h,
+        u64::from(s.records_stale) | u64::from(s.records_malformed) << 32,
+    )
+}
+
+/// Arm the wake a step leaves: progress runs the next pass, and otherwise
+/// the earliest progress deadline the step tested. Frames in, records in,
+/// and an output that drains after a refused write wake the module through
+/// the kernel.
+unsafe fn arm_wake(s: &S3State, mark: u64, now: u64) {
+    let sys = &*s.syscalls;
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.wake_ms == u64::MAX {
+        return;
+    }
+    let wait_ms = s.wake_ms.saturating_sub(now).min(WAIT_MAX_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
 }
 
 /// Driven-mode conservation snapshot.
@@ -403,7 +489,12 @@ pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     }
     // SAFETY: the kernel passes the state buffer `module_new` initialised.
     unsafe {
-        (*(state as *mut S3State)).draining = 1;
+        let s = &mut *(state as *mut S3State);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
     }
     0
 }
@@ -1674,8 +1765,10 @@ fn check_deadlines(s: &mut S3State, now: u64) {
         } else {
             REPLY_TIMEOUT_MS
         };
-        if matches!(s.phase, CONNECTING | OPEN) && idle > budget {
-            if s.resp_head_len > 0 {
+        if matches!(s.phase, CONNECTING | OPEN) {
+            if idle <= budget {
+                wake_after(s, budget);
+            } else if s.resp_head_len > 0 {
                 probe_finish(s, now);
             } else {
                 probe_fail(s, now);
@@ -1684,16 +1777,25 @@ fn check_deadlines(s: &mut S3State, now: u64) {
         return;
     }
     match s.ex {
-        EX_DIAL if s.phase == CONNECTING && idle > CONNECT_TIMEOUT_MS => {
-            // 504: the endpoint did not answer the dial in time.
-            fail_exchange(s, 504, abort::STALLED, now);
+        EX_DIAL if s.phase == CONNECTING => {
+            if idle > CONNECT_TIMEOUT_MS {
+                // 504: the endpoint did not answer the dial in time.
+                fail_exchange(s, 504, abort::STALLED, now);
+            } else {
+                wake_after(s, CONNECT_TIMEOUT_MS);
+            }
         }
         EX_OPEN => {
-            if waiting_on_caller(s) {
-                if idle > CALLER_TIMEOUT_MS {
-                    abort_exchange(s, abort::STALLED, now);
-                }
-            } else if idle > REPLY_TIMEOUT_MS {
+            let budget = if waiting_on_caller(s) {
+                CALLER_TIMEOUT_MS
+            } else {
+                REPLY_TIMEOUT_MS
+            };
+            if idle <= budget {
+                wake_after(s, budget);
+            } else if budget == CALLER_TIMEOUT_MS {
+                abort_exchange(s, abort::STALLED, now);
+            } else {
                 // 504: reachable but silent past the budget, a different fact
                 // from a dead transport.
                 fail_exchange(s, 504, abort::STALLED, now);
@@ -1787,6 +1889,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: set from a non-null pointer in `module_new`.
     let now = unsafe { dev_millis(&*s.syscalls) };
+    s.wake_ms = u64::MAX;
+    let mark = progress_mark(s);
 
     // A transport command `net_out` refused earlier goes first, before
     // anything can stage another over it.
@@ -1827,5 +1931,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     {
         return StepReturn::Done;
     }
+    // SAFETY: the syscall table set in `module_new`.
+    unsafe { arm_wake(s, mark, now) };
     StepReturn::Continue
 }

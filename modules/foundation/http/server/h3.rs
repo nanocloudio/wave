@@ -437,6 +437,51 @@ pub(crate) unsafe fn h3_state<'a>(s: &super::super::HttpState) -> Option<&'a mut
     unsafe { s.h3.as_mut() }
 }
 
+/// The HTTP/3 share of the step's progress mark: each stream's state and
+/// buffers, its exchange, and the sessions' occupancy.
+pub(crate) unsafe fn progress_mark(s: &super::super::HttpState) -> u64 {
+    let Some(st) = h3_state(s) else {
+        return 0;
+    };
+    let mut m = u64::from(st.refused_len) | u64::from(st.draining) << 8;
+    for sl in st.slots.iter() {
+        if !sl.allocated {
+            continue;
+        }
+        m = super::super::fold(
+            m,
+            sl.state as u64
+                | u64::from(sl.headers_sent) << 8
+                | u64::from(sl.body_done) << 9
+                | u64::from(sl.close_pending) << 10
+                | u64::from(sl.closed_out) << 11
+                | u64::from(sl.stop_owed) << 12
+                | u64::from(sl.have_request) << 13
+                | u64::from(sl.abort_due) << 16
+                | (sl.ack_owed as u64) << 32,
+        );
+        m = super::super::fold(m, sl.send_len as u64 | (sl.send_off as u64) << 32);
+        m = super::super::fold(m, sl.rx_len as u64 | (sl.recv_hdr_len as u64) << 32);
+        m = super::super::fold(m, sl.data_rem ^ sl.body_total.rotate_left(32));
+        m = super::super::fold(m, sl.tmpl_pos as u64 | (sl.ws_pos as u64) << 32);
+        #[cfg(feature = "app")]
+        {
+            m = super::super::fold(m, sl.app.mark());
+            m = super::super::fold(m, sl.app_queue.mark());
+        }
+    }
+    for sess in st.sessions.iter() {
+        m = super::super::fold(
+            m,
+            u64::from(sess.allocated)
+                | u64::from(sess.settings_sent) << 1
+                | u64::from(sess.idle_close) << 2
+                | u64::from(sess.peer_goaway) << 3,
+        );
+    }
+    m
+}
+
 impl H3State {
     pub const fn new() -> Self {
         Self {
@@ -2305,6 +2350,9 @@ unsafe fn drive_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx:
     }
     // The application holds the turn and has let it lapse.
     let sl = &st.slots[idx];
+    if sl.app.deadline_ms != 0 {
+        super::super::wake_by(s, sl.app.deadline_ms);
+    }
     if sl.app.deadline_ms != 0 && s.server.now_ms >= sl.app.deadline_ms {
         s.server.app_timeouts = s.server.app_timeouts.wrapping_add(1);
         super::app::abort(s, id, abort_reason::STALLED);
@@ -4526,6 +4574,13 @@ unsafe fn sweep_idle_sessions(s: &mut super::super::HttpState) {
         {
             st.sessions[si].idle_close = true;
             super::count_deadline(s, super::DeadlineKind::Idle);
+        } else if sess.allocated
+            && sess.is_h3
+            && !sess.idle_close
+            && !st.draining
+            && !session_has_live_stream(st, si)
+        {
+            super::super::wake_after(s, sess.progress_ms, limit);
         }
         si += 1;
     }

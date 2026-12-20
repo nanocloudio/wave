@@ -183,7 +183,12 @@ fluxor_rt::module_facts! { state: MailState }
 #[link_section = ".text.module_drain"]
 pub unsafe extern "C" fn module_drain(state: *mut u8) -> i32 {
     unsafe {
-        (*(state as *mut MailState)).draining = 1;
+        let s = &mut *(state as *mut MailState);
+        s.draining = 1;
+        // The drain's first step is the next pass's.
+        if !s.syscalls.is_null() {
+            dev_wake_self(&*s.syscalls);
+        }
         0
     }
 }
@@ -1003,6 +1008,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut MailState);
         let sys = &*s.syscalls;
+        let was_active = s.active;
 
         pump_requests(s);
 
@@ -1054,6 +1060,46 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         {
             return StepReturn::Done;
         }
+        arm_wake(s, was_active != 0 && s.active == 0);
         StepReturn::Continue
+    }
+}
+
+/// Whether the record at the front of `rec` is still short of bytes the
+/// top-up in [`pump_requests`] would read for it.
+fn wants_bytes(s: &MailState) -> bool {
+    let have = s.rec_len as usize;
+    match declared_len(&s.rec[..have]) {
+        Some(need) => have < REC_BUF && (have as u64) < need,
+        None => have < REC_BUF,
+    }
+}
+
+/// Wake for the next step when this one left work it can do: a record taken
+/// (the next waits behind it), a message retired (a record held for the next
+/// message can start it), unread input, or a record owed to an output that
+/// will take it now. An output that will not take one is armed to wake this
+/// module by the poll that found it full.
+unsafe fn arm_wake(s: &MailState, retired: bool) {
+    let sys = &*s.syscalls;
+    let owed = |chan: i32| {
+        let poll = (sys.channel_poll)(chan, 0x02);
+        poll > 0 && (poll as u32 & 0x02) != 0
+    };
+    let blocked = s.facts_owed != 0 || s.body_owed != 0 || s.part_facts_owed != 0;
+    let more = if blocked {
+        (s.facts_owed != 0 && owed(s.facts_out))
+            || (s.part_facts_owed != 0 && owed(s.facts_out))
+            || (s.body_owed != 0 && owed(s.body_out))
+    } else {
+        retired
+            || s.rec_taken > 0
+            || (s.draining == 0 && s.message_in >= 0 && wants_bytes(s) && {
+                let poll = (sys.channel_poll)(s.message_in, 0x01);
+                poll > 0 && (poll as u32 & 0x01) != 0
+            })
+    };
+    if more {
+        dev_wake_self(sys);
     }
 }

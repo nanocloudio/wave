@@ -669,7 +669,8 @@ pub(crate) unsafe fn pump(s: &mut HttpState) {
                 }
             }
         }
-        for _ in 0..CTRL_BATCH {
+        let mut read = 0;
+        while read < CTRL_BATCH {
             let poll = (sys.channel_poll)(chan, POLL_IN);
             if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
                 break;
@@ -680,6 +681,11 @@ pub(crate) unsafe fn pump(s: &mut HttpState) {
                 break;
             }
             dispatch_ctrl(s, w, msg, len);
+            read += 1;
+        }
+        // The batch bound left frames waiting: they are read next pass.
+        if read == CTRL_BATCH {
+            super::super::wake_next_pass(s);
         }
     }
 
@@ -764,6 +770,13 @@ unsafe fn maybe_start_swap(s: &mut HttpState) {
     }
 }
 
+/// The anchor's share of the step's progress mark: the swap under way, the
+/// one asked for, and the worker in service.
+pub(crate) fn progress_mark(s: &HttpState) -> u64 {
+    let a = &s.server.sc;
+    u64::from(a.swap_active) | u64::from(a.swap_requested) << 8 | u64::from(a.active_w) << 16
+}
+
 /// The swap window has closed on sessions still short of `RESUMED`, or a
 /// return path has gone quiet: every such session goes back to the old
 /// worker, or is failed if the old worker will not take it.
@@ -779,6 +792,8 @@ unsafe fn enforce_deadlines(s: &mut HttpState) {
         }
         log(s, b"[http] session swap abandoned: deadline");
         check_swap_done(s);
+    } else if s.server.sc.swap_active != 0 {
+        super::super::wake_by(s, s.server.sc.swap_deadline_ms);
     }
     for idx in 0..MAX_CONCURRENT_CONNS {
         let (phase, start) = {
@@ -793,6 +808,8 @@ unsafe fn enforce_deadlines(s: &mut HttpState) {
             let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
             slot.sc_phase = SP_FAILED;
             mon(s, idx, super::super::MON_EV_ERROR, b"", b"not_ready");
+        } else if phase == SP_RESUME_BACK_WAIT {
+            super::super::wake_after(s, start, drain_ms.saturating_mul(3).saturating_add(1));
         }
     }
 }

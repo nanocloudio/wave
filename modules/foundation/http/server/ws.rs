@@ -60,12 +60,11 @@ pub(crate) const RETAINED_BUF_CAP: usize = 16 * 1024;
 /// Per-envelope header in `retained_buf`:
 /// `[opcode:u8][fin:u8][payload_len:u16 LE]`.
 pub(crate) const RETAINED_ENVELOPE_HDR: usize = 4;
-/// Ticks of `module_step` quiescence on `ws_in` before the next
-/// captured envelope wipes the buffer and starts fresh. At a typical
-/// 100µs tick the threshold is ~50 ms — much longer than the gap
-/// between chunks of one decoded frame, much shorter than any
-/// reasonable producer-side state change.
-pub(crate) const RETAIN_RESET_TICKS: u16 = 500;
+/// Quiescence on `ws_in` before the next captured envelope wipes the
+/// buffer and starts fresh: much longer than the gap between chunks of one
+/// decoded frame, much shorter than any reasonable producer-side state
+/// change.
+pub(crate) const RETAIN_RESET_MS: u64 = 50;
 
 // ── Upgrade and framing ───────────────────────────────────────────────────
 
@@ -625,9 +624,9 @@ pub(crate) unsafe fn ws_queue_envelope_on_active(
 }
 
 /// Append a captured envelope to the server-wide retention buffer.
-/// Idle-gap reset: if `retained_idle_ticks > RETAIN_RESET_TICKS`,
-/// wipe the buffer first so the captured snapshot reflects only the
-/// *new* burst (avoids unbounded growth across producer state
+/// Idle-gap reset: if more than `RETAIN_RESET_MS` has passed since the
+/// last capture, wipe the buffer first so the captured snapshot reflects
+/// only the *new* burst (avoids unbounded growth across producer state
 /// changes). Envelopes that won't fit even after a reset are
 /// dropped silently — retention is best-effort.
 pub(crate) unsafe fn retain_capture_envelope(
@@ -661,7 +660,8 @@ pub(crate) unsafe fn retain_capture_envelope(
         return;
     }
     let needed = RETAINED_ENVELOPE_HDR + payload_len;
-    if s.server.retained_idle_ticks > RETAIN_RESET_TICKS {
+    let now = s.server.now_ms;
+    if now.saturating_sub(s.server.retained_at_ms) > RETAIN_RESET_MS {
         s.server.retained_used = 0;
         s.server.retained_envelope_count = 0;
     }
@@ -686,7 +686,7 @@ pub(crate) unsafe fn retain_capture_envelope(
     }
     s.server.retained_used += needed as u32;
     s.server.retained_envelope_count = s.server.retained_envelope_count.saturating_add(1);
-    s.server.retained_idle_ticks = 0;
+    s.server.retained_at_ms = now;
 }
 
 /// Emit the next continuation fragment from the active slot's
@@ -862,7 +862,7 @@ pub(crate) unsafe fn ws_process_inbound(s: &mut HttpState) -> bool {
 ///
 /// A decision that never arrives must not leave a browser holding an upgrade
 /// forever; the refusal is the module's, and it says so.
-pub(crate) const WS_ADMIT_TIMEOUT_TICKS: u16 = 1500;
+pub(crate) const WS_ADMIT_TIMEOUT_MS: u64 = 30_000;
 
 /// Longest subprotocol name a decision may name.
 const WS_PROTOCOL_MAX: usize = 64;
@@ -1200,6 +1200,10 @@ pub(crate) unsafe fn ws_idle_policy(s: &mut HttpState) -> Option<StepReturn> {
             cur.ws_ping_ms = now;
         }
         return Some(StepReturn::Burst);
+    }
+    super::super::wake_after(s, progress, limit);
+    if ping_ms <= progress && send_len == 0 {
+        super::super::wake_after(s, progress, limit / 2);
     }
     None
 }

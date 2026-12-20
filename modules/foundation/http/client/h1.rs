@@ -44,6 +44,19 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
         {
             s.client.fail_cause = CAUSE_TIMEOUT;
             s.client.phase = Phase::Error;
+        } else {
+            if bounded {
+                let (at, ms) = (s.client.request_start_ms, s.client.client_total_ms);
+                super::super::wake_after(s, at, u64::from(ms));
+            }
+            if waiting_head {
+                let (at, ms) = (s.client.response_start_ms, s.client.client_header_ms);
+                super::super::wake_after(s, at, u64::from(ms));
+            }
+            if moving {
+                let (at, ms) = (s.client.progress_ms, s.client.client_stall_ms);
+                super::super::wake_after(s, at, u64::from(ms));
+            }
         }
     }
     loop {
@@ -228,9 +241,8 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         }
                     }
                 }
-                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms)
-                    >= super::connect_timeout(s)
-                {
+                let start = s.client.connect_start_ms;
+                if super::connect_expired(s, start, dev_millis(sys)) {
                     super::dial_settled(s);
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = CAUSE_CONNECT;
@@ -517,14 +529,14 @@ pub(crate) unsafe fn idle(s: &mut HttpState) {
         return;
     }
     let sys = &*s.syscalls;
-    if s.client.conn_present != 0
-        && s.client.phase == Phase::Done
-        && s.client.client_stall_ms != 0
-        && dev_millis(sys).wrapping_sub(s.client.idle_since_ms)
-            >= u64::from(s.client.client_stall_ms)
+    if s.client.conn_present != 0 && s.client.phase == Phase::Done && s.client.client_stall_ms != 0
     {
-        let _ = send_close_frame(s);
-        return;
+        let (since, ms) = (s.client.idle_since_ms, u64::from(s.client.client_stall_ms));
+        if dev_millis(sys).wrapping_sub(since) >= ms {
+            let _ = send_close_frame(s);
+            return;
+        }
+        super::super::wake_after(s, since, ms);
     }
     // `net_in` is fanned from a lane that other stream consumers share, so
     // frames for THEIR connections arrive here too and this client has to read

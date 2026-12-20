@@ -257,6 +257,37 @@ impl StreamSlot {
     }
 }
 
+/// A connection's share of the step's progress mark: its stage, the
+/// pending window update and its streams' states, buffers and exchanges.
+pub(crate) fn progress_mark(h: &H2State) -> u64 {
+    let mut m = h.sub as u64
+        | u64::from(h.settings_acked) << 8
+        | u64::from(h.window_update_pending) << 16
+        | u64::from(h.ws_buf_len) << 24
+        | (h.file_owner as u8 as u64) << 40;
+    m = super::super::fold(
+        m,
+        u64::from(h.split_left) | u64::from(h.last_stream_id) << 32,
+    );
+    for st in h.streams.iter() {
+        m = super::super::fold(
+            m,
+            st.state as u64
+                | u64::from(st.headers_sent) << 8
+                | u64::from(st.window_update_pending) << 16
+                | u64::from(st.tmpl_pos) << 32,
+        );
+        m = super::super::fold(m, u64::from(st.rx_len) | u64::from(st.hdr_len) << 32);
+        m = super::super::fold(m, st.body_total);
+        #[cfg(feature = "app")]
+        {
+            m = super::super::fold(m, st.app.mark());
+            m = super::super::fold(m, st.app_queue.mark());
+        }
+    }
+    m
+}
+
 #[repr(C)]
 pub(crate) struct H2State {
     pub(crate) sub: Sub,
@@ -673,6 +704,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 }
                 return StepReturn::Done;
             }
+            super::super::wake_after(s, progress, u64::from(limit));
             return StepReturn::Continue;
         }
         if let Some(cur) = cur_slot_mut(s) {
@@ -713,6 +745,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
         };
         if limit != 0 {
             let progress = cur_slot(s).map(|c| c.progress_ms).unwrap_or(0);
+            super::super::wake_after(s, progress, u64::from(limit));
             if s.server.now_ms.saturating_sub(progress) >= limit as u64 {
                 super::count_deadline(
                     s,
@@ -2720,6 +2753,9 @@ unsafe fn pump_app_streams(s: &mut HttpState) -> bool {
     let mut i = 0;
     while i < MAX_STREAMS {
         let st = &*cur_h2(s).streams.as_ptr().add(i);
+        if st.state == SlotState::App && st.app.deadline_ms != 0 {
+            super::super::wake_by(s, st.app.deadline_ms);
+        }
         if st.state == SlotState::App && st.app.deadline_ms != 0 && now >= st.app.deadline_ms {
             s.server.app_timeouts = s.server.app_timeouts.wrapping_add(1);
             let id = app_id(s, i);

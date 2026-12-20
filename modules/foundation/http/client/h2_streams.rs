@@ -221,6 +221,40 @@ pub(crate) struct Streams {
 
 // ── What the provider and the step ask ──────────────────────────────────
 
+/// The streams' share of the step's progress mark: the connection's stage,
+/// what it owes the peer, and each stream's state and credit.
+pub(crate) fn progress_mark(s: &HttpState) -> u64 {
+    let t = &s.client.streams;
+    let mut m = u64::from(t.phase)
+        | u64::from(t.goaway) << 8
+        | u64::from(t.settings_ack_owed) << 16
+        | u64::from(t.ping_ack_owed) << 24
+        | u64::from(t.ping_due) << 32
+        | u64::from(t.ping_out) << 40
+        | u64::from(t.close_owed) << 48
+        | u64::from(t.opening) << 56;
+    m = super::super::fold(
+        m,
+        u64::from(t.rx_in_data) | u64::from(t.rx_end) << 8 | u64::from(t.next_sid) << 16,
+    );
+    m = super::super::fold(m, u64::from(t.rx_left) | u64::from(t.conn_recv_left) << 32);
+    m = super::super::fold(m, t.conn_send_window as u32 as u64);
+    for st in t.streams.iter() {
+        m = super::super::fold(
+            m,
+            u64::from(st.state)
+                | u64::from(st.held) << 8
+                | u64::from(st.head_given) << 16
+                | u64::from(st.local_end) << 24
+                | u64::from(st.owed) << 32
+                | u64::from(st.rst_owed) << 40
+                | u64::from(st.owed_val) << 48,
+        );
+        m = super::super::fold(m, u64::from(st.credit) | u64::from(st.win_open) << 32);
+    }
+    m
+}
+
 /// Whether HTTP/2 streams carry this client's exchanges now: a connection
 /// is held or being opened, a stream still owes something, or the next
 /// connection is expected to speak HTTP/2 and HTTP/1.1 holds nothing.
@@ -548,7 +582,8 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
             }
         }
     }
-    if now.wrapping_sub(s.client.streams.connect_ms) >= connect_timeout(s) {
+    let start = s.client.streams.connect_ms;
+    if super::connect_expired(s, start, now) {
         super::dial_settled(s);
         log(s, b"[http] connect timeout");
         s.client.streams.phase = IDLE;
@@ -559,7 +594,9 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
 /// An established connection: frames in, deadlines, streams opened, frames
 /// out, answers owed.
 unsafe fn run(s: &mut HttpState, now: u64) {
-    for _ in 0..FRAMES_PER_STEP {
+    let mut rounds = 0;
+    while rounds < FRAMES_PER_STEP {
+        rounds += 1;
         let pumped = match pump_inbound(s) {
             Inbound::Lost => {
                 lost(s, CAUSE_LINK);
@@ -573,14 +610,23 @@ unsafe fn run(s: &mut HttpState, now: u64) {
                 fatal(s, code);
                 return;
             }
-            Ok(Flow::Blocked) => break,
-            Ok(Flow::NeedMore) if !pumped => break,
+            Ok(Flow::Blocked) => {
+                rounds = 0;
+                break;
+            }
+            Ok(Flow::NeedMore) if !pumped => {
+                rounds = 0;
+                break;
+            }
             Ok(_) => {}
         }
     }
-    if s.client.streams.phase == HANDSHAKE
-        && now.wrapping_sub(s.client.streams.connect_ms) >= connect_timeout(s)
-    {
+    // The frame bound left frames waiting: they are taken next pass.
+    if rounds == FRAMES_PER_STEP {
+        super::super::wake_next_pass(s);
+    }
+    let start = s.client.streams.connect_ms;
+    if s.client.streams.phase == HANDSHAKE && super::connect_expired(s, start, now) {
         log(s, b"[http] h2 settings timeout");
         lost(s, CAUSE_CONNECT);
         return;
@@ -1148,6 +1194,7 @@ unsafe fn deadlines(s: &mut HttpState, now: u64) {
     let total_ms = u64::from(s.client.client_total_ms);
     let stall_ms = u64::from(s.client.client_stall_ms);
     let st = &mut s.client.streams;
+    let mut due = u64::MAX;
     for i in 0..STREAMS {
         let t = &mut st.streams[i];
         if t.state != OPEN {
@@ -1157,7 +1204,16 @@ unsafe fn deadlines(s: &mut HttpState, now: u64) {
             // Waiting on its requester's credit, not on the origin.
             t.progress_ms = now;
         }
-        let late = |since: u64, budget: u64| budget != 0 && now.wrapping_sub(since) >= budget;
+        let mut late = |since: u64, budget: u64| {
+            if budget == 0 {
+                return false;
+            }
+            if now.wrapping_sub(since) >= budget {
+                return true;
+            }
+            due = due.min(since.saturating_add(budget));
+            false
+        };
         let expired = (t.head_given == 0 && t.local_end != 0 && late(t.sent_ms, header_ms))
             || (t.held == 0 && late(t.start_ms, total_ms))
             || (t.held == 0 && t.head_given != 0 && late(t.progress_ms, stall_ms));
@@ -1170,6 +1226,7 @@ unsafe fn deadlines(s: &mut HttpState, now: u64) {
             detach(st, i, owe, val, h2w::ERR_CANCEL);
         }
     }
+    super::super::wake_by(s, due);
 }
 
 /// Keep a connection carrying streams honest: PING it after
@@ -1183,12 +1240,20 @@ unsafe fn keepalive_failed(s: &mut HttpState, now: u64) -> bool {
         return false;
     }
     if st.ping_out != 0 {
-        return now.wrapping_sub(st.ping_ms) >= stall_ms;
+        let since = st.ping_ms;
+        if now.wrapping_sub(since) >= stall_ms {
+            return true;
+        }
+        super::super::wake_after(s, since, stall_ms);
+        return false;
     }
     if now.wrapping_sub(st.rx_ms) >= stall_ms {
         st.ping_due = 1;
         st.ping_ms = now;
         st.ping_opaque = now.to_be_bytes();
+    } else {
+        let since = st.rx_ms;
+        super::super::wake_after(s, since, stall_ms);
     }
     false
 }

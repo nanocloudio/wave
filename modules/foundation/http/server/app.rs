@@ -294,6 +294,15 @@ impl Exchange {
     pub(crate) fn finished(&self) -> bool {
         self.is(ex::REQ_DONE | ex::RESP_DONE)
     }
+
+    /// The exchange's stage and credits, for a step's progress mark.
+    pub(crate) fn mark(&self) -> u64 {
+        (self.stream ^ self.deadline_ms).rotate_left(24)
+            ^ u64::from(self.state)
+            ^ u64::from(self.req_credit) << 8
+            ^ u64::from(self.resp_credit).rotate_left(40)
+            ^ u64::from(self.resp_owed).rotate_left(20)
+    }
 }
 
 /// An application's records for one exchange, held until its connection can
@@ -329,6 +338,15 @@ impl RecordQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The queue's position, for a step's progress mark: a record pushed or
+    /// taken, or the front one advanced, changes it.
+    pub(crate) fn mark(&self) -> u64 {
+        u64::from(self.at)
+            ^ u64::from(self.len) << 32
+            ^ u64::from(self.front_taken).rotate_left(16)
+            ^ u64::from(self.front_head_done) << 63
     }
 
     /// Append one record. False when it would pass `QUEUE_LIMIT` or the arena
@@ -1261,6 +1279,9 @@ pub(crate) unsafe fn h1_step(s: &mut HttpState) -> StepReturn {
     }
 
     // The application holds the turn and has let it lapse.
+    if x.deadline_ms != 0 {
+        super::super::wake_by(s, x.deadline_ms);
+    }
     if x.deadline_ms != 0 && s.server.now_ms >= x.deadline_ms {
         s.server.app_timeouts = s.server.app_timeouts.wrapping_add(1);
         let id = h1_id(s);

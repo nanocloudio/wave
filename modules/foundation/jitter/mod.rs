@@ -286,7 +286,33 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         step_ctrl(s);
         step_rx(s);
         step_release(s);
+        arm_wake(s);
         StepReturn::Continue
+    }
+}
+
+/// Arm what the next step waits on. Inputs and a refused output wake the
+/// module by themselves; what is left is work a budget cut short, and the
+/// end of the wait on a hole.
+unsafe fn arm_wake(s: &mut JitterState) {
+    let sys = &*s.syscalls;
+    let rx_more = s.rx_in >= 0 && {
+        let poll = (sys.channel_poll)(s.rx_in, POLL_IN);
+        poll > 0 && (poll as u32) & POLL_IN != 0
+    };
+    let release_more = s.playing != 0 && s.pending_len == 0 && s.jitter.peek().is_some();
+    if rx_more || release_more {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.playing == 0 || s.pending_len != 0 {
+        return;
+    }
+    if let Some(since) = s.hole_since_ms {
+        let due = since.wrapping_add(u64::from(s.max_hold_ms));
+        let left = due.saturating_sub(dev_millis(sys));
+        // `max_hold_ms` is a u16, so the wait always fits in microseconds.
+        dev_wake_in(sys, (left.min(u64::from(u16::MAX)) as u32) * 1000);
     }
 }
 

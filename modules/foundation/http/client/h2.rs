@@ -270,9 +270,8 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         }
                     }
                 }
-                if dev_millis(sys).wrapping_sub(s.client.connect_start_ms)
-                    >= super::connect_timeout(s)
-                {
+                let start = s.client.connect_start_ms;
+                if super::connect_expired(s, start, dev_millis(sys)) {
                     super::dial_settled(s);
                     log(s, b"[http] connect timeout");
                     s.client.fail_cause = super::CAUSE_CONNECT;
