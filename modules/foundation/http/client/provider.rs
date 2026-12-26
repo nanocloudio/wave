@@ -1397,14 +1397,13 @@ pub(crate) unsafe fn fail(s: &mut HttpState, why: u8) {
         return;
     }
     if !head_given(s) {
-        refuse_live(
-            s,
-            if why == CAUSE_TIMEOUT {
-                status::GATEWAY_TIMEOUT
-            } else {
-                status::BAD_GATEWAY
-            },
-        );
+        let code = match why {
+            CAUSE_TIMEOUT => status::GATEWAY_TIMEOUT,
+            #[cfg(feature = "h3")]
+            super::CAUSE_UNSERVED => status::SERVICE_UNAVAILABLE,
+            _ => status::BAD_GATEWAY,
+        };
+        refuse_live(s, code);
         return;
     }
     let reason = match why {

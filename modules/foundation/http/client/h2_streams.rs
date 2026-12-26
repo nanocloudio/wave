@@ -65,21 +65,16 @@
 //! bounded by `RECV_BUF_SIZE`. No push (`SETTINGS_ENABLE_PUSH = 0`).
 //! Trailers end the answer; their fields are not carried.
 
-use super::super::connection::{
-    net_proto, NET_BUF_SIZE, NET_CMD_SEND, NET_MSG_CLOSED, NET_MSG_CONNECTED, NET_MSG_DATA,
-    NET_MSG_ERROR,
-};
+use super::super::connection::{net_proto, NET_BUF_SIZE, NET_CMD_SEND};
 use super::super::exchange::{abort, flag, ExchangeId, BODY_MAX};
 use super::super::wire::h2 as h2w;
 use super::super::wire::hpack;
 use super::super::HttpState;
-use super::super::{
-    dev_millis, dev_requester_tag, net_read_frame, net_read_frame_sized, NET_FRAME_HDR, POLL_IN,
-};
+use super::super::{dev_millis, NET_FRAME_HDR};
 use super::exchange_http::status;
 use super::{
-    connect_timeout, log, provider, send_close_frame, AUTHORITY_MAX, CAUSE_CONNECT, CAUSE_LINK,
-    CAUSE_TIMEOUT, GEN_H1, GEN_H2, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
+    connect_timeout, log, next_event, provider, send_close_frame, Event, AUTHORITY_MAX,
+    CAUSE_CONNECT, CAUSE_LINK, CAUSE_TIMEOUT, GEN_H1, GEN_H2, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
 };
 
 /// Exchanges one connection carries at once.
@@ -482,6 +477,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) {
             }
             s.client.streams.phase = DIALING;
             super::dial_settled(s);
+            s.client.streams.connect_ms = now;
             dial(s, now);
         }
         DIALING => dial(s, now),
@@ -501,7 +497,14 @@ unsafe fn dial(s: &mut HttpState, now: u64) {
             s.client.streams.connect_ms = super::dial_anchor(s, s.client.streams.connect_ms, now);
             log(s, b"[http] connecting (h2)");
         }
-        Some(false) => {}
+        // The transport is not taking dials, or too many earlier ones are still
+        // unanswered.
+        Some(false) => {
+            let start = s.client.streams.connect_ms;
+            if super::connect_expired(s, start, now) {
+                connect_timed_out(s);
+            }
+        }
         None => {
             log(s, b"[http] no authority to dial");
             s.client.streams.phase = IDLE;
@@ -510,43 +513,14 @@ unsafe fn dial(s: &mut HttpState, now: u64) {
     }
 }
 
-/// Wait for the dial's answer: the connection, or the refusal tagged with
-/// this client's dial — a failed connect, a failed handshake (`REFUSED`
-/// from a session stage), or a stage not yet able to dial (`RETRY`). A busy
-/// transport is waited out and dialled again inside the connect timeout
-/// (`dial_retry`); any other failure is the link's: the provider reports it
-/// and probes with backoff.
+/// Wait for the dial's answer: the connection, or the refusal — a failed
+/// connect, a failed handshake (`REFUSED` from a session stage), or a stage not
+/// yet able to dial (`RETRY`). A busy transport is waited out and dialled again
+/// inside the connect timeout (`dial_retry`); any other failure is the link's:
+/// the provider reports it and probes with backoff.
 unsafe fn connecting(s: &mut HttpState, now: u64) {
-    if s.net_in_chan < 0 {
-        return;
-    }
-    let sys = &*s.syscalls;
-    let chan = s.net_in_chan;
-    for _ in 0..8 {
-        let poll = (sys.channel_poll)(chan, POLL_IN);
-        if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-            break;
-        }
-        let buf = s.net_buf.as_mut_ptr();
-        let (msg_type, payload_len) = net_read_frame(sys, chan, buf, NET_BUF_SIZE);
-        if msg_type == 0 {
-            break;
-        }
-        let payload = core::slice::from_raw_parts(buf.add(NET_FRAME_HDR), payload_len);
-        let me = dev_requester_tag(sys);
-        let connected = if msg_type == NET_MSG_CONNECTED {
-            net_proto::connected_parts(payload)
-        } else {
-            None
-        };
-        if let Some(c) = connected {
-            if c.requester_tag != 0 && c.requester_tag != me {
-                continue;
-            }
-            s.client.conn_id = c.conn_id;
-            s.client.conn_present = 1;
-            super::dial_settled(s);
-            let generation = super::negotiate(s, c.opening.alpn);
+    match next_event(s, true) {
+        Some(Event::Connected(generation)) => {
             log(s, b"[http] connected");
             let _ = provider::connected(s);
             if generation == GEN_H1 {
@@ -563,32 +537,32 @@ unsafe fn connecting(s: &mut HttpState, now: u64) {
             begin(s, now);
             return;
         }
-        let failed = if msg_type == NET_MSG_ERROR {
-            net_proto::error_parts(payload)
-        } else {
-            None
-        };
-        if let Some((_, e, tag)) = failed {
-            if tag == 0 || tag == me {
-                let anchor = s.client.streams.connect_ms;
-                if super::dial_retry(s, e, anchor, now) {
-                    s.client.streams.phase = DIALING;
-                    return;
-                }
-                log(s, b"[http] connect error");
-                s.client.streams.phase = IDLE;
-                provider::fail(s, CAUSE_CONNECT);
+        Some(Event::Refused(e)) => {
+            let anchor = s.client.streams.connect_ms;
+            if super::dial_retry(s, e, anchor, now) {
+                s.client.streams.phase = DIALING;
                 return;
             }
+            log(s, b"[http] connect error");
+            s.client.streams.phase = IDLE;
+            provider::fail(s, CAUSE_CONNECT);
+            return;
         }
+        _ => {}
     }
     let start = s.client.streams.connect_ms;
     if super::connect_expired(s, start, now) {
-        super::dial_settled(s);
-        log(s, b"[http] connect timeout");
-        s.client.streams.phase = IDLE;
-        provider::fail(s, CAUSE_CONNECT);
+        connect_timed_out(s);
     }
+}
+
+/// The connect timeout passed with no connection to show for it. The dial is
+/// answered later, and for nobody (`super::next_event`).
+unsafe fn connect_timed_out(s: &mut HttpState) {
+    super::dial_settled(s);
+    log(s, b"[http] connect timeout");
+    s.client.streams.phase = IDLE;
+    provider::fail(s, CAUSE_CONNECT);
 }
 
 /// An established connection: frames in, deadlines, streams opened, frames
@@ -679,40 +653,23 @@ enum Inbound {
     Lost,
 }
 
-/// Move one `MSG_DATA` for this connection into `recv_buf`, while it has
-/// room for the largest one. Another connection's frames are someone
-/// else's, on a fanned lane, and are passed over.
+/// Move the bytes of one record into `recv_buf`, while that has room for the
+/// largest one.
 unsafe fn pump_inbound(s: &mut HttpState) -> Inbound {
-    if s.net_in_chan < 0 {
-        return Inbound::None;
-    }
-    if s.client.recv_len as usize + super::NET_IN_DATA_MAX > RECV_BUF_SIZE {
-        return Inbound::None;
-    }
-    let sys = &*s.syscalls;
-    let chan = s.net_in_chan;
-    let poll = (sys.channel_poll)(chan, POLL_IN);
-    if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-        return Inbound::None;
-    }
-    let buf = s.net_buf.as_mut_ptr();
-    let (msg_type, payload_len, _) = net_read_frame_sized(sys, chan, buf, NET_BUF_SIZE);
-    if !matches!(msg_type, NET_MSG_DATA | NET_MSG_CLOSED | NET_MSG_ERROR) || payload_len < 2 {
-        return Inbound::None;
-    }
-    let payload = core::slice::from_raw_parts(buf.add(NET_FRAME_HDR), payload_len);
-    if net_proto::conn_id(payload) != s.client.conn_id {
-        return Inbound::None;
-    }
-    if msg_type != NET_MSG_DATA {
-        return Inbound::Lost;
-    }
-    let data = &payload[2..];
     let at = s.client.recv_len as usize;
-    let n = data.len().min(RECV_BUF_SIZE - at);
-    s.client.recv_buf[at..at + n].copy_from_slice(&data[..n]);
-    s.client.recv_len = (at + n) as u16;
-    Inbound::Read
+    if at + super::NET_IN_DATA_MAX > RECV_BUF_SIZE {
+        return Inbound::None;
+    }
+    match next_event(s, false) {
+        Some(Event::Data(start, end)) => {
+            let n = (end - start).min(RECV_BUF_SIZE - at);
+            s.client.recv_buf[at..at + n].copy_from_slice(&s.net_buf[start..start + n]);
+            s.client.recv_len = (at + n) as u16;
+            Inbound::Read
+        }
+        Some(Event::Ended { .. }) => Inbound::Lost,
+        _ => Inbound::None,
+    }
 }
 
 enum Flow {

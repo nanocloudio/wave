@@ -10,9 +10,8 @@
 //! "control" / "qpack-encoder" / "qpack-decoder" / "push" streams
 //! identified by the first byte of payload.
 //!
-//! Status: frame type table, parser and builder — consumed by `h3.rs`'s
-//! request ingest and response framing. Live wiring into the server
-//! (which runs h1/h2 over TCP today) waits for the QUIC transport.
+//! The frame type table, the frame head's parser and the builders, for both
+//! roles, the server's and the client's.
 
 use fluxor_abi::wire::varint::{varint_decode, varint_encode, varint_size};
 
@@ -47,6 +46,9 @@ pub const H3_SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 /// RFC 9220 §3 / RFC 8441 — the peer permits extended CONNECT, which is
 /// how a WebSocket tunnel is opened over HTTP/3.
 pub const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+/// RFC 9297 §2.1.1: the endpoint takes HTTP Datagrams. The other end may send
+/// none before it has seen this.
+pub const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
 
 // ----------------------------------------------------------------------
 // PRIORITY_UPDATE frames (RFC 9218 §7.2)
@@ -61,6 +63,8 @@ pub const H3_FRAME_PRIORITY_UPDATE_PUSH: u64 = 0xF0701;
 // Parsing
 // ----------------------------------------------------------------------
 
+/// A whole frame, for tests; the roles read a payload as it arrives.
+#[cfg(feature = "host-test")]
 pub struct H3Frame<'a> {
     pub frame_type: u64,
     pub payload: &'a [u8],
@@ -68,6 +72,7 @@ pub struct H3Frame<'a> {
 
 /// Parse one frame from `buf`. Returns `Some((frame, total_consumed))`
 /// or `None` on truncation (caller should buffer more bytes).
+#[cfg(feature = "host-test")]
 pub fn parse_h3_frame(buf: &[u8]) -> Option<(H3Frame<'_>, usize)> {
     let (frame_type, length, payload_off) = parse_h3_frame_head(buf)?;
     let length = usize::try_from(length).ok()?;

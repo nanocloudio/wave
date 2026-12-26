@@ -68,6 +68,7 @@
 
 use super::super::abi::contracts::net::session_ctrl as sc;
 use super::super::abi::SyscallTable;
+use super::super::wire::h1::hex_digit;
 use super::routes::HANDLER_WEBSOCKET_FANOUT;
 use super::{
     cur_slot, cur_slot_mut, dev_channel_port, dev_millis, dev_self_index, log, net_read_frame,
@@ -376,8 +377,8 @@ pub(crate) unsafe fn set_anchor_id(s: &mut HttpState, d: *const u8, len: usize) 
     }
     let mut id = [0u8; sc::ANCHOR_ID_BYTES];
     for (i, b) in id.iter_mut().enumerate() {
-        let hi = super::hex_val(*d.add(i * 2));
-        let lo = super::hex_val(*d.add(i * 2 + 1));
+        let hi = hex_digit(*d.add(i * 2));
+        let lo = hex_digit(*d.add(i * 2 + 1));
         match (hi, lo) {
             (Some(h), Some(l)) => *b = (h << 4) | l,
             _ => {

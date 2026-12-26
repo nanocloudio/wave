@@ -13,10 +13,12 @@
 //!   `MAX_STREAMS`, 16, the table's size; the default), advertised as
 //!   `SETTINGS_MAX_CONCURRENT_STREAMS`. Streams beyond the limit are
 //!   refused with REFUSED_STREAM.
-//! - `HANDLER_STATIC`, `HANDLER_TEMPLATE` (inline + file-cached), and
-//!   `HANDLER_FILE` are streamed via `Sub::SendingBody`. Each tick
-//!   advances one slot's emission round-robin via `emit_cursor` so
-//!   multiple streams' HEADERS and DATA frames interleave on the wire.
+//! - responses go out a `send_buf` at a time, the streams taking turns
+//!   (`send_next`): the application's, `HANDLER_STATIC` and
+//!   `HANDLER_TEMPLATE` (inline and cached) and `HANDLER_FILE`. A stream
+//!   with nothing to send, or no window for it, is passed over. The
+//!   client's frames are read first, so a window, a reset or a new request
+//!   counts from the next frame sent.
 //!   `file_chan` and the body cache are guarded by a single
 //!   `file_owner` mutex; only one HANDLER_FILE / cache-fetch slot runs
 //!   at a time, while inline streams continue to interleave alongside.
@@ -24,27 +26,29 @@
 //!   the server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`,
 //!   replies `:status = 200`, and from then on tunnels RFC 6455 frames
 //!   inside DATA frames in both directions. WS frames may span multiple
-//!   DATA frames; payloads accumulate in `H2State.ws_buf` and a drain
-//!   loop pops complete frames as they appear. Frames larger than
-//!   `WS_BUF_SIZE` close with 1009 (Message Too Big). At most one WS
-//!   stream per connection (the buffer is shared).
+//!   DATA frames; they gather in the stream's `rx_buf` and `read_tunnel`
+//!   takes the whole ones. A frame longer than `STREAM_RECV_WINDOW` closes
+//!   with 1009 (Message Too Big). At most one WS stream per connection.
 //! - GET / POST / PUT / PATCH / DELETE / HEAD; request bodies are
 //!   discarded (the static / template / file handlers don't read them).
 //! - flow control: connection- and stream-level recv windows refilled
 //!   via WINDOW_UPDATE when they cross `RECV_WINDOW_THRESHOLD`; DATA
 //!   emission caps each chunk by `min(conn_send_window, stream_send_window)`
 //!   and honours peer-sent SETTINGS_INITIAL_WINDOW_SIZE adjustments.
-//! - no Huffman string compression on either side.
+//! - header strings are read with or without Huffman coding, and sent
+//!   without. No dynamic header table, but for the one a connection starts
+//!   with (`hpack::FirstTable`).
 //! - no PUSH (`SETTINGS_ENABLE_PUSH = 0`).
 //! - no CONTINUATION; HEADERS frames must carry END_HEADERS.
 //! - frames whose declared length exceeds `RECV_BUF_SIZE` are refused
 //!   with `GOAWAY(FRAME_SIZE_ERROR)`.
 
+use super::super::abi::SyscallTable;
 use super::super::connection::{net_proto, NET_BUF_SIZE, NET_CMD_SEND};
 #[cfg(feature = "app")]
 use super::routes::HANDLER_APP;
 use super::routes::{
-    HANDLER_FILE, HANDLER_GRPC, HANDLER_STATIC, HANDLER_TEMPLATE, HANDLER_WEBSOCKET,
+    page_type, HANDLER_FILE, HANDLER_GRPC, HANDLER_STATIC, HANDLER_TEMPLATE, HANDLER_WEBSOCKET,
     HANDLER_WEBSOCKET_ADMIT, HANDLER_WEBSOCKET_FANOUT, HANDLER_WEBSOCKET_SESSION,
 };
 use super::{
@@ -53,12 +57,6 @@ use super::{
     MAX_PATH, RECV_BUF_SIZE, SEND_BUF_SIZE,
 };
 use fluxor_rt::StepReturn;
-
-/// Per-stream WebSocket reassembly buffer. Cross-DATA-frame WS frames
-/// land here until a complete RFC 6455 frame can be parsed and echoed.
-/// Bound matches the largest WS frame the server is willing to handle;
-/// frames that don't fit close with 1009 (Message Too Big).
-const WS_BUF_SIZE: usize = 512;
 
 /// The stream table's size: the most concurrent client-initiated streams a
 /// connection carries, and the ceiling of `h2_max_streams`. Enough for a
@@ -82,24 +80,24 @@ const RECV_WINDOW_INITIAL: i32 = 65535;
 /// keeps streaming. Picked at half the initial window to leave a
 /// generous in-flight buffer.
 const RECV_WINDOW_THRESHOLD: i32 = 32768;
-/// Initial per-stream recv window, advertised as SETTINGS_INITIAL_WINDOW_SIZE:
-/// what one connection's `recv_buf` holds of a frame's payload. A frame is
-/// read whole before it is processed, and a peer may send DATA frames up to
-/// 16384 bytes, the least SETTINGS_MAX_FRAME_SIZE can say (RFC 9113 §6.5.2),
-/// which is more than `recv_buf` holds — such a frame closed the connection
-/// with FRAME_SIZE_ERROR, so a request body past ~8 KiB never arrived. A
-/// sender may not send DATA past the stream's window (§6.9.1), so a window
-/// no larger than the buffer bounds every DATA frame to it.
+/// Initial per-stream recv window, advertised as SETTINGS_INITIAL_WINDOW_SIZE.
+/// It bounds what a stream may leave here unread: a request body its
+/// application has no credit for, or a WebSocket frame not whole yet, which is
+/// why no frame on a tunnel may be longer.
 const STREAM_RECV_WINDOW: i32 = (RECV_BUF_SIZE - h2w::FRAME_HEADER_LEN) as i32;
 /// Below this a stream's window is refilled: half of it, as for the
 /// connection's.
 const STREAM_RECV_THRESHOLD: i32 = STREAM_RECV_WINDOW / 2;
+/// The first room taken for what a stream leaves unread.
+const RX_FIRST: usize = RECV_BUF_SIZE / 2;
 /// Initial conn-level + per-stream send window — RFC 7540 §6.9.2
 /// default. Adjusted by peer SETTINGS_INITIAL_WINDOW_SIZE (per-stream)
 /// or peer WINDOW_UPDATE deltas.
 const SEND_WINDOW_INITIAL: i32 = 65535;
 use super::super::route_key;
+use super::super::wire::h1::{append_field, content_length, is_stream_field, FieldLines};
 use super::super::wire::h2 as h2w;
+use super::super::wire::hpack::{self, FirstTable, FIRST_TABLE_BYTES};
 use super::super::wire::method;
 use super::super::wire::ws;
 use super::super::HttpState;
@@ -112,15 +110,11 @@ use super::super::{dev_log, net_write_frame, NET_FRAME_HDR};
 pub(crate) enum Sub {
     /// Send our initial SETTINGS frame.
     SendSettings = 0,
-    /// Frame loop: read frames from `recv_buf`, dispatch, queue
-    /// responses into `send_buf`.
+    /// Read frames from `recv_buf`, dispatch, and fill `send_buf` with
+    /// what is owed: an answer to a frame, else the next part of a response.
     Active = 1,
-    /// At least one slot is mid-response. Each tick drives one cache
-    /// fetch step (if any slot is `Fetching`) and emits one DATA / HEADERS
-    /// frame for the next round-robin Sending slot.
-    SendingBody = 2,
     /// Drain a queued GOAWAY then close.
-    Closing = 3,
+    Closing = 2,
 }
 
 /// Per-stream slot state. Each `StreamSlot` tracks one concurrent
@@ -135,8 +129,8 @@ pub(crate) enum SlotState {
     Open = 1,
     /// Request fully received; waiting for an emitter slot to free up.
     Pending = 2,
-    /// Currently the active sender. `Sub::SendingBody` operates on
-    /// this slot; only one slot in this state at any time.
+    /// Its response is being sent: the head, then the body as the windows
+    /// take it. `send_next` gives these and `App` streams their turns.
     Sending = 3,
     /// Cache fetch in progress for this slot; only one slot in this
     /// state at any time.
@@ -146,6 +140,9 @@ pub(crate) enum SlotState {
     /// An exchange with the application: the request body moves to it and
     /// its response to the peer, interleaved with every other stream.
     App = 6,
+    /// Over, but for its RST_STREAM, which `send_buf` had no room for
+    /// ([`StreamSlot::reset_owed`]).
+    Reset = 7,
 }
 
 #[repr(C)]
@@ -157,12 +154,18 @@ pub(crate) struct StreamSlot {
     /// generation.
     pub(crate) method_kind: u8,
     pub(crate) end_stream_in: u8,
+    /// 1 while this stream holds a reference on its route's cached body
+    /// ([`release_cached`]). Here it fills what `req_path_len`'s alignment
+    /// would leave empty: every stream slot is arena an embedded build counts.
+    pub(crate) cache_retained: u8,
     pub(crate) req_path_len: u16,
     /// 1 = a per-stream WINDOW_UPDATE owes peer, queued by the active
     /// loop the next time `send_buf` is free.
     pub(crate) window_update_pending: u8,
+    /// 1 while what this stream has to send next waits for window.
+    pub(crate) no_window: u8,
     /// Per-slot rendering state. Set by `dispatch_request`; consumed
-    /// lazily by the round-robin emitter in `step_sending_body`.
+    /// by `send_body_frame` at each of the stream's turns.
     pub(crate) headers_sent: u8,
     pub(crate) body_handler: u8,
     pub(crate) matched_route: i8,
@@ -173,14 +176,19 @@ pub(crate) struct StreamSlot {
     /// u16 cursor and corrupt the response mid-stream.
     pub(crate) tmpl_pos: u32,
     /// Stream-level recv flow-control window (RFC 7540 §6.9.1). Starts
-    /// at `STREAM_RECV_WINDOW`, the window we advertise; decremented as peer sends DATA on this stream;
-    /// refilled with a per-stream WINDOW_UPDATE when low.
+    /// at `STREAM_RECV_WINDOW`, the window we advertise; decremented as peer
+    /// sends DATA on this stream; refilled with a per-stream WINDOW_UPDATE
+    /// when low. Until the client has our SETTINGS it may send the default
+    /// window's worth, which takes this below zero (`recv_allowed`).
     pub(crate) recv_window: i32,
     /// Stream-level send flow-control window. Starts at peer's
     /// SETTINGS_INITIAL_WINDOW_SIZE (default 65535); decremented as
     /// we emit DATA on this stream; bumped by peer's per-stream
     /// WINDOW_UPDATE.
     pub(crate) send_window: i32,
+    /// When this stream began to wait for the client, in the low bits of
+    /// `now_ms`; 0 while it does not (`clock_streams`).
+    pub(crate) waits_ms: u32,
 
     // ── The request as the application sees it ─────────────────────
     //
@@ -204,12 +212,18 @@ pub(crate) struct StreamSlot {
     /// 1 when the application's response may carry a body (not HEAD, 204,
     /// 304).
     pub(crate) resp_carries: u8,
-    /// Request-body bytes received inside the stream's window and not yet
-    /// forwarded. Null until the first byte, at most `RECV_WINDOW_INITIAL`.
+    /// One more than the code of the RST_STREAM the client is owed for this
+    /// stream; 0 when none.
+    pub(crate) reset_owed: u8,
+    /// Bytes received inside the stream's window and not taken yet: a request
+    /// body its application has no credit for, or a tunnel's frames. Null
+    /// until the first byte, at most `RECV_WINDOW_INITIAL`.
     pub(crate) rx_buf: *mut u8,
     pub(crate) rx_len: u32,
     pub(crate) rx_cap: u32,
-    /// Request-body bytes received, against `body_limit`.
+    /// Request-body bytes received, against `body_limit`: the most the route
+    /// takes, or with [`STATED`] in it the length the request gives, which the
+    /// body has to come to.
     pub(crate) body_total: u64,
     pub(crate) body_limit: u64,
     /// The exchange, and the application's records for it.
@@ -228,8 +242,10 @@ impl StreamSlot {
             state: SlotState::Idle,
             method_kind: 0,
             end_stream_in: 0,
+            cache_retained: 0,
             req_path_len: 0,
             window_update_pending: 0,
+            no_window: 0,
             headers_sent: 0,
             body_handler: 0,
             matched_route: -1,
@@ -237,12 +253,14 @@ impl StreamSlot {
             tmpl_pos: 0,
             recv_window: STREAM_RECV_WINDOW,
             send_window: SEND_WINDOW_INITIAL,
+            waits_ms: 0,
             hdr_buf: core::ptr::null_mut(),
             hdr_len: 0,
             target_len: 0,
             hdr_over: 0,
             app_route: 0,
             resp_carries: 0,
+            reset_owed: 0,
             rx_buf: core::ptr::null_mut(),
             rx_len: 0,
             rx_cap: 0,
@@ -263,18 +281,22 @@ pub(crate) fn progress_mark(h: &H2State) -> u64 {
     let mut m = h.sub as u64
         | u64::from(h.settings_acked) << 8
         | u64::from(h.window_update_pending) << 16
-        | u64::from(h.ws_buf_len) << 24
+        | u64::from(h.tunnel_went) << 24
         | (h.file_owner as u8 as u64) << 40;
     m = super::super::fold(
         m,
-        u64::from(h.split_left) | u64::from(h.last_stream_id) << 32,
+        u64::from(h.data_left) | u64::from(h.last_stream_id) << 32,
     );
-    for st in h.streams.iter() {
+    for (i, st) in h.streams.iter().enumerate() {
+        if st.state == SlotState::Idle {
+            continue;
+        }
         m = super::super::fold(
             m,
             st.state as u64
                 | u64::from(st.headers_sent) << 8
                 | u64::from(st.window_update_pending) << 16
+                | (i as u64) << 24
                 | u64::from(st.tmpl_pos) << 32,
         );
         m = super::super::fold(m, u64::from(st.rx_len) | u64::from(st.hdr_len) << 32);
@@ -292,28 +314,27 @@ pub(crate) fn progress_mark(h: &H2State) -> u64 {
 pub(crate) struct H2State {
     pub(crate) sub: Sub,
     pub(crate) settings_acked: u8,
-    /// Round-robin cursor: index of the slot that emitted the most
-    /// recent frame. `step_sending_body` advances this each tick to
-    /// pick the next Sending slot.
+    /// The stream `send_next` served last, or -1; the next turn starts
+    /// after it.
     pub(crate) emit_cursor: i8,
-    /// The application stream whose response was framed last; the next
-    /// starts after it.
-    pub(crate) app_cursor: u8,
+    /// The client sent GOAWAY: it opens no more streams. Those it has open
+    /// are still served, and the connection closes after the last.
+    pub(crate) peer_leaving: u8,
+    /// The client has been told to go away with streams still open. What it
+    /// opens after that is refused.
+    pub(crate) told_leaving: u8,
     /// Index of the slot currently using `file_chan` /
     /// `body_pool` cache fetch. Only one such slot can be Sending at
     /// a time; other file/cache slots stay Pending.
     pub(crate) file_owner: i8,
     pub(crate) last_stream_id: u32,
     pub(crate) ws_active: u8, // 1 when any slot is WsActive (capped at one)
-    /// 1 when the last DATA frame for a fan-out tunnel was left unconsumed in
-    /// `recv_buf` because `ws_buf` already holds bytes it cannot take on top
-    /// of — which is what a held session looks like from here. The frame is
-    /// re-offered next tick rather than closed 1009. See `handle_data`.
-    pub(crate) ws_defer: u8,
+    /// The tunnel sent the last frame that this connection had the choice of.
+    /// It is the others' turn: its client's frames, then its other streams.
+    pub(crate) tunnel_went: u8,
     /// 1 if a WINDOW_UPDATE frame should be queued as soon as
     /// `send_buf` is free again. See `recv_window` below.
     pub(crate) window_update_pending: u8,
-    pub(crate) ws_buf_len: u16,
     pub(crate) ws_stream_id: u32,
     /// Connection-level recv flow-control window (RFC 7540 §6.9.1).
     /// Decremented as peer's DATA frames arrive; refilled with
@@ -327,19 +348,28 @@ pub(crate) struct H2State {
     /// changes here adjust every open stream's `send_window` by the
     /// delta (RFC 7540 §6.9.2).
     pub(crate) peer_initial_window_size: i32,
-    /// A DATA frame larger than `recv_buf`, read in pieces (see
-    /// `split_data`): the payload still to come, its stream and flags.
-    /// `split_armed` is set while a piece sits at the head of `recv_buf`,
-    /// so the remainder's header is written once that piece is shifted off.
-    pub(crate) split_left: u32,
-    pub(crate) split_stream: u32,
-    pub(crate) split_flags: u8,
-    pub(crate) split_armed: u8,
+    /// The DATA frame that is being read. Its payload is taken as it comes, so
+    /// a frame may be larger than `recv_buf`, and one that is half here holds
+    /// up nothing behind it.
+    pub(crate) data_stream: u32,
+    /// What is still to come of it, padding included.
+    pub(crate) data_left: u32,
+    /// How much of that is padding, all of it at the end.
+    pub(crate) data_pad: u8,
+    pub(crate) data: DataFrame,
+    /// The header table the client may use until it has our SETTINGS.
+    pub(crate) first_table: FirstTable,
     pub(crate) streams: [StreamSlot; MAX_STREAMS],
-    /// WebSocket reassembly buffer. Shared across the (at most one)
-    /// WS-active stream. RFC 6455 frames may span multiple h2 DATA
-    /// frames; raw payloads accumulate here until parsed and echoed.
-    pub(crate) ws_buf: [u8; WS_BUF_SIZE],
+}
+
+/// Whether a DATA frame has been begun and not ended.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DataFrame {
+    None = 0,
+    Open = 1,
+    /// The last of its stream.
+    Last = 2,
 }
 
 impl H2State {
@@ -349,30 +379,31 @@ impl H2State {
             sub: Sub::SendSettings,
             settings_acked: 0,
             emit_cursor: -1,
-            app_cursor: 0,
+            peer_leaving: 0,
+            told_leaving: 0,
             file_owner: -1,
             last_stream_id: 0,
             ws_active: 0,
-            split_left: 0,
-            split_stream: 0,
-            split_flags: 0,
-            split_armed: 0,
-            ws_defer: 0,
+            tunnel_went: 0,
+            data_stream: 0,
+            data_left: 0,
+            data_pad: 0,
+            data: DataFrame::None,
             window_update_pending: 0,
-            ws_buf_len: 0,
             ws_stream_id: 0,
             recv_window: RECV_WINDOW_INITIAL,
             send_window: SEND_WINDOW_INITIAL,
             peer_initial_window_size: SEND_WINDOW_INITIAL,
+            first_table: FirstTable::NONE,
             streams: [SLOT; MAX_STREAMS],
-            ws_buf: [0; WS_BUF_SIZE],
         }
     }
 }
 
 // ── Stream-slot lookup helpers ────────────────────────────────────────────
 
-/// Return the index into `streams` whose `id` matches, or `-1`.
+/// Return the index into `streams` whose `id` matches, or `-1`. A stream that
+/// is over but for its reset is not there any more.
 unsafe fn slot_for_id(s: &HttpState, id: u32) -> i8 {
     if id == 0 {
         return -1;
@@ -380,7 +411,7 @@ unsafe fn slot_for_id(s: &HttpState, id: u32) -> i8 {
     let mut i = 0u8;
     while (i as usize) < MAX_STREAMS {
         let slot = &*cur_h2(s).streams.as_ptr().add(i as usize);
-        if slot.id == id && slot.state != SlotState::Idle {
+        if slot.id == id && !matches!(slot.state, SlotState::Idle | SlotState::Reset) {
             return i as i8;
         }
         i += 1;
@@ -413,6 +444,8 @@ unsafe fn alloc_slot(s: &mut HttpState, id: u32) -> i8 {
             slot.end_stream_in = 0;
             slot.req_path_len = 0;
             slot.window_update_pending = 0;
+            slot.no_window = 0;
+            slot.waits_ms = 0;
             slot.recv_window = STREAM_RECV_WINDOW;
             // Each new stream inherits peer's most-recent advertised
             // initial window size (default 65535).
@@ -422,6 +455,58 @@ unsafe fn alloc_slot(s: &mut HttpState, id: u32) -> i8 {
         i += 1;
     }
     -1
+}
+
+/// Give back the reference a stream took on its route's cached body, if it
+/// took one. The flag says so, and not the handler: the same handlers serve
+/// bodies that were never cached, and a slot keeps the last stream's handler
+/// until the next one's response begins. A reference given back twice is
+/// another reader's, whose body is then replaced under it.
+unsafe fn release_cached(s: &mut HttpState, slot: &mut StreamSlot) {
+    if slot.cache_retained != 0 {
+        slot.cache_retained = 0;
+        super::cache::cache_release_for_route(s, slot.matched_route as u8);
+    }
+}
+
+/// The header table of a new connection. None on a board, or when the heap has
+/// no room: requests that name an entry of it are then refused, as
+/// `handle_headers` says.
+pub(crate) unsafe fn first_table(sys: &SyscallTable) -> FirstTable {
+    if FIRST_TABLE_BYTES == 0 {
+        return FirstTable::NONE;
+    }
+    let buf = super::heap_alloc(sys, FIRST_TABLE_BYTES as u32);
+    if buf.is_null() {
+        return FirstTable::NONE;
+    }
+    FirstTable::on(buf)
+}
+
+/// Give back the memory of a header table no block will name again.
+unsafe fn drop_first_table(s: &HttpState, h2: *mut H2State) {
+    if FIRST_TABLE_BYTES == 0 {
+        return;
+    }
+    let buf = core::mem::replace(&mut (*h2).first_table, FirstTable::NONE).buf();
+    if !buf.is_null() {
+        super::heap_free(&*s.syscalls, buf);
+    }
+}
+
+/// The connection in slot `conn_idx` is going: so are its header table and its
+/// streams' references on cached bodies. One of those left behind would pin the
+/// cache, and no other cached route could be loaded again.
+pub(crate) unsafe fn release_conn(s: &mut HttpState, conn_idx: usize) {
+    let h2 = (*s.server.slots.as_ptr().add(conn_idx)).h2;
+    if h2.is_null() {
+        return;
+    }
+    drop_first_table(s, h2);
+    for i in 0..MAX_STREAMS {
+        let slot: *mut StreamSlot = (*h2).streams.as_mut_ptr().add(i);
+        release_cached(s, &mut *slot);
+    }
 }
 
 unsafe fn free_slot(s: &mut HttpState, idx: i8) {
@@ -438,17 +523,10 @@ unsafe fn free_slot(s: &mut HttpState, idx: i8) {
         cur_h2_mut(s).file_owner = -1;
         super::release_file_chan_external(s);
     }
-    // Release any cache-entry retain count this stream held while
-    // emitting from a cached body. cache_try_or_fetch's Hit path
-    // and cache_fetch_step's Ready path each bump the entry's
-    // refcount; the matching decrement happens here so a stream
-    // that closed mid-emission (END_STREAM, RST_STREAM, error)
-    // doesn't pin the entry forever.
-    let slot = &*cur_h2_mut(s).streams.as_ptr().add(idx as usize);
-    let mr = slot.matched_route;
-    if mr >= 0 && (slot.body_handler == HANDLER_STATIC || slot.body_handler == HANDLER_TEMPLATE) {
-        super::cache::cache_release_for_route(s, mr as u8);
-    }
+    // However the stream ended, the cached body it was sending is no longer
+    // read by it.
+    let slot: *mut StreamSlot = cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+    release_cached(s, &mut *slot);
     // Release the per-stream request state. The slot is reused for the next
     // stream on this connection, so anything left attached here leaks for the
     // life of the connection and, worse, would be served as the next
@@ -477,8 +555,30 @@ unsafe fn free_slot(s: &mut HttpState, idx: i8) {
         slot.app_queue.release(&*sys);
         slot.app = super::app::Exchange::idle();
     }
+    slot.window_update_pending = 0;
+    if slot.reset_owed != 0 {
+        slot.state = SlotState::Reset;
+        return;
+    }
     slot.id = 0;
     slot.state = SlotState::Idle;
+}
+
+/// Send the resets that had no room when their streams ended, and with that
+/// give up the slots. True when there were any.
+unsafe fn send_owed_resets(s: &mut HttpState) -> bool {
+    let mut any = false;
+    for i in 0..MAX_STREAMS {
+        let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(i);
+        if slot.state == SlotState::Reset {
+            let code = u32::from(core::mem::take(&mut slot.reset_owed) - 1);
+            let id = slot.id;
+            queue_rst(s, id, code);
+            free_slot(s, i as i8);
+            any = true;
+        }
+    }
+    any
 }
 
 /// The per-stream scratch a request's target and header block are captured
@@ -490,11 +590,11 @@ const H2_HDR_AT_OR_ZERO: usize = super::app::MAX_TARGET;
 #[cfg(not(feature = "app"))]
 const H2_HDR_AT_OR_ZERO: usize = 0;
 
-/// Hold DATA-frame payload for an application stream until the application
-/// has credit for it. Bounded by the stream's receive window: the peer may
-/// not send more than the window allows, and the window is only refilled as
-/// bytes leave here. False when the arena cannot hold it, or when the peer
-/// sent past its window (a flow-control error).
+/// Hold DATA-frame payload until it can be taken: by the application, once it
+/// has credit for it, or from a tunnel, once a frame is whole and there is
+/// somewhere for it to go. Bounded by the windows: the peer may not send more
+/// than they allow (`begin_data`), and they are only refilled as bytes leave
+/// here. False when the arena cannot hold it.
 unsafe fn append_rx(s: &mut HttpState, idx: usize, src: *const u8, n: usize) -> bool {
     if n == 0 {
         return true;
@@ -507,7 +607,7 @@ unsafe fn append_rx(s: &mut HttpState, idx: usize, src: *const u8, n: usize) -> 
     }
     if want > slot.rx_cap as usize {
         let mut cap = if slot.rx_cap == 0 {
-            4096
+            RX_FIRST
         } else {
             slot.rx_cap as usize
         };
@@ -531,8 +631,8 @@ unsafe fn append_rx(s: &mut HttpState, idx: usize, src: *const u8, n: usize) -> 
     true
 }
 
-/// Request-body bytes held across every application stream on this
-/// connection — what the connection-level window has not been refilled for.
+/// Bytes held across every stream on this connection — what the
+/// connection-level window has not been refilled for.
 unsafe fn rx_held(s: &HttpState) -> i32 {
     let mut held = 0i32;
     let mut i = 0;
@@ -543,17 +643,20 @@ unsafe fn rx_held(s: &HttpState) -> i32 {
     held
 }
 
-/// True when at least one slot is currently in the Sending state.
-unsafe fn any_sending_slot(s: &HttpState) -> bool {
-    let mut i = 0u8;
-    while (i as usize) < MAX_STREAMS {
-        let slot = &*cur_h2(s).streams.as_ptr().add(i as usize);
-        if slot.state == SlotState::Sending {
-            return true;
-        }
-        i += 1;
+/// The first `n` bytes that stream `idx` held have been taken. One that holds
+/// nothing keeps no memory for it: most of the time that is every tunnel.
+unsafe fn rx_taken(s: &mut HttpState, idx: usize, n: usize) {
+    let sys = s.syscalls;
+    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx);
+    let left = slot.rx_len as usize - n;
+    if left > 0 {
+        core::ptr::copy(slot.rx_buf.add(n), slot.rx_buf, left);
+    } else if !slot.rx_buf.is_null() {
+        super::heap_free(&*sys, slot.rx_buf);
+        slot.rx_buf = core::ptr::null_mut();
+        slot.rx_cap = 0;
     }
-    false
+    slot.rx_len = left as u32;
 }
 
 /// Returns the slot index currently doing a cache fetch, or `-1`. At
@@ -595,25 +698,16 @@ unsafe fn drive_cache_fetch(s: &mut HttpState) -> bool {
         let matched = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).matched_route;
         let handler = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).body_handler;
         match cache_try_or_fetch(s, matched) {
-            CacheLookup::Hit | CacheLookup::NoSource => {
+            found @ (CacheLookup::Hit | CacheLookup::NoSource) => {
                 arm_slot_for_emission(s, slot_idx, handler, -1, matched);
+                note_cached(s, slot_idx, found == CacheLookup::Hit);
                 cur_h2_mut(s).file_owner = -1;
-                // Cache hit/no-source: we never acquired the
-                // server-level lock here (cache_try_or_fetch only
-                // acquires on the cache-miss → Pending path), but
-                // a previous Pending might have left ownership
-                // dangling if we're recovering. Defensive release.
-                super::release_file_chan_external(s);
                 return false;
             }
-            CacheLookup::Pending => {
-                // Acquired + source selected; fall through to
-                // cache_fetch_step.
-            }
-            CacheLookup::Busy => {
-                // Lock still held by another slot; try next tick.
-                return false;
-            }
+            // The source is selected, and is read from here on.
+            CacheLookup::Pending => {}
+            // Next tick.
+            CacheLookup::Busy => return false,
             CacheLookup::Failed => {
                 source_failed(s, slot_idx);
                 return true;
@@ -621,20 +715,17 @@ unsafe fn drive_cache_fetch(s: &mut HttpState) -> bool {
         }
     }
     match cache_fetch_step(s) {
-        CacheStepResult::Pending => false,
+        CacheStepResult::Waiting | CacheStepResult::Reading | CacheStepResult::Again => false,
         CacheStepResult::Ready => {
             let handler = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).body_handler;
             let matched = (*cur_h2(s).streams.as_ptr().add(slot_idx as usize)).matched_route;
             arm_slot_for_emission(s, slot_idx, handler, -1, matched);
-            // Cache is filled; subsequent emission reads from the
-            // in-memory body_pool (not file_chan). Release the
-            // server-level lock so a sibling slot can fetch its
-            // own route.
+            note_cached(s, slot_idx, true);
+            // The body is in the pool: a sibling may fetch its own.
             cur_h2_mut(s).file_owner = -1;
-            super::release_file_chan_external(s);
             false
         }
-        CacheStepResult::Error => {
+        CacheStepResult::Failed | CacheStepResult::TooLarge => {
             source_failed(s, slot_idx);
             true
         }
@@ -695,16 +786,15 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             // send credit, rather than on the lane. Past the stall limit
             // with nothing taken, reset it: a GOAWAY could only queue behind
             // the same unread bytes.
-            let limit = s.server.stall_ms;
+            let limit = u64::from(s.server.stall_ms);
             let progress = cur_slot(s).map(|c| c.progress_ms).unwrap_or(0);
-            if sent <= 0 && limit != 0 && s.server.now_ms.saturating_sub(progress) >= limit as u64 {
+            if super::silent_for(s, progress, limit) && sent <= 0 {
                 super::count_deadline(s, super::DeadlineKind::Stall);
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.cut_short = 1;
                 }
                 return StepReturn::Done;
             }
-            super::super::wake_after(s, progress, u64::from(limit));
             return StepReturn::Continue;
         }
         if let Some(cur) = cur_slot_mut(s) {
@@ -716,93 +806,6 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
         if cur_h2_mut(s).sub == Sub::Closing {
             return StepReturn::Done;
         }
-    }
-
-    // Lifetime deadlines, with the connection's own knowledge of whether a
-    // stream is open. No stream and no bytes for the keepalive limit: the
-    // connection holds no admitted work and is told to go away (GOAWAY, then
-    // close) exactly as a drain would tell it. A stream open with no bytes
-    // either way for the stall limit: the peer has stopped sending a body or
-    // stopped reading a response, and the connection is closed rather than
-    // left pinning its buffers. Checked with `send_buf` drained, because
-    // GOAWAY needs it.
-    //
-    // A stream AWAITING THE APPLICATION is neither: the next bytes are the
-    // application's to send, so the peer owes nothing and a quiet connection
-    // is not a stalled one. Such a stream is governed by its own deadline
-    // (`APP_TIMEOUT_MS`, or `HOLD_TIMEOUT_MS` for a stream held open on
-    // purpose — a watch), swept below, and takes a limit of 0 here: no
-    // connection-level deadline applies while the application holds the turn.
-    if cur_send_len(s) == 0 && cur_h2(s).sub == Sub::Active {
-        let open = any_stream_open(s);
-        let peer_open = any_stream_open_on_peer(s);
-        let limit = if peer_open {
-            s.server.stall_ms
-        } else if open {
-            0
-        } else {
-            super::keepalive_limit_ms(s)
-        };
-        if limit != 0 {
-            let progress = cur_slot(s).map(|c| c.progress_ms).unwrap_or(0);
-            super::super::wake_after(s, progress, u64::from(limit));
-            if s.server.now_ms.saturating_sub(progress) >= limit as u64 {
-                super::count_deadline(
-                    s,
-                    if open {
-                        super::DeadlineKind::Stall
-                    } else {
-                        super::DeadlineKind::Idle
-                    },
-                );
-                queue_goaway(s, h2w::ERR_NO_ERROR);
-                cur_h2_mut(s).sub = Sub::Closing;
-                return StepReturn::Burst;
-            }
-        }
-    }
-
-    // Application streams: request bodies onward on credit, responses onto
-    // the wire as `send_buf` and the peer's windows allow, and the progress
-    // deadline that keeps an application that never answers from holding a
-    // stream forever. With `send_buf` known drained by the flush above.
-    #[cfg(feature = "app")]
-    if cur_send_len(s) == 0 && cur_h2(s).sub != Sub::Closing && pump_app_streams(s) {
-        return StepReturn::Burst;
-    }
-
-    // Retry any stream left Pending because the resource it needed was busy.
-    //
-    // Dispatch is otherwise driven by events — a frame arriving, an emission
-    // completing — and a stream deferred by a full `request_out` ring has neither
-    // coming. On an idle connection it was stranded: never dispatched, never
-    // answered, and never even timed out, because the deadline is latched when
-    // the request is SENT and this one never was. The client waited out its own
-    // timeout against a server that had accepted the request and simply stopped.
-    //
-    // Cheap: `try_dispatch_pending` returns immediately when nothing is Pending,
-    // which is the steady state.
-    if cur_send_len(s) == 0 && cur_h2(s).sub == Sub::Active {
-        try_dispatch_pending(s);
-        if cur_send_len(s) > 0 {
-            return StepReturn::Burst;
-        }
-    }
-
-    // Draining with no stream in flight. The connection holds no admitted work,
-    // so it is told to go away rather than waited on: a multiplexed connection
-    // sits open between requests by design, and a drain that waits for it to
-    // close waits for the client, not for the work. GOAWAY names the last
-    // stream this connection served, which is what lets the peer re-issue
-    // anything it had not yet sent. Streams still open keep the connection —
-    // they are admitted work and are owed their answers.
-    if s.server.draining != 0
-        && cur_send_len(s) == 0
-        && cur_h2(s).sub == Sub::Active
-        && !any_stream_open(s)
-    {
-        queue_goaway(s, h2w::ERR_NO_ERROR);
-        return StepReturn::Burst;
     }
 
     match cur_h2(s).sub {
@@ -824,7 +827,6 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             StepReturn::Continue
         }
         Sub::Active => active(s),
-        Sub::SendingBody => step_sending_body(s),
         Sub::Closing => {
             // Pending GOAWAY already drained by the flush above.
             StepReturn::Done
@@ -832,197 +834,172 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     }
 }
 
-// ── Body streaming substate ───────────────────────────────────────────────
+// ── Sending responses ─────────────────────────────────────────────────────
 
-unsafe fn step_sending_body(s: &mut HttpState) -> StepReturn {
-    // Drive any in-progress cache fetch first. Reads from `file_chan`
-    // never touch `send_buf`, so a fetch tick happens regardless of
-    // whether we have outbound bytes still draining. If the fetch
-    // completes mid-call the slot transitions to Sending and is
-    // picked up by the round-robin below in the same tick.
-    if drive_cache_fetch(s) && cur_send_len(s) > 0 {
-        return StepReturn::Burst;
-    }
-
-    if cur_send_len(s) > 0 {
-        return StepReturn::Continue;
-    }
-
-    // Pick the next Sending slot via round-robin starting just after
-    // `emit_cursor`. Each call emits at most one frame, so multiple
-    // Sending slots interleave their HEADERS / DATA on the wire.
-    let n = MAX_STREAMS;
-    let cursor_start = ((cur_h2(s).emit_cursor as i32 + 1).max(0) as usize) % n;
-    let mut emit_idx: i8 = -1;
-    for offset in 0..n {
-        let i = (cursor_start + offset) % n;
-        let slot = &*cur_h2(s).streams.as_ptr().add(i);
-        if slot.state == SlotState::Sending {
-            emit_idx = i as i8;
-            break;
+/// Fill the empty `send_buf` with the next part of one response, the streams
+/// taking turns. False when none can go on: each waits for window, for its
+/// source or for the application.
+unsafe fn send_next(s: &mut HttpState) -> bool {
+    let first = (cur_h2(s).emit_cursor + 1) as usize;
+    for k in 0..MAX_STREAMS {
+        let i = (first + k) % MAX_STREAMS;
+        let st = &*cur_h2(s).streams.as_ptr().add(i);
+        let sent = match st.state {
+            SlotState::Sending => send_body_frame(s, i as i8),
+            #[cfg(feature = "app")]
+            SlotState::App => !st.app_queue.is_empty() && compose_app_frames(s, i),
+            _ => false,
+        };
+        if sent {
+            cur_h2_mut(s).emit_cursor = i as i8;
+            return true;
         }
     }
+    false
+}
 
-    if emit_idx < 0 {
-        // No more Sending slots. If a Fetching slot is still in flight
-        // we stay in `Sub::SendingBody` so its `cache_fetch_step`
-        // keeps ticking; otherwise fall back to Active to pick up
-        // Pending slots / inbound frames.
-        if fetching_slot(s) >= 0 {
-            return StepReturn::Continue;
-        }
-        cur_h2_mut(s).sub = Sub::Active;
-        cur_h2_mut(s).emit_cursor = -1;
-        try_dispatch_pending(s);
-        if cur_send_len(s) > 0 {
-            return StepReturn::Burst;
-        }
-        return StepReturn::Continue;
-    }
+/// Whether stream `st` is sent from a source, and what the source has for it.
+unsafe fn stream_source(s: &HttpState, st: &StreamSlot) -> Option<super::SourceState> {
+    (st.body_handler == HANDLER_FILE && st.file_index >= 0).then(|| super::source_state(s))
+}
 
-    cur_h2_mut(s).emit_cursor = emit_idx;
-    let slot_ptr = cur_h2(s).streams.as_ptr().add(emit_idx as usize);
-    let slot_id = (*slot_ptr).id;
-    let body_handler = (*slot_ptr).body_handler;
-    let headers_sent = (*slot_ptr).headers_sent;
-    let stream_send_window = (*slot_ptr).send_window;
-    let slot_matched = (*slot_ptr).matched_route;
-    let slot_tmpl_pos = (*slot_ptr).tmpl_pos;
-    let slot_file_index = (*slot_ptr).file_index;
+/// Fill the empty `send_buf` with the head of stream `idx`'s response or, once
+/// that is out, with as much of its body as the windows take. False when it has
+/// nothing to send yet, or no window for it.
+unsafe fn send_body_frame(s: &mut HttpState, idx: i8) -> bool {
+    let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+    let (id, handler, file_index) = (st.id, st.body_handler, st.file_index);
+    let (matched, tmpl_pos) = (st.matched_route, st.tmpl_pos);
+    let head_sent = st.headers_sent != 0;
+    let window = stream_window(cur_h2(s), idx as usize);
+    let headless = st.method_kind == method::HEAD;
 
     // A file is streamed as its source yields it. Its head waits for the
     // first byte or the end, so a source that fails at once is a 500; one that
     // fails later resets the stream, which an END_STREAM would call whole.
-    if body_handler == HANDLER_FILE && slot_file_index >= 0 {
-        match super::source_state(s) {
-            super::SourceState::Failed if headers_sent == 0 => {
-                source_failed(s, emit_idx);
-                return StepReturn::Burst;
-            }
-            super::SourceState::Failed => {
-                reset_stream(s, emit_idx, h2w::ERR_INTERNAL_ERROR);
-                return StepReturn::Burst;
-            }
-            super::SourceState::Waiting if headers_sent == 0 => return StepReturn::Continue,
-            _ => {}
+    let source = stream_source(s, st);
+    match source {
+        Some(super::SourceState::Failed) if head_sent => {
+            reset_stream(s, idx, h2w::ERR_INTERNAL_ERROR);
+            return true;
         }
+        Some(super::SourceState::Failed) => {
+            source_failed(s, idx);
+            return true;
+        }
+        Some(super::SourceState::Waiting) => return false,
+        _ => {}
     }
 
-    if headers_sent == 0 {
-        emit_slot_headers(s, emit_idx, body_handler, slot_file_index, slot_id);
-        let slot_mut = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(emit_idx as usize);
-        slot_mut.headers_sent = 1;
-        return StepReturn::Burst;
-    }
-
-    // Render a DATA chunk for this slot. Cap by send_window.
-    let mut avail = cur_h2(s).send_window.min(stream_send_window);
-    if avail <= 0 {
-        // Window-stall: drain whatever inbound frames demux has
-        // already routed into our recv_buf. A queued WINDOW_UPDATE
-        // bumps `send_window` / `streams[i].send_window` and we
-        // resume on the next tick. If recv_buf is short, the loop
-        // breaks on NeedMore and the next tick's demux brings
-        // more bytes — h2 relies on demux_inbound's per-conn
-        // routing rather than reading the shared net_in_chan
-        // itself.
-        loop {
-            match peek_frame_complete(s) {
-                FrameStatus::Complete => {}
-                FrameStatus::Split => split_data(s),
-                FrameStatus::NeedMore => break,
-                FrameStatus::TooBig => {
-                    queue_goaway(s, h2w::ERR_FRAME_SIZE_ERROR);
-                    return StepReturn::Burst;
-                }
-            }
-            if process_one_frame(s) < 0 {
-                return StepReturn::Continue;
-            }
-            if cur_send_len(s) > 0 {
-                return StepReturn::Burst;
-            }
+    if !head_sent {
+        emit_slot_headers(s, headless, handler, matched, file_index, id);
+        let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+        slot.headers_sent = 1;
+        if headless {
+            free_slot(s, idx);
         }
-        let refreshed_stream = (*cur_h2(s).streams.as_ptr().add(emit_idx as usize)).send_window;
-        avail = cur_h2(s).send_window.min(refreshed_stream);
-        if avail <= 0 {
-            return StepReturn::Continue;
-        }
-    }
-
-    // Swap in slot's render state for the renderer to consume.
-    // The renderers read/write `cur_slot`'s tmpl_pos/file_index now,
-    // so the swap targets the active slot's fields.
-    if let Some(cur) = super::cur_slot_mut(s) {
-        cur.matched_route = slot_matched;
-        cur.tmpl_pos = slot_tmpl_pos;
-        cur.file_index = slot_file_index;
+        return true;
     }
 
     let buf = cur_send_buf_mut_ptr(s);
-    let dst = buf.add(h2w::FRAME_HEADER_LEN);
-    let raw_cap = SEND_BUF_SIZE - h2w::FRAME_HEADER_LEN;
-    let dst_cap = raw_cap.min(avail as usize);
-
-    let (n, more) = match body_handler {
-        HANDLER_STATIC => super::body::render_static_into(s, dst, dst_cap),
-        HANDLER_TEMPLATE => super::body::render_template_into(s, dst, dst_cap),
-        HANDLER_FILE => {
-            if slot_file_index < 0 {
-                super::body::render_index_into(s, dst, dst_cap)
-            } else {
-                super::body::render_file_into(s, dst, dst_cap)
-            }
+    let (n, more) = if source == Some(super::SourceState::Whole) {
+        // Only the end is left, and an empty frame takes no window (RFC 9113
+        // §6.9.1).
+        (0, false)
+    } else if window == 0 {
+        wait_for_window(s, idx);
+        return false;
+    } else {
+        // The renderers read and write the connection slot's position, so the
+        // stream's is lent to it.
+        if let Some(cur) = cur_slot_mut(s) {
+            cur.matched_route = matched;
+            cur.tmpl_pos = tmpl_pos;
+            cur.file_index = file_index;
         }
-        _ => (0, false),
+        let dst = buf.add(h2w::FRAME_HEADER_LEN);
+        let cap = window.min(SEND_BUF_SIZE - h2w::FRAME_HEADER_LEN);
+        let r = match handler {
+            HANDLER_STATIC => super::body::render_static_into(s, dst, cap),
+            HANDLER_TEMPLATE => super::body::render_template_into(s, dst, cap),
+            HANDLER_FILE if file_index < 0 => super::body::render_index_into(s, dst, cap),
+            HANDLER_FILE => super::body::render_file_into(s, dst, cap),
+            _ => (0, false),
+        };
+        let tmpl_pos = cur_slot(s).map(|c| c.tmpl_pos).unwrap_or(0);
+        let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+        slot.tmpl_pos = tmpl_pos;
+        r
     };
-
-    // Save updated render state back into the slot.
-    {
-        let updated_tmpl_pos = super::cur_slot(s).map(|c| c.tmpl_pos).unwrap_or(0);
-        let slot_mut = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(emit_idx as usize);
-        slot_mut.tmpl_pos = updated_tmpl_pos;
-    }
-
     if n == 0 && more {
-        return StepReturn::Continue;
+        // A template's value goes out whole or not at all.
+        if window < SEND_BUF_SIZE - h2w::FRAME_HEADER_LEN {
+            wait_for_window(s, idx);
+        }
+        return false;
     }
 
-    h2w::write_data_frame_header(buf, n, slot_id, !more);
+    h2w::write_data_frame_header(buf, n, id, !more);
     if let Some(cur) = cur_slot_mut(s) {
         cur.send_len = (h2w::FRAME_HEADER_LEN + n) as u16;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
         cur.send_offset = 0;
     }
-    cur_h2_mut(s).send_window = cur_h2(s).send_window.saturating_sub(n as i32);
-    if more {
-        let slot_mut = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(emit_idx as usize);
-        slot_mut.send_window = slot_mut.send_window.saturating_sub(n as i32);
-    } else {
-        // END_STREAM emitted — release the slot now so a peer can
-        // open a fresh stream in this position before we tick
-        // again. If this stream owned the file context, `free_slot`
-        // also releases the server-level lock so other connections
-        // can claim file_chan for their own fetches.
-        free_slot(s, emit_idx);
+    take_window(s, idx, n);
+    if !more {
+        // END_STREAM is out, so the client may open another stream in this
+        // one's place. The slot, the source and the cached body are free.
+        free_slot(s, idx);
     }
-    StepReturn::Burst
+    true
 }
 
-/// Lazy HEADERS emission for a slot. Picks the appropriate
-/// content-type from the handler kind / file_index. Status code is
-/// always 200 — error responses go through `emit_response` (single
-/// HEADERS+DATA frame) and never reach the streaming path.
+/// The DATA the client lets go out on stream `idx`, by its window and by the
+/// connection's.
+fn stream_window(h: &H2State, idx: usize) -> usize {
+    h.send_window.min(h.streams[idx].send_window).max(0) as usize
+}
+
+/// Stream `idx` has something to send, and the client no window for it.
+unsafe fn wait_for_window(s: &mut HttpState, idx: i8) {
+    let now = stream_clock(s);
+    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+    slot.no_window = 1;
+    if slot.waits_ms == 0 {
+        slot.waits_ms = now;
+        let (from, limit) = (s.server.now_ms, u64::from(s.server.stall_ms));
+        super::super::wake_after(s, from, limit);
+    }
+}
+
+/// `n` bytes of DATA go out on stream `idx`: they are taken from its window and
+/// from the connection's.
+unsafe fn take_window(s: &mut HttpState, idx: i8, n: usize) {
+    let h = cur_h2_mut(s);
+    h.send_window = h.send_window.saturating_sub(n as i32);
+    if idx >= 0 {
+        let slot = &mut *h.streams.as_mut_ptr().add(idx as usize);
+        slot.send_window = slot.send_window.saturating_sub(n as i32);
+        slot.no_window = 0;
+        slot.waits_ms = 0;
+    }
+}
+
+/// Lazy HEADERS emission for a slot. Picks the appropriate content-type
+/// from the handler, its route `matched` and `file_index`. Status code is always 200 — error responses go through `emit_response` (single
+/// HEADERS+DATA frame) and never reach the streaming path. `end_stream` for a
+/// response without a body, to HEAD.
 unsafe fn emit_slot_headers(
     s: &mut HttpState,
-    _slot_idx: i8,
+    end_stream: bool,
     body_handler: u8,
+    matched: i8,
     file_index: i16,
     stream_id: u32,
 ) {
+    let route = &s.server.routes[matched.max(0) as usize];
+    let (named, len) = (route.content_type, route.content_type_len);
     let content_type: &[u8] = match body_handler {
-        HANDLER_STATIC | HANDLER_TEMPLATE => b"text/html",
+        HANDLER_STATIC | HANDLER_TEMPLATE => page_type(&named, len),
         HANDLER_FILE => {
             if file_index < 0 {
                 b"text/plain"
@@ -1045,7 +1022,7 @@ unsafe fn emit_slot_headers(
         content_type,
     );
     let block_len = o - block_start;
-    h2w::write_headers_frame_header(buf, block_len, stream_id, false, true);
+    h2w::write_headers_frame_header(buf, block_len, stream_id, end_stream, true);
     if let Some(cur) = cur_slot_mut(s) {
         cur.send_len = o as u16;
     }
@@ -1056,296 +1033,434 @@ unsafe fn emit_slot_headers(
 
 // ── Active loop ───────────────────────────────────────────────────────────
 
+/// One pass over a connection past its SETTINGS, with `send_buf` empty: the
+/// client's frames first, then what its streams wait for. Whatever fills
+/// `send_buf` ends the pass, so each part gives way to the ones before it.
 unsafe fn active(s: &mut HttpState) -> StepReturn {
-    // Refill recv flow-control windows first: if we owe peer a
-    // connection-level OR per-stream WINDOW_UPDATE and `send_buf` is
-    // free, emit one before anything else so the peer keeps streaming.
-    // `queue_window_update` emits at most one frame per call; the
-    // active loop comes back here on subsequent ticks to drain the
-    // rest of the queue.
-    if cur_send_len(s) == 0
-        && (cur_h2(s).window_update_pending != 0 || any_stream_window_pending(s))
-    {
+    if send_owed_resets(s) {
+        return StepReturn::Burst;
+    }
+    let open = any_stream_open(s);
+
+    // Draining, or a client that will open no more streams, with none in
+    // flight. The connection holds no admitted work, so it is told to go away
+    // rather than waited on: a multiplexed connection sits open between
+    // requests by design, and a drain that waits for it to close waits for the
+    // client, not for the work. GOAWAY names the last stream this connection
+    // served, which is what lets the peer re-issue anything it had not yet
+    // sent. Streams still open keep the connection: they are admitted work and
+    // are owed their answers.
+    let draining = s.server.draining != 0;
+    if !open && (draining || cur_h2(s).peer_leaving != 0) {
+        if cur_h2(s).told_leaving != 0 {
+            return StepReturn::Done;
+        }
+        queue_goaway(s, h2w::ERR_NO_ERROR);
+        return StepReturn::Burst;
+    }
+    // A client whose requests overlap never has a moment with none in flight.
+    // It is told while they are, and `handle_headers` refuses the next ones.
+    if draining && cur_h2(s).told_leaving == 0 {
+        write_goaway(s, h2w::ERR_NO_ERROR);
+        cur_h2_mut(s).told_leaving = 1;
+        return StepReturn::Burst;
+    }
+
+    // Lifetime deadlines, with the connection's own knowledge of whether a
+    // stream is open. No stream and no bytes for the keepalive limit: the
+    // connection holds no admitted work and is told to go away (GOAWAY, then
+    // close) exactly as a drain would tell it. A stream open with no bytes
+    // either way for the stall limit: the peer has stopped sending a body or
+    // stopped reading a response, and the connection is closed rather than
+    // left pinning its buffers.
+    //
+    // A stream that waits on this side is neither: the peer owes nothing and
+    // a quiet connection is not a stalled one. The application has its own
+    // deadline (`APP_TIMEOUT_MS`, or `HOLD_TIMEOUT_MS` for a stream held open
+    // on purpose, a watch), a source and a quiet tunnel have none, and the
+    // peer's time runs from when its turn comes.
+    //
+    // A connection that is busy otherwise may hold a stream that is not. Such a
+    // stream is ended alone: it holds what others wait for, a cached body or
+    // the source, for no longer than a connection of its own could.
+    let (on_peer, overdue) = clock_streams(s);
+    let limit = if on_peer {
+        s.server.stall_ms
+    } else if open {
+        super::mark_progress(s);
+        0
+    } else {
+        super::keepalive_limit_ms(s)
+    };
+    let progress = cur_slot(s).map(|c| c.progress_ms).unwrap_or(0);
+    if super::silent_for(s, progress, u64::from(limit)) {
+        super::count_deadline(
+            s,
+            if open {
+                super::DeadlineKind::Stall
+            } else {
+                super::DeadlineKind::Idle
+            },
+        );
+        queue_goaway(s, h2w::ERR_NO_ERROR);
+        return StepReturn::Burst;
+    }
+    if overdue >= 0 {
+        end_overdue(s, overdue);
+        return StepReturn::Burst;
+    }
+
+    // Refill recv flow-control windows: if we owe peer a connection-level
+    // OR per-stream WINDOW_UPDATE, emit one before anything else so the peer
+    // keeps streaming. `queue_window_update` emits at most one frame per
+    // call; later passes drain the rest of the queue.
+    if cur_h2(s).window_update_pending != 0 || any_stream_window_pending(s) {
         queue_window_update(s);
         if cur_send_len(s) > 0 {
             return StepReturn::Burst;
         }
     }
 
-    // No worker will serve this tunnel's session — the attach was refused,
-    // or a refused swap could not give it back. Close the tunnel `1011`
-    // rather than leave the peer holding a stream that answers nothing.
-    if cur_h2(s).ws_active != 0
-        && super::cur_ws_fan_out(s) != 0
-        && cur_send_len(s) == 0
-        && super::session::cur_failed(s)
-    {
-        queue_ws_close(s, super::session::WS_CLOSE_SESSION_FAILED);
+    // Nothing open and nothing to read: an idle connection.
+    if !open && cur_recv_len(s) == 0 {
+        return StepReturn::Continue;
+    }
+
+    // A tunnel can have something to send at any time, and its client something
+    // to say. Each frame it sends gives the turn to everything else.
+    if cur_h2(s).ws_active != 0 && cur_h2(s).tunnel_went == 0 && serve_tunnel(s) {
+        cur_h2_mut(s).tunnel_went = 1;
+        return StepReturn::Burst;
+    }
+    cur_h2_mut(s).tunnel_went = 0;
+
+    read_frames(s);
+    if cur_send_len(s) > 0 {
         return StepReturn::Burst;
     }
 
-    // If we left a partial WS frame queue from a previous tick, try to
-    // drain another frame now that send_buf is free again. A fan-out tunnel
-    // drains to the seam and needs no send_buf.
-    if cur_h2(s).ws_active != 0
-        && cur_h2(s).ws_buf_len > 0
-        && (cur_send_len(s) == 0 || super::cur_ws_fan_out(s) != 0)
-    {
-        ws_drain_buf(s);
-        if cur_send_len(s) > 0 {
-            return StepReturn::Burst;
-        }
-    }
-    // The worker's envelopes for this tunnel — and, since the drain routes by
-    // the envelope's own address, for any other fan-out connection. Each one
-    // is queued the way its target takes it: DATA frames on a tunnel, wire
-    // bytes in an h1 slot's `send_buf`.
-    if cur_h2(s).ws_active != 0
-        && super::cur_ws_fan_out(s) != 0
-        && cur_send_len(s) == 0
-        && super::ws::ws_drain_fanout_input(s)
-    {
+    // Application streams: request bodies onward on credit, and the progress
+    // deadline that keeps an application that never answers from holding a
+    // stream forever.
+    #[cfg(feature = "app")]
+    if pump_app_streams(s) {
         return StepReturn::Burst;
     }
 
-    // If recv_buf doesn't yet hold a full frame, yield this tick.
-    // demux_inbound (run at the top of every step()) will route
-    // more bytes into recv_buf for the next pass.
-    match peek_frame_complete(s) {
-        FrameStatus::NeedMore => return StepReturn::Continue,
-        FrameStatus::Split => {}
-        FrameStatus::TooBig => {
-            queue_goaway(s, h2w::ERR_FRAME_SIZE_ERROR);
-            return StepReturn::Burst;
-        }
-        FrameStatus::Complete => {}
+    // Retry any stream left Pending because the resource it needed was busy.
+    // Dispatch is otherwise driven by events, a frame arriving or a response
+    // completing, and a stream deferred by a full `request_out` ring has
+    // neither coming. Cheap when nothing is Pending, which is the steady
+    // state.
+    try_dispatch_pending(s);
+    if cur_send_len(s) > 0 {
+        return StepReturn::Burst;
     }
 
-    loop {
-        match peek_frame_complete(s) {
-            FrameStatus::Complete => {}
-            FrameStatus::Split => split_data(s),
-            FrameStatus::NeedMore => break,
-            FrameStatus::TooBig => {
-                queue_goaway(s, h2w::ERR_FRAME_SIZE_ERROR);
-                return StepReturn::Burst;
-            }
-        }
-        if process_one_frame(s) < 0 {
-            return StepReturn::Continue;
-        }
-        if cur_send_len(s) > 0 {
-            return StepReturn::Burst;
-        }
+    // A cached body still being read from its source. When it is whole its
+    // stream joins the others below.
+    if drive_cache_fetch(s) && cur_send_len(s) > 0 {
+        return StepReturn::Burst;
+    }
+    if send_next(s) {
+        return StepReturn::Burst;
+    }
+    // Again, for what the client has just sent on it.
+    if cur_h2(s).ws_active != 0 && serve_tunnel(s) {
+        cur_h2_mut(s).tunnel_went = 1;
+        return StepReturn::Burst;
+    }
+    rearm_refills(s);
+    if cur_h2(s).window_update_pending != 0 || any_stream_window_pending(s) {
+        return StepReturn::Burst;
     }
     StepReturn::Continue
 }
 
-enum FrameStatus {
-    Complete,
-    NeedMore,
-    /// A DATA frame larger than `recv_buf`, part of whose payload has
-    /// arrived: `split_data` turns that part into a frame of its own.
-    Split,
-    /// Peer announced a frame larger than `recv_buf` can hold. Caller
-    /// should respond with GOAWAY(FRAME_SIZE_ERROR) and close — RFC
-    /// 7540 §4.2 lets a receiver bound the maximum frame size below
-    /// the spec default by emitting a connection error.
-    TooBig,
+/// The WebSocket tunnel's part of a pass: the frames it holds and the ones it
+/// is owed. True when `send_buf` was filled.
+unsafe fn serve_tunnel(s: &mut HttpState) -> bool {
+    let fan_out = super::cur_ws_fan_out(s) != 0;
+    if let Some(code) = super::ws::ws_must_close(s) {
+        queue_ws_close(s, code);
+        return true;
+    }
+    if super::ws::ws_idle_policy(s).is_some() {
+        return true;
+    }
+    // What the client has sent on it, as far as there is somewhere for it to go.
+    let waits = read_tunnel(s);
+    if cur_send_len(s) > 0 || cur_h2(s).ws_active == 0 {
+        return true;
+    }
+    // The client has ended the stream without a CLOSE, as it would a TCP
+    // connection (RFC 8441 §5), and everything before that has been taken.
+    let idx = slot_for_id(s, cur_h2(s).ws_stream_id);
+    if !waits && (*cur_h2(s).streams.as_ptr().add(idx as usize)).end_stream_in != 0 {
+        let id = cur_h2(s).ws_stream_id;
+        h2w::write_data_frame_header(cur_send_buf_mut_ptr(s), 0, id, true);
+        if let Some(cur) = cur_slot_mut(s) {
+            cur.send_len = h2w::FRAME_HEADER_LEN as u16;
+            cur.send_offset = 0;
+        }
+        end_tunnel(s);
+        return true;
+    }
+    // The rest of a message that went out in part.
+    if cur_slot(s).is_some_and(|c| !c.ws_frag_buf.is_null()) {
+        return tunnel_room(s) != 0 && super::ws::ws_emit_next_fragment(s);
+    }
+    // The worker's envelopes for this tunnel and, since the drain routes by
+    // the envelope's own address, for any other fan-out connection. Each one
+    // is queued the way its target takes it: DATA frames on a tunnel, wire
+    // bytes in an h1 slot's `send_buf`.
+    fan_out && super::ws::ws_drain_fanout_input(s)
 }
 
-unsafe fn peek_frame_complete(s: &HttpState) -> FrameStatus {
+// ── Reading frames ────────────────────────────────────────────────────────
+
+/// Read what the client has sent, up to a frame that is answered or is not
+/// whole yet. The answer, or the GOAWAY of a connection error, is in
+/// `send_buf`.
+unsafe fn read_frames(s: &mut HttpState) {
     let len = cur_recv_len(s) as usize;
-    let hdr = match h2w::parse_header(cur_recv_buf_ptr(s), len) {
-        Some(h) => h,
-        None => return FrameStatus::NeedMore,
+    let mut at = 0;
+    while at < len && cur_send_len(s) == 0 {
+        let p = cur_recv_buf_ptr(s).add(at);
+        match read_frame(s, p, len - at) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(code) => {
+                queue_goaway(s, code);
+                break;
+            }
+        }
+    }
+    if at == 0 {
+        return;
+    }
+    let p = cur_recv_buf_mut_ptr(s);
+    core::ptr::copy(p.add(at), p, len - at);
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.recv_len = (len - at) as u32;
+    }
+}
+
+/// Read one frame, or as much of a DATA frame as there is, from the `len` bytes
+/// at `p`. How many of them that was: none when the frame is not whole.
+///
+/// Peer announced a frame larger than `recv_buf` can hold: a connection error,
+/// which RFC 9113 §4.2 allows for any that carries a field block or changes
+/// the state of the connection. DATA alone has no such bound.
+unsafe fn read_frame(s: &mut HttpState, p: *const u8, len: usize) -> Result<usize, u32> {
+    if cur_h2(s).data != DataFrame::None {
+        return Ok(read_data(s, p, len));
+    }
+    let Some(hdr) = h2w::parse_header(p, len) else {
+        return Ok(0);
     };
+    let payload = p.add(h2w::FRAME_HEADER_LEN);
+    if hdr.ftype == h2w::FRAME_DATA {
+        return begin_data(s, &hdr, payload, len - h2w::FRAME_HEADER_LEN);
+    }
     let total = h2w::FRAME_HEADER_LEN + hdr.length as usize;
     if total > RECV_BUF_SIZE {
-        // DATA is body bytes and can be taken in pieces; any other frame
-        // must be read whole. A padded one is refused too: its padding is
-        // at the far end, past what a piece can see.
-        if hdr.ftype != h2w::FRAME_DATA || (hdr.flags & h2w::FLAG_PADDED) != 0 {
-            return FrameStatus::TooBig;
-        }
-        // Whatever of it has arrived is a piece: inbound bytes are routed
-        // here a whole network message at a time, so the buffer need not
-        // ever be exactly full, and waiting for that would wait forever.
-        return if len > h2w::FRAME_HEADER_LEN {
-            FrameStatus::Split
-        } else {
-            FrameStatus::NeedMore
-        };
+        return Err(h2w::ERR_FRAME_SIZE_ERROR);
     }
     if total > len {
-        FrameStatus::NeedMore
+        return Ok(0);
+    }
+    match hdr.ftype {
+        h2w::FRAME_SETTINGS => handle_settings(s, &hdr, payload)?,
+        h2w::FRAME_PING => handle_ping(s, &hdr, payload)?,
+        h2w::FRAME_HEADERS => handle_headers(s, &hdr, payload)?,
+        h2w::FRAME_WINDOW_UPDATE => handle_window_update(s, &hdr, payload)?,
+        h2w::FRAME_RST_STREAM => handle_rst(s, &hdr)?,
+        h2w::FRAME_GOAWAY => cur_h2_mut(s).peer_leaving = 1,
+        // We cap headers at one frame.
+        h2w::FRAME_PUSH_PROMISE | h2w::FRAME_CONTINUATION => return Err(h2w::ERR_PROTOCOL_ERROR),
+        // PRIORITY is not enforced, and unknown types are ignored (§5.5).
+        _ => {}
+    }
+    Ok(total)
+}
+
+/// Bytes stream window `w` lets the client send. One that has not our SETTINGS
+/// yet goes by the default window (RFC 9113 §6.9.2).
+fn recv_allowed(h: &H2State, w: i32) -> i32 {
+    if h.settings_acked != 0 {
+        w
     } else {
-        FrameStatus::Complete
+        w + (RECV_WINDOW_INITIAL - STREAM_RECV_WINDOW)
     }
 }
 
-/// Turn the head of an oversized DATA frame into a frame of its own: the
-/// payload buffered so far, without END_STREAM. The rest of the frame —
-/// its length less this piece, and its flags — is remembered, and once this
-/// piece is shifted off `process_one_frame` writes the rest's header at the
-/// front of the emptied `recv_buf`, ahead of the bytes still to come. Each
-/// piece goes through `handle_data` like any frame, so windows are charged
-/// for exactly the frame's length and END_STREAM lands on the last piece.
-/// A sender may send DATA frames of up to 16384 bytes before it has read our
-/// SETTINGS (whose window would bound them), and `recv_buf` holds less.
-unsafe fn split_data(s: &mut HttpState) {
-    let len = cur_recv_len(s) as usize;
-    let Some(hdr) = h2w::parse_header(cur_recv_buf_ptr(s), len) else {
-        return;
-    };
-    let piece = (len - h2w::FRAME_HEADER_LEN) as u32;
-    let p = cur_recv_buf_mut_ptr(s);
-    // Length (24-bit) and flags of the head; type and stream stay.
-    *p = (piece >> 16) as u8;
-    *p.add(1) = (piece >> 8) as u8;
-    *p.add(2) = piece as u8;
-    *p.add(4) = hdr.flags & !h2w::FLAG_END_STREAM;
+/// Read the head of a DATA frame: its header, and the length of its padding.
+unsafe fn begin_data(
+    s: &mut HttpState,
+    hdr: &h2w::Header,
+    payload: *const u8,
+    len: usize,
+) -> Result<usize, u32> {
+    if hdr.stream_id == 0 {
+        return Err(h2w::ERR_PROTOCOL_ERROR);
+    }
+    if (hdr.flags & h2w::FLAG_PADDED) != 0 && hdr.length > 0 && len == 0 {
+        return Ok(0);
+    }
+    let (off, body) = h2w::data_payload_extent(payload, hdr.length, hdr.flags)
+        .map_err(|_| h2w::ERR_PROTOCOL_ERROR)?;
+    // The windows bound what one client can make this server hold.
+    let length = hdr.length.min(i32::MAX as u32) as i32;
+    if length > cur_h2(s).recv_window {
+        return Err(h2w::ERR_FLOW_CONTROL_ERROR);
+    }
+    let idx = slot_for_id(s, hdr.stream_id);
+    if idx >= 0 {
+        let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+        if st.end_stream_in != 0 {
+            end_stream(s, idx, h2w::ERR_STREAM_CLOSED);
+        } else if length > recv_allowed(cur_h2(s), st.recv_window) {
+            end_stream(s, idx, h2w::ERR_FLOW_CONTROL_ERROR);
+        }
+    } else if hdr.stream_id > cur_h2(s).last_stream_id {
+        // DATA for a stream this server already closed or reset is still in
+        // flight from the peer: ignored, its bytes counted against the
+        // connection window (RFC 9113 §5.1). One it never took is refused
+        // again.
+        queue_rst(s, hdr.stream_id, h2w::ERR_STREAM_CLOSED);
+    }
     let h = cur_h2_mut(s);
-    h.split_left = hdr.length - piece;
-    h.split_stream = hdr.stream_id;
-    h.split_flags = hdr.flags;
-    h.split_armed = 1;
+    h.data_stream = hdr.stream_id;
+    h.data_left = hdr.length - off as u32;
+    h.data_pad = (h.data_left - body) as u8;
+    h.data = if (hdr.flags & h2w::FLAG_END_STREAM) != 0 {
+        DataFrame::Last
+    } else {
+        DataFrame::Open
+    };
+    consume_recv_windows(s, off as u32);
+    if cur_h2(s).data_left == 0 {
+        end_data(s);
+    }
+    Ok(h2w::FRAME_HEADER_LEN + off)
 }
 
-/// Write the remainder's header of a split DATA frame at the front of
-/// `recv_buf`, once the piece before it has been shifted off.
-unsafe fn split_resume(s: &mut HttpState) {
-    let left = cur_h2(s).split_left;
-    let stream = cur_h2(s).split_stream;
-    let flags = cur_h2(s).split_flags;
-    cur_h2_mut(s).split_armed = 0;
-    let len = cur_recv_len(s) as usize;
-    if len + h2w::FRAME_HEADER_LEN > RECV_BUF_SIZE {
-        // The piece was all that was buffered, so nothing follows it yet;
-        // this cannot happen, and a header that does not fit would be a lie.
-        queue_goaway(s, h2w::ERR_INTERNAL_ERROR);
+/// Read what there is of the DATA frame in hand.
+unsafe fn read_data(s: &mut HttpState, p: *const u8, len: usize) -> usize {
+    let h = cur_h2(s);
+    let (left, pad) = (h.data_left as usize, usize::from(h.data_pad));
+    let n = left.min(len);
+    // The padding may be in hand already, or a part of it.
+    let body = n.min(left.saturating_sub(pad));
+    consume_recv_windows(s, n as u32);
+    if body > 0 {
+        take_data(s, p, body);
+    }
+    let h = cur_h2_mut(s);
+    h.data_left = (left - n) as u32;
+    if h.data_left == 0 {
+        end_data(s);
+    }
+    n
+}
+
+/// Take `n` bytes of the payload of the DATA frame in hand.
+///
+/// A request body is bounded by the route's ceiling whatever the route
+/// does with it. An application stream holds its bytes until the
+/// application has credit for them, a tunnel until a frame is whole, and the
+/// stream's window is refilled only as they leave; every other stream's body is
+/// read and dropped, and its window refilled as it arrives.
+unsafe fn take_data(s: &mut HttpState, p: *const u8, n: usize) {
+    let idx = slot_for_id(s, cur_h2(s).data_stream);
+    if idx < 0 {
         return;
     }
-    let p = cur_recv_buf_mut_ptr(s);
-    let mut i = len;
-    while i > 0 {
-        i -= 1;
-        *p.add(i + h2w::FRAME_HEADER_LEN) = *p.add(i);
+    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+    slot.waits_ms = 0;
+    let tunnel = slot.state == SlotState::WsActive;
+    if !tunnel {
+        slot.body_total += n as u64;
+        if slot.body_total > slot.body_limit & !STATED {
+            if slot.body_limit & STATED != 0 {
+                end_stream(s, idx, h2w::ERR_PROTOCOL_ERROR);
+                return;
+            }
+            s.server.bodies_refused = s.server.bodies_refused.wrapping_add(1);
+            refuse_body(s, idx);
+            return;
+        }
     }
-    *p = (left >> 16) as u8;
-    *p.add(1) = (left >> 8) as u8;
-    *p.add(2) = left as u8;
-    *p.add(3) = h2w::FRAME_DATA;
-    *p.add(4) = flags;
-    let sid = stream & 0x7FFF_FFFF;
-    *p.add(5) = (sid >> 24) as u8;
-    *p.add(6) = (sid >> 16) as u8;
-    *p.add(7) = (sid >> 8) as u8;
-    *p.add(8) = sid as u8;
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = (len + h2w::FRAME_HEADER_LEN) as u16;
+    if (tunnel || slot.app_route != 0) && !append_rx(s, idx as usize, p, n) {
+        // An arena that cannot hold what the window promised. The stream ends
+        // and its siblings carry on.
+        end_stream(s, idx, h2w::ERR_FLOW_CONTROL_ERROR);
     }
 }
 
-/// Process exactly one complete frame from the head of `recv_buf` and shift
-/// the remainder.
-///
-/// Returns 0 normally; -1 if a connection-level error has been queued, so the
-/// caller should drain and close; -2 if the frame was left where it is for a
-/// tunnel that cannot take it yet, in which case nothing is shifted and the
-/// same frame is offered again next tick. Callers that only test for a
-/// negative result stop the loop either way, which is what both cases want.
-unsafe fn process_one_frame(s: &mut HttpState) -> i32 {
-    let len = cur_recv_len(s) as usize;
-    let hdr = match h2w::parse_header(cur_recv_buf_ptr(s), len) {
-        Some(h) => h,
-        None => return 0, // peek_frame_complete already verified completeness
-    };
-    let total = h2w::FRAME_HEADER_LEN + hdr.length as usize;
-    let payload_ptr = cur_recv_buf_ptr(s).add(h2w::FRAME_HEADER_LEN);
-    let stream_id = hdr.stream_id;
+/// The DATA frame in hand has been read to its end.
+unsafe fn end_data(s: &mut HttpState) {
+    let h = cur_h2_mut(s);
+    let last = h.data == DataFrame::Last;
+    h.data = DataFrame::None;
+    let idx = slot_for_id(s, cur_h2(s).data_stream);
+    if !last || idx < 0 {
+        return;
+    }
+    end_request(s, idx);
+}
 
-    let result = match hdr.ftype {
-        h2w::FRAME_SETTINGS => handle_settings(s, &hdr, payload_ptr),
-        h2w::FRAME_PING => handle_ping(s, &hdr, payload_ptr),
-        h2w::FRAME_HEADERS => handle_headers(s, &hdr, payload_ptr),
-        h2w::FRAME_DATA => handle_data(s, &hdr, payload_ptr),
-        h2w::FRAME_WINDOW_UPDATE => handle_window_update(s, &hdr, payload_ptr),
-        h2w::FRAME_PRIORITY => Ok(()), // ignored — no priority enforcement
-        h2w::FRAME_RST_STREAM => {
-            let idx = slot_for_id(s, stream_id);
-            if idx >= 0 {
-                let slot_state = (*cur_h2(s).streams.as_ptr().add(idx as usize)).state;
-                if cur_h2_mut(s).file_owner == idx {
-                    cur_h2_mut(s).file_owner = -1;
-                    // Stream got reset mid-fetch — release the
-                    // server-level file_chan lock so siblings
-                    // aren't permanently blocked.
-                    super::release_file_chan_external(s);
-                }
-                if slot_state == SlotState::WsActive {
-                    end_tunnel(s);
-                } else {
-                    #[cfg(feature = "app")]
-                    if slot_state == SlotState::App {
-                        let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
-                        if st.app.open() && !st.app.finished() {
-                            let id = app_id(s, idx as usize);
-                            super::app::abort(s, id, super::super::exchange::abort::PEER_GONE);
-                        }
-                    }
-                    free_slot(s, idx);
-                }
-                // If no Sending or Fetching slots remain, fall back
-                // to Active so the loop picks up Pending or new
-                // inbound work. A surviving Fetching slot keeps us in
-                // `SendingBody` so `drive_cache_fetch` keeps ticking.
-                if !any_sending_slot(s) && fetching_slot(s) < 0 {
-                    cur_h2_mut(s).sub = Sub::Active;
-                    cur_h2_mut(s).emit_cursor = -1;
-                }
-            }
-            Ok(())
-        }
-        h2w::FRAME_GOAWAY => {
-            // Peer is closing; drain remaining frames then close.
-            cur_h2_mut(s).sub = Sub::Closing;
-            Ok(())
-        }
-        h2w::FRAME_PUSH_PROMISE => Err(h2w::ERR_PROTOCOL_ERROR),
-        h2w::FRAME_CONTINUATION => Err(h2w::ERR_PROTOCOL_ERROR), // we cap headers at one frame
-        _ => Ok(()), // unknown frame types are ignored per §5.5
-    };
+/// The client has said all it has to on stream `idx`.
+unsafe fn end_request(s: &mut HttpState, idx: i8) {
+    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
+    if slot.body_limit & STATED != 0 && slot.body_limit != slot.body_total | STATED {
+        end_stream(s, idx, h2w::ERR_PROTOCOL_ERROR);
+        return;
+    }
+    slot.end_stream_in = 1;
+    slot.waits_ms = 0;
+    if slot.state == SlotState::Open {
+        slot.state = SlotState::Pending;
+    }
+    try_dispatch_pending(s);
+}
 
-    // A deferred tunnel frame stays at the head of `recv_buf`, unshifted,
-    // and the active loop yields until the seam takes frames again.
-    if cur_h2(s).ws_defer != 0 {
-        cur_h2_mut(s).ws_defer = 0;
-        return -2;
+/// End stream `idx` for the reason `code`, and whatever it was: an exchange, a
+/// tunnel, a request that has not been answered.
+unsafe fn end_stream(s: &mut HttpState, idx: i8, code: u32) {
+    let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+    if st.state == SlotState::WsActive {
+        queue_rst(s, st.id, code);
+        end_tunnel(s);
+    } else {
+        reset_app_stream(s, idx, code);
     }
+}
 
-    // Shift consumed bytes off the front of recv_buf.
-    let leftover = len - total;
-    if leftover > 0 {
-        let p = cur_recv_buf_mut_ptr(s);
-        let mut i = 0;
-        while i < leftover {
-            *p.add(i) = *p.add(total + i);
-            i += 1;
-        }
+unsafe fn handle_rst(s: &mut HttpState, hdr: &h2w::Header) -> Result<(), u32> {
+    if hdr.stream_id == 0 {
+        return Err(h2w::ERR_PROTOCOL_ERROR);
     }
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = leftover as u16;
+    if hdr.length != 4 {
+        return Err(h2w::ERR_FRAME_SIZE_ERROR);
     }
-    if cur_h2(s).split_armed != 0 && result.is_ok() {
-        split_resume(s);
+    let idx = slot_for_id(s, hdr.stream_id);
+    if idx < 0 {
+        return Ok(());
     }
-
-    if let Err(code) = result {
-        queue_goaway(s, code);
-        return -1;
+    let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+    if st.state == SlotState::WsActive {
+        end_tunnel(s);
+        return Ok(());
     }
-    0
+    #[cfg(feature = "app")]
+    if st.state == SlotState::App && st.app.open() && !st.app.finished() {
+        let id = app_id(s, idx as usize);
+        super::app::abort(s, id, super::super::exchange::abort::PEER_GONE);
+    }
+    free_slot(s, idx);
+    Ok(())
 }
 
 // ── Per-frame handlers ────────────────────────────────────────────────────
@@ -1362,7 +1477,10 @@ unsafe fn handle_settings(
         if hdr.length != 0 {
             return Err(h2w::ERR_FRAME_SIZE_ERROR);
         }
+        // From here on the client keeps no header table: ours says 0.
         cur_h2_mut(s).settings_acked = 1;
+        let h2: *mut H2State = cur_h2_mut(s);
+        drop_first_table(s, h2);
         return Ok(());
     }
     if !hdr.length.is_multiple_of(6) {
@@ -1441,12 +1559,19 @@ unsafe fn handle_window_update(
         return Err(h2w::ERR_PROTOCOL_ERROR);
     }
     if hdr.stream_id == 0 {
-        cur_h2_mut(s).send_window = cur_h2(s).send_window.saturating_add(delta as i32);
+        // A window past 2^31-1 is the client's mistake (RFC 9113 §6.9.1).
+        let Some(w) = cur_h2(s).send_window.checked_add(delta as i32) else {
+            return Err(h2w::ERR_FLOW_CONTROL_ERROR);
+        };
+        cur_h2_mut(s).send_window = w;
     } else {
         let idx = slot_for_id(s, hdr.stream_id);
         if idx >= 0 {
             let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
-            slot.send_window = slot.send_window.saturating_add(delta as i32);
+            match slot.send_window.checked_add(delta as i32) {
+                Some(w) => slot.send_window = w,
+                None => end_stream(s, idx, h2w::ERR_FLOW_CONTROL_ERROR),
+            }
         }
         // Unknown stream — silently drop; peer might be referring to a
         // stream we already closed.
@@ -1484,39 +1609,32 @@ unsafe fn handle_headers(
         // CONTINUATION frames not yet supported.
         return Err(h2w::ERR_PROTOCOL_ERROR);
     }
-    // §5.1.1: stream ids must monotonically increase.
-    if hdr.stream_id <= cur_h2(s).last_stream_id {
-        return Err(h2w::ERR_PROTOCOL_ERROR);
-    }
-
-    let slot_idx = alloc_slot(s, hdr.stream_id);
-    if slot_idx < 0 {
-        // Stream table full — refuse this stream, leave existing ones alone.
-        // Counted: a client outrunning `MAX_STREAMS` is a normal floor rather
-        // than a fault, but it is indistinguishable from a stuck stream table
-        // unless the refusals are visible.
-        s.server.h2_streams_refused = s.server.h2_streams_refused.wrapping_add(1);
-        let n = h2w::write_rst_stream(
-            cur_send_buf_mut_ptr(s),
-            hdr.stream_id,
-            h2w::ERR_REFUSED_STREAM,
-        );
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_len = n as u16;
-        }
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_offset = 0;
-        }
-        return Ok(());
-    }
-
-    let (block_off, block_len) =
-        super::super::wire::h2::headers_block_extent(payload, hdr.length, hdr.flags)
-            .map_err(|_| h2w::ERR_PROTOCOL_ERROR)?;
+    let end_stream = (hdr.flags & h2w::FLAG_END_STREAM) != 0;
+    let (block_off, block_len) = h2w::headers_block_extent(payload, hdr.length, hdr.flags)
+        .map_err(|_| h2w::ERR_PROTOCOL_ERROR)?;
     let block_ptr = payload.add(block_off);
 
-    cur_h2_mut(s).last_stream_id = hdr.stream_id;
-    let end_stream = (hdr.flags & h2w::FLAG_END_STREAM) != 0;
+    // §5.1.1: stream ids must monotonically increase. One that has been is a
+    // request's trailers, which end it, and which may come for a stream this
+    // server has answered and is done with.
+    if hdr.stream_id <= cur_h2(s).last_stream_id {
+        if !end_stream {
+            return Err(h2w::ERR_PROTOCOL_ERROR);
+        }
+        return read_trailers(s, hdr.stream_id, block_ptr, block_len);
+    }
+
+    // -1: the stream table is full, or the client was told to go away before
+    // this one came. The stream is refused, but not before its headers are
+    // read: what they put in the table counts for the requests after it.
+    let slot_idx = if cur_h2(s).told_leaving != 0 {
+        -1
+    } else {
+        alloc_slot(s, hdr.stream_id)
+    };
+    if slot_idx >= 0 {
+        cur_h2_mut(s).last_stream_id = hdr.stream_id;
+    }
 
     // Decode into stack-local scratch; raw-pointer scratch avoids the
     // closure-borrow miscompile under -O on PIC aarch64.
@@ -1539,13 +1657,17 @@ unsafe fn handle_headers(
     // borrowing `s` in the closure — the same reason the scratch above is raw
     // pointers, per the closure-borrow miscompile noted there.
     #[cfg(feature = "app")]
-    let scratch = super::heap_alloc(&*s.syscalls, H2_SCRATCH as u32);
+    let scratch = if slot_idx < 0 {
+        core::ptr::null_mut()
+    } else {
+        super::heap_alloc(&*s.syscalls, H2_SCRATCH as u32)
+    };
     #[cfg(not(feature = "app"))]
     let scratch: *mut u8 = core::ptr::null_mut();
-    let mut hdr_used: u32 = 0;
+    let mut lines = FieldLines::default();
     let mut over: u8 = 0;
     let hb_ptr = scratch;
-    let hu_ptr = &mut hdr_used as *mut u32;
+    let ln_ptr = &mut lines as *mut FieldLines;
     let ov_ptr = &mut over as *mut u8;
 
     // The authority, kept as the first of `:authority` / `host` to arrive so
@@ -1565,15 +1687,32 @@ unsafe fn handle_headers(
     // 0 none, 1 `:authority`, 2 `host`.
     let mut auth_kind: u8 = 0;
     let mut host_refused: u8 = 0;
+    let mut malformed: u8 = 0;
+    // The pseudo-headers there have been, a bit each, and `REGULAR`.
+    let mut seen: u8 = 0;
     let mut scheme_port: u16 = 80;
+    // What `content-length` says; [`UNSTATED`] when there is none.
+    let mut stated = UNSTATED;
     let ab_ptr = auth_buf.as_mut_ptr();
     let al_ptr = &mut auth_len as *mut u16;
     let ak_ptr = &mut auth_kind as *mut u8;
     let hr_ptr = &mut host_refused as *mut u8;
+    let mf_ptr = &mut malformed as *mut u8;
+    let sn_ptr = &mut seen as *mut u8;
     let sp_ptr = &mut scheme_port as *mut u16;
+    let cl_ptr = &mut stated as *mut u64;
 
-    let dec = super::super::wire::hpack::decode_block(block_ptr, block_len, |name, value| {
-        if bytes_eq(name, b":method") {
+    let table = &mut cur_h2_mut(s).first_table;
+    let dec = hpack::decode_block_with(block_ptr, block_len, table, |name, value| {
+        let kind = pseudo_header(name);
+        // Each once, none but those there are, and all before the fields: a
+        // second one would be another request to whoever reads the first
+        // (RFC 9113 §8.3).
+        let misplaced = kind != REGULAR && (kind == 0 || *sn_ptr & (kind | REGULAR) != 0);
+        *sn_ptr |= kind;
+        if misplaced || !is_stream_field(name, value) {
+            *mf_ptr = 1;
+        } else if bytes_eq(name, b":method") {
             // The shared vocabulary, not a local bucketing by body-bearing-ness:
             // an application module has to tell a create from a delete, and h1
             // resolves the same token against the same table.
@@ -1600,10 +1739,17 @@ unsafe fn handle_headers(
             if bytes_eq(value, b"https") {
                 *sp_ptr = 443;
             }
-        } else if bytes_eq(name, b":authority") || (!name.is_empty() && name[0] != b':') {
+        } else if bytes_eq(name, b":authority") || name.first() != Some(&b':') {
             // An ordinary field, or the authority as the `host` line h1 would
             // have carried. Other pseudo-headers are the request line in h2's
             // encoding, not fields.
+            if bytes_eq(name, b"content-length") {
+                let n = content_length(value).unwrap_or(UNSTATED);
+                if n == UNSTATED || (*cl_ptr != UNSTATED && *cl_ptr != n) {
+                    *mf_ptr = 1;
+                }
+                *cl_ptr = n;
+            }
             let is_authority = name[0] == b':';
             if is_authority || bytes_eq(name, b"host") {
                 let kind: u8 = if is_authority { 1 } else { 2 };
@@ -1636,42 +1782,46 @@ unsafe fn handle_headers(
                 return;
             }
             let name: &[u8] = if is_authority { b"host" } else { name };
-            let need = name.len() + 2 + value.len() + 2;
-            let used = *hu_ptr as usize;
             #[cfg(feature = "app")]
             let cap = super::app::MAX_FWD_HEADERS;
             #[cfg(not(feature = "app"))]
             let cap = 0usize;
-            if used + need > cap {
+            let held = core::slice::from_raw_parts_mut(hb_ptr.add(H2_HDR_AT_OR_ZERO), cap);
+            if !append_field(held, &mut *ln_ptr, name, value) {
                 *ov_ptr = 1;
-                return;
             }
-            let base = hb_ptr.add(H2_HDR_AT_OR_ZERO);
-            let mut o = used;
-            core::ptr::copy_nonoverlapping(name.as_ptr(), base.add(o), name.len());
-            o += name.len();
-            *base.add(o) = b':';
-            *base.add(o + 1) = b' ';
-            o += 2;
-            core::ptr::copy_nonoverlapping(value.as_ptr(), base.add(o), value.len());
-            o += value.len();
-            *base.add(o) = b'\r';
-            *base.add(o + 1) = b'\n';
-            o += 2;
-            *hu_ptr = o as u32;
         }
     });
-    if dec.is_err() {
+    if slot_idx < 0 || dec.is_err() {
         if !scratch.is_null() {
             super::heap_free(&*s.syscalls, scratch);
         }
         free_slot(s, slot_idx);
-        return Err(h2w::ERR_COMPRESSION_ERROR);
+        // An entry of a table that is not kept here: nothing else is wrong with
+        // the block until the client has our SETTINGS, which say so.
+        let unknown = dec == Err(hpack::Unreadable::Dynamic) && cur_h2(s).settings_acked == 0;
+        if dec.is_err() && !unknown {
+            return Err(h2w::ERR_COMPRESSION_ERROR);
+        }
+        // REFUSED_STREAM says that nothing was done with the request, so it may
+        // be sent again. Counted: a client outrunning `MAX_STREAMS` is a normal
+        // floor rather than a fault, but it is indistinguishable from a stuck
+        // stream table unless the refusals are visible.
+        s.server.h2_streams_refused = s.server.h2_streams_refused.wrapping_add(1);
+        queue_rst(s, hdr.stream_id, h2w::ERR_REFUSED_STREAM);
+        return Ok(());
+    }
+
+    // A field too long to decode is not there: no less than one that does not
+    // fit, this makes the request another one than was sent.
+    let left_out = dec != Ok(0);
+    if left_out {
+        over = 1;
     }
 
     let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(slot_idx as usize);
     slot.hdr_buf = scratch;
-    slot.hdr_len = hdr_used;
+    slot.hdr_len = lines.len as u32;
     slot.target_len = path_len;
     slot.hdr_over = over;
     slot.method_kind = method_kind;
@@ -1683,22 +1833,22 @@ unsafe fn handle_headers(
         ci += 1;
     }
 
+    if left_out && path_len == 0 {
+        refuse_stream(s, slot_idx, b"431", b"Request Header Fields Too Large\n");
+        return Ok(());
+    }
     if host_refused != 0 {
         s.server.requests_host_refused = s.server.requests_host_refused.wrapping_add(1);
     }
-    if method_kind == 0 || path_len == 0 || host_refused != 0 {
-        let n = h2w::write_rst_stream(
-            cur_send_buf_mut_ptr(s),
-            hdr.stream_id,
-            h2w::ERR_PROTOCOL_ERROR,
-        );
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_len = n as u16;
-        }
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_offset = 0;
-        }
-        free_slot(s, slot_idx);
+    // A body that is said to come, and does not.
+    if end_stream && stated != UNSTATED && stated != 0 {
+        malformed = 1;
+    }
+    // A CONNECT to somewhere else names no path (RFC 9113 §8.5).
+    let elsewhere = method_kind == method::CONNECT && protocol_ws == 0;
+    let unsaid = seen & pseudo_header(b":method") == 0 || (path_len == 0 && !elsewhere);
+    if unsaid || host_refused != 0 || malformed != 0 {
+        reset_stream(s, slot_idx, h2w::ERR_PROTOCOL_ERROR);
         return Ok(());
     }
 
@@ -1706,22 +1856,12 @@ unsafe fn handle_headers(
     // END_STREAM and we cap WS at one stream per connection.
     if method_kind == method::CONNECT && protocol_ws == 1 {
         if end_stream || cur_h2(s).ws_active != 0 {
-            let n = h2w::write_rst_stream(
-                cur_send_buf_mut_ptr(s),
-                hdr.stream_id,
-                if end_stream {
-                    h2w::ERR_PROTOCOL_ERROR
-                } else {
-                    h2w::ERR_REFUSED_STREAM
-                },
-            );
-            if let Some(cur) = cur_slot_mut(s) {
-                cur.send_len = n as u16;
-            }
-            if let Some(cur) = cur_slot_mut(s) {
-                cur.send_offset = 0;
-            }
-            free_slot(s, slot_idx);
+            let code = if end_stream {
+                h2w::ERR_PROTOCOL_ERROR
+            } else {
+                h2w::ERR_REFUSED_STREAM
+            };
+            reset_stream(s, slot_idx, code);
             return Ok(());
         }
         accept_ws_upgrade(s, slot_idx);
@@ -1729,17 +1869,9 @@ unsafe fn handle_headers(
     }
 
     if !method::method_is_dispatchable(method_kind) {
-        // CONNECT without `:protocol = websocket` not supported; anything
-        // outside the recognised vocabulary is well-formed but unimplemented,
-        // which is 501 on both generations now.
-        emit_response(
-            s,
-            hdr.stream_id,
-            b"501",
-            b"text/plain",
-            b"method unsupported on h2\n",
-        );
-        free_slot(s, slot_idx);
+        // CONNECT for anything but a WebSocket, or a method nobody here knows:
+        // the request is well formed, and nothing serves it.
+        refuse_stream(s, slot_idx, b"501", b"Not Implemented\n");
         return Ok(());
     }
 
@@ -1755,8 +1887,18 @@ unsafe fn handle_headers(
     #[cfg(not(feature = "app"))]
     let app_route = false;
     let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(slot_idx as usize);
-    slot.body_limit = limit;
+    slot.body_limit = if stated == UNSTATED {
+        limit
+    } else {
+        stated | STATED
+    };
     slot.app_route = app_route as u8;
+    if stated != UNSTATED && stated > limit {
+        // As over HTTP/1.1, before a byte of it is read.
+        s.server.bodies_refused = s.server.bodies_refused.wrapping_add(1);
+        refuse_body(s, slot_idx);
+        return Ok(());
+    }
     if end_stream || app_route {
         // Mark Pending. The active loop will pick this slot up once any
         // in-flight emitter finishes.
@@ -1764,6 +1906,61 @@ unsafe fn handle_headers(
         try_dispatch_pending(s);
     }
     // Else slot stays Open until DATA frame with END_STREAM arrives.
+    Ok(())
+}
+
+/// Set in a stream's `body_limit` that is the length its request gives. A body
+/// of another length is not the one it speaks of, and whoever goes by what it
+/// says would take the rest for something else (RFC 9113 §8.1.1).
+const STATED: u64 = 1 << 63;
+
+/// The length of a request that gives none.
+const UNSTATED: u64 = u64::MAX;
+
+/// [`pseudo_header`]'s answer for a field that is none.
+const REGULAR: u8 = 0x80;
+
+/// The bit that stands for the request pseudo-header `name`; 0 for one there is
+/// not.
+fn pseudo_header(name: &[u8]) -> u8 {
+    match name {
+        b":method" => 1,
+        b":scheme" => 2,
+        b":path" => 4,
+        b":authority" => 8,
+        b":protocol" => 16,
+        [b':', ..] => 0,
+        _ => REGULAR,
+    }
+}
+
+/// Read the trailers of the request on `stream`, which end it. Nothing is made
+/// of what they say, but they count for the header table.
+#[inline(never)]
+unsafe fn read_trailers(
+    s: &mut HttpState,
+    stream: u32,
+    block: *const u8,
+    len: usize,
+) -> Result<(), u32> {
+    let mut malformed = false;
+    let table = &mut cur_h2_mut(s).first_table;
+    let dec = hpack::decode_block_with(block, len, table, |name, value| {
+        malformed |= pseudo_header(name) != REGULAR || !is_stream_field(name, value);
+    });
+    let unknown = dec == Err(hpack::Unreadable::Dynamic) && cur_h2(s).settings_acked == 0;
+    if dec.is_err() && !unknown {
+        return Err(h2w::ERR_COMPRESSION_ERROR);
+    }
+    let idx = slot_for_id(s, stream);
+    if idx < 0 {
+        return Ok(());
+    }
+    if malformed || (*cur_h2(s).streams.as_ptr().add(idx as usize)).end_stream_in != 0 {
+        end_stream(s, idx, h2w::ERR_PROTOCOL_ERROR);
+        return Ok(());
+    }
+    end_request(s, idx);
     Ok(())
 }
 
@@ -1778,122 +1975,22 @@ unsafe fn stream_route(s: &HttpState, idx: i8) -> i8 {
     }
 }
 
-unsafe fn handle_data(s: &mut HttpState, hdr: &h2w::Header, payload: *const u8) -> Result<(), u32> {
-    if hdr.stream_id == 0 {
-        return Err(h2w::ERR_PROTOCOL_ERROR);
+/// `n` bytes of the DATA frame in hand have been read: they are taken from the
+/// connection's window and from its stream's, whether they are kept or not. One
+/// that is low is refilled by the active loop the next time `send_buf` is free.
+unsafe fn consume_recv_windows(s: &mut HttpState, n: u32) {
+    let idx = slot_for_id(s, cur_h2(s).data_stream);
+    let h = cur_h2_mut(s);
+    h.recv_window = h.recv_window.saturating_sub(n as i32);
+    if h.recv_window <= RECV_WINDOW_THRESHOLD {
+        h.window_update_pending = 1;
     }
-
-    let idx = slot_for_id(s, hdr.stream_id);
-    // A tunnel frame the fan-out cannot take yet is deferred BEFORE the
-    // windows are charged, because it will be offered again.
-    if idx >= 0 && (*cur_h2(s).streams.as_ptr().add(idx as usize)).state == SlotState::WsActive {
-        let cur = cur_h2(s).ws_buf_len as usize;
-        if cur + hdr.length as usize > WS_BUF_SIZE && super::cur_ws_fan_out(s) != 0 && cur > 0 {
-            cur_h2_mut(s).ws_defer = 1;
-            return Ok(());
-        }
-    }
-    // Account for the bytes against connection-level + stream-level
-    // recv windows. The window doesn't care whether we kept the
-    // payload or discarded it.
-    consume_recv_window(s, hdr.length);
     if idx >= 0 {
-        consume_slot_recv_window(s, idx, hdr.length);
-    }
-    // DATA for a stream this server already closed or reset is still in
-    // flight from the peer: ignored, its bytes already counted against the
-    // connection window (RFC 9113 §5.1). Only a stream never opened is the
-    // peer's error.
-    if idx < 0 && hdr.stream_id <= cur_h2(s).last_stream_id {
-        return Ok(());
-    }
-    if idx < 0 {
-        let n = h2w::write_rst_stream(
-            cur_send_buf_mut_ptr(s),
-            hdr.stream_id,
-            h2w::ERR_STREAM_CLOSED,
-        );
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_len = n as u16;
+        let slot = &mut *h.streams.as_mut_ptr().add(idx as usize);
+        slot.recv_window = slot.recv_window.saturating_sub(n as i32);
+        if slot.recv_window <= STREAM_RECV_THRESHOLD {
+            slot.window_update_pending = 1;
         }
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_offset = 0;
-        }
-        return Ok(());
-    }
-
-    let slot_state = (*cur_h2(s).streams.as_ptr().add(idx as usize)).state;
-    if slot_state == SlotState::WsActive {
-        ws_handle_data(s, hdr, payload);
-        return Ok(());
-    }
-
-    // A request body is bounded by the route's ceiling whatever the route
-    // does with it. An application stream holds its bytes until the
-    // application has credit for them, and the stream's window is refilled
-    // only as they leave; every other stream's body is read and dropped, and
-    // its window refilled as it arrives.
-    //
-    // Padding is excluded: `data_payload_extent` resolves the pad length, and
-    // padding is transport filler that is not part of the body.
-    let end_stream = (hdr.flags & h2w::FLAG_END_STREAM) != 0;
-    if hdr.length > 0 {
-        match h2w::data_payload_extent(payload, hdr.length, hdr.flags) {
-            Ok((off, len)) if len > 0 => {
-                let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
-                slot.body_total += len as u64;
-                if slot.body_total > slot.body_limit {
-                    s.server.bodies_refused = s.server.bodies_refused.wrapping_add(1);
-                    refuse_body(s, idx);
-                    return Ok(());
-                }
-                if slot.app_route != 0
-                    && !append_rx(s, idx as usize, payload.add(off), len as usize)
-                {
-                    // Past the window the peer was given: a flow-control
-                    // error on this stream, or an arena that cannot hold
-                    // what the window promised. Either way the stream ends
-                    // and its siblings carry on.
-                    reset_app_stream(s, idx, h2w::ERR_FLOW_CONTROL_ERROR);
-                    return Ok(());
-                }
-            }
-            Ok(_) => {}
-            Err(_) => return Err(h2w::ERR_PROTOCOL_ERROR),
-        }
-    }
-    if end_stream {
-        let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
-        slot.end_stream_in = 1;
-        if slot.state == SlotState::Open {
-            slot.state = SlotState::Pending;
-        }
-        try_dispatch_pending(s);
-    }
-    Ok(())
-}
-
-/// Decrement connection-level `recv_window` by `n` bytes. If it
-/// crosses the refill threshold, mark `H2State.window_update_pending`
-/// so the active loop emits a connection-level WINDOW_UPDATE the next
-/// time `send_buf` is free.
-unsafe fn consume_recv_window(s: &mut HttpState, n: u32) {
-    cur_h2_mut(s).recv_window = cur_h2(s).recv_window.saturating_sub(n as i32);
-    if cur_h2(s).recv_window <= RECV_WINDOW_THRESHOLD {
-        cur_h2_mut(s).window_update_pending = 1;
-    }
-}
-
-/// Decrement a stream's `recv_window` by `n` bytes. Sets the slot's
-/// own `window_update_pending` flag when it crosses the threshold.
-unsafe fn consume_slot_recv_window(s: &mut HttpState, slot_idx: i8, n: u32) {
-    if slot_idx < 0 {
-        return;
-    }
-    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(slot_idx as usize);
-    slot.recv_window = slot.recv_window.saturating_sub(n as i32);
-    if slot.recv_window <= STREAM_RECV_THRESHOLD {
-        slot.window_update_pending = 1;
     }
 }
 
@@ -1918,9 +2015,9 @@ unsafe fn any_stream_window_pending(s: &HttpState) -> bool {
 /// pending one. Each call emits at most one frame; subsequent ticks
 /// drain the rest until the queue is empty.
 unsafe fn queue_window_update(s: &mut HttpState) {
-    // Bytes held for an application are inside the window the peer was
-    // given and have not been consumed, so they are not refilled yet:
-    // `pump_app_streams` re-arms the refill as they leave.
+    // Bytes held are inside the window the peer was given and have not been
+    // consumed, so they are not refilled yet: `rearm_refills` does it as they
+    // leave.
     if cur_h2(s).window_update_pending != 0 {
         let held = rx_held(s);
         let delta = RECV_WINDOW_INITIAL - cur_h2(s).recv_window - held;
@@ -2001,8 +2098,7 @@ unsafe fn accept_ws_upgrade(s: &mut HttpState, slot_idx: i8) {
 
     let matched = super::match_route(s);
     if matched < 0 {
-        emit_response(s, stream_id, b"404", b"text/plain", b"Not Found\n");
-        free_slot(s, slot_idx);
+        refuse_stream(s, slot_idx, b"404", b"Not Found\n");
         return;
     }
     let route = &*s.server.routes.as_ptr().add(matched as usize);
@@ -2020,8 +2116,7 @@ unsafe fn accept_ws_upgrade(s: &mut HttpState, slot_idx: i8) {
         } else {
             (b"404", b"Not a WebSocket route\n")
         };
-        emit_response(s, stream_id, status, b"text/plain", body);
-        free_slot(s, slot_idx);
+        refuse_stream(s, slot_idx, status, body);
         return;
     }
     if let Some(cur) = super::cur_slot_mut(s) {
@@ -2051,7 +2146,6 @@ unsafe fn accept_ws_upgrade(s: &mut HttpState, slot_idx: i8) {
     }
 
     cur_h2_mut(s).ws_active = 1;
-    cur_h2_mut(s).ws_defer = 0;
     cur_h2_mut(s).ws_stream_id = stream_id;
     (*cur_h2_mut(s).streams.as_mut_ptr().add(slot_idx as usize)).state = SlotState::WsActive;
     log(s, b"[http] websocket upgraded (h2)");
@@ -2060,132 +2154,135 @@ unsafe fn accept_ws_upgrade(s: &mut HttpState, slot_idx: i8) {
     }
 }
 
-unsafe fn ws_handle_data(s: &mut HttpState, hdr: &h2w::Header, payload: *const u8) {
-    let plen = hdr.length as usize;
-    let cur = cur_h2(s).ws_buf_len as usize;
-    // A frame that would overflow an accumulator holding something is
-    // deferred by `handle_data` before it reaches here, so what is left is
-    // the frame that cannot fit an empty accumulator: too big to ever
-    // deliver, whoever is on the far side.
-    if cur + plen > WS_BUF_SIZE {
-        queue_ws_close(s, ws::CLOSE_MESSAGE_TOO_BIG);
-        return;
-    }
-    if plen > 0 {
-        core::ptr::copy_nonoverlapping(payload, cur_h2_mut(s).ws_buf.as_mut_ptr().add(cur), plen);
-        cur_h2_mut(s).ws_buf_len = (cur + plen) as u16;
-    }
-    ws_drain_buf(s);
-}
-
-/// Pop as many complete RFC 6455 frames as possible from `ws_buf`: echoed
-/// here on a plain tunnel, handed across the seam on a fan-out one.
+/// Take as many whole RFC 6455 frames as possible from what the tunnel holds:
+/// echoed here on a plain tunnel, handed across the seam on a fan-out one.
 ///
-/// Stops when the buffer holds only an incomplete frame, when the seam
-/// refuses one (the session is held, and the frame is put back masked), or —
-/// on a plain tunnel only — when `send_buf` is busy with a queued echo. A
-/// fan-out tunnel does not touch `send_buf`, so it keeps going.
-pub(crate) unsafe fn ws_drain_buf(s: &mut HttpState) {
+/// True when a whole frame has to wait: the seam refused it (the session is
+/// held, and the frame is put back masked), or it has an answer, and `send_buf`
+/// or the client's window has no room for it.
+unsafe fn read_tunnel(s: &mut HttpState) -> bool {
+    let idx = slot_for_id(s, cur_h2(s).ws_stream_id);
+    if idx < 0 {
+        return false;
+    }
     let fan_out = super::cur_ws_fan_out(s) != 0;
-    while cur_h2(s).ws_active != 0 && (cur_send_len(s) == 0 || fan_out) && cur_h2(s).ws_buf_len > 0
-    {
-        let buflen = cur_h2(s).ws_buf_len as usize;
-        let frame = match ws::parse_frame(cur_h2(s).ws_buf.as_ptr(), buflen) {
+    let mut at = 0;
+    let waits = loop {
+        let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+        let held = st.rx_len as usize - at;
+        if held == 0 {
+            break false;
+        }
+        let p = st.rx_buf.add(at);
+        let frame = match ws::parse_frame(p, held) {
             Ok(Some(f)) => f,
-            Ok(None) => return,
+            Ok(None) => break false,
             Err(()) => {
                 queue_ws_close(s, ws::CLOSE_PROTOCOL_ERROR);
-                return;
+                return false;
             }
         };
-        let total = frame.header_len as usize + frame.payload_len as usize;
-        if total > buflen {
-            return; // need more bytes
-        }
+        // RFC 6455 §5.3 / RFC 8441 §5.1: client-to-server frames are masked.
         if !frame.masked {
-            // RFC 6455 §5.3 / RFC 8441 §5.1 — client→server frames
-            // must be masked.
             queue_ws_close(s, ws::CLOSE_PROTOCOL_ERROR);
-            return;
+            return false;
         }
-
-        let pl_ptr = cur_h2_mut(s)
-            .ws_buf
-            .as_mut_ptr()
-            .add(frame.header_len as usize);
-        ws::unmask(pl_ptr, frame.payload_len, &frame.mask_key);
-
-        let mut consume_only = false;
+        // Longer than the client has window for, it could never be whole here.
+        if frame.total() > STREAM_RECV_WINDOW as usize {
+            queue_ws_close(s, ws::CLOSE_MESSAGE_TOO_BIG);
+            return false;
+        }
+        if frame.total() > held {
+            break false;
+        }
+        let payload = p.add(usize::from(frame.header_len));
+        let len = frame.payload_len as usize;
+        let data = matches!(
+            frame.opcode,
+            ws::OP_TEXT | ws::OP_BINARY | ws::OP_CONTINUATION
+        );
+        let answered = frame.opcode != ws::OP_PONG && !(data && fan_out);
+        if answered && !tunnel_can_send(s) {
+            break true;
+        }
+        ws::unmask(payload, frame.payload_len, &frame.mask_key);
         match frame.opcode {
             ws::OP_CLOSE => {
-                if cur_send_len(s) != 0 {
-                    // The echo needs send_buf; try again once it drains.
-                    ws::unmask(pl_ptr, frame.payload_len, &frame.mask_key);
-                    return;
-                }
-                queue_ws_frame(s, ws::OP_CLOSE, pl_ptr, frame.payload_len as usize, true);
+                queue_ws_frame(s, ws::OP_CLOSE, true, payload, len, true);
                 end_tunnel(s);
-                return;
+                return false;
             }
-            ws::OP_PING => {
-                if cur_send_len(s) != 0 {
-                    ws::unmask(pl_ptr, frame.payload_len, &frame.mask_key);
-                    return;
-                }
-                queue_ws_frame(s, ws::OP_PONG, pl_ptr, frame.payload_len as usize, false);
-            }
-            ws::OP_PONG => consume_only = true, // drop silently
-            ws::OP_TEXT | ws::OP_BINARY | ws::OP_CONTINUATION => {
-                if fan_out {
-                    // Across the seam, exactly as an h1 upgrade's frames go.
-                    // A refusal — the session is held, or `ws_out` is full —
-                    // leaves the frame here to be offered again; the mask
-                    // goes back on because the retry unmasks it again.
-                    if !super::ws::ws_emit_fanout_frame(
-                        s,
-                        frame.opcode,
-                        u8::from(frame.fin),
-                        pl_ptr,
-                        frame.payload_len as usize,
-                    ) {
-                        ws::unmask(pl_ptr, frame.payload_len, &frame.mask_key);
-                        return;
-                    }
-                    consume_only = true;
-                } else {
-                    queue_ws_frame(s, frame.opcode, pl_ptr, frame.payload_len as usize, false);
+            ws::OP_PING => queue_ws_frame(s, ws::OP_PONG, true, payload, len, false),
+            ws::OP_PONG => {}
+            // Across the seam, exactly as an h1 upgrade's frames go. A refused
+            // one stays here to be offered again; the mask goes back on because
+            // the retry unmasks it again.
+            _ if fan_out => {
+                if !super::ws::ws_emit_fanout_frame(
+                    s,
+                    frame.opcode,
+                    u8::from(frame.fin),
+                    payload,
+                    len,
+                ) {
+                    ws::unmask(payload, frame.payload_len, &frame.mask_key);
+                    break true;
                 }
             }
             _ => {
-                queue_ws_close(s, ws::CLOSE_PROTOCOL_ERROR);
-                return;
+                if !super::ws::ws_queue_envelope_on_active(s, frame.opcode, frame.fin, payload, len)
+                {
+                    ws::unmask(payload, frame.payload_len, &frame.mask_key);
+                    break true;
+                }
             }
         }
+        at += frame.total();
+    };
+    if at > 0 {
+        rx_taken(s, idx as usize, at);
+        super::mark_progress(s);
+    }
+    waits
+}
 
-        // Shift the consumed frame off the front of ws_buf.
-        let leftover = buflen - total;
-        if leftover > 0 {
-            let p = cur_h2_mut(s).ws_buf.as_mut_ptr();
-            let mut i = 0;
-            while i < leftover {
-                *p.add(i) = *p.add(total + i);
-                i += 1;
-            }
+/// The payload one RFC 6455 frame on the tunnel may have by the client's
+/// windows. When that is none, the tunnel waits for the client from here on.
+pub(crate) unsafe fn tunnel_room(s: &mut HttpState) -> usize {
+    let idx = slot_for_id(s, cur_h2(s).ws_stream_id);
+    if idx < 0 {
+        return 0;
+    }
+    let room =
+        stream_window(cur_h2(s), idx as usize).saturating_sub(super::ws::WS_FRAG_HDR_RESERVE);
+    if room == 0 {
+        wait_for_window(s, idx);
+    }
+    room
+}
+
+/// Whether the tunnel can send a control frame, or begin a message.
+unsafe fn tunnel_can_send(s: &mut HttpState) -> bool {
+    const CONTROL_MAX: usize = 125;
+    cur_send_len(s) == 0 && cur_slot(s).is_some_and(|c| c.ws_frag_buf.is_null()) && {
+        let room = tunnel_room(s);
+        if room != 0 && room < CONTROL_MAX {
+            let idx = slot_for_id(s, cur_h2(s).ws_stream_id);
+            wait_for_window(s, idx);
         }
-        cur_h2_mut(s).ws_buf_len = leftover as u16;
-        if !consume_only {
-            // We queued an echo; send_buf is busy. Bail and let the
-            // next tick drain the wire and resume.
-            return;
-        }
+        room >= CONTROL_MAX
     }
 }
 
-/// Wrap a single RFC 6455 frame in an h2 DATA frame on the WS stream.
-/// `end_stream` set on a CLOSE echo terminates the WS stream.
-unsafe fn queue_ws_frame(
+/// Fill the empty `send_buf` with one RFC 6455 frame, in a DATA frame on the
+/// tunnel's stream. `end_stream`, set on a CLOSE, ends that stream.
+///
+/// The caller has seen to it that the client's windows have room for it
+/// ([`tunnel_room`]).
+pub(crate) unsafe fn queue_ws_frame(
     s: &mut HttpState,
     opcode: u8,
+    fin: bool,
     payload: *const u8,
     payload_len: usize,
     end_stream: bool,
@@ -2194,34 +2291,39 @@ unsafe fn queue_ws_frame(
     let buf = cur_send_buf_mut_ptr(s);
     let dst = buf.add(h2w::FRAME_HEADER_LEN);
     let dst_cap = SEND_BUF_SIZE - h2w::FRAME_HEADER_LEN;
-    let written = ws::write_frame(dst, dst_cap, true, opcode, payload, payload_len);
+    let written = ws::write_frame(dst, dst_cap, fin, opcode, payload, payload_len);
     h2w::write_data_frame_header(buf, written, stream_id, end_stream);
     if let Some(cur) = cur_slot_mut(s) {
         cur.send_len = (h2w::FRAME_HEADER_LEN + written) as u16;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
         cur.send_offset = 0;
     }
+    let idx = slot_for_id(s, stream_id);
+    take_window(s, idx, written);
 }
 
-unsafe fn queue_ws_close(s: &mut HttpState, code: u16) {
+/// End the tunnel with a CLOSE. A client with no window for one has its stream
+/// reset, which is a TCP connection's reset to it (RFC 8441 §5).
+pub(crate) unsafe fn queue_ws_close(s: &mut HttpState, code: u16) {
     let payload = [(code >> 8) as u8, (code & 0xFF) as u8];
-    queue_ws_frame(s, ws::OP_CLOSE, payload.as_ptr(), 2, true);
+    if tunnel_room(s) >= payload.len() {
+        queue_ws_frame(s, ws::OP_CLOSE, true, payload.as_ptr(), payload.len(), true);
+    } else {
+        queue_rst(s, cur_h2(s).ws_stream_id, h2w::ERR_CANCEL);
+    }
     end_tunnel(s);
 }
 
-/// The tunnel is over (a CLOSE either way, or a reset): release its stream
-/// and, on an anchored instance, detach the session it was — the
-/// connection itself stays.
+/// The tunnel is over (a CLOSE either way, or a reset): release its stream,
+/// the message it was part-way through sending and, on an anchored instance,
+/// the session it was. The connection itself stays, and may carry another.
 unsafe fn end_tunnel(s: &mut HttpState) {
+    super::ws::ws_drop_fragments(s);
     let ws_idx = slot_for_id(s, cur_h2(s).ws_stream_id);
     if ws_idx >= 0 {
         free_slot(s, ws_idx);
     }
     cur_h2_mut(s).ws_active = 0;
-    cur_h2_mut(s).ws_defer = 0;
     cur_h2_mut(s).ws_stream_id = 0;
-    cur_h2_mut(s).ws_buf_len = 0;
     if super::cur_ws_fan_out(s) != 0 {
         super::session::on_ws_end(s);
         if let Some(cur) = cur_slot_mut(s) {
@@ -2430,7 +2532,12 @@ unsafe fn dispatch_request(s: &mut HttpState, slot_idx: i8) {
             // a client that mis-reads the prefix gets a length mismatch rather
             // than a plausible-but-wrong decode.
             const GRPC_REPLY: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, 0x0A, 0x02, b'h', b'i'];
+            if stream_window(cur_h2(s), slot_idx as usize) < GRPC_REPLY.len() {
+                wait_for_window(s, slot_idx);
+                return;
+            }
             emit_grpc_response(s, stream_id, GRPC_REPLY, 0);
+            take_window(s, slot_idx, GRPC_REPLY.len());
             free_slot(s, slot_idx);
         }
         _ => {
@@ -2453,7 +2560,8 @@ unsafe fn dispatch_request(s: &mut HttpState, slot_idx: i8) {
 // application's records are framed onto the stream within the peer's flow
 // control as `send_buf` frees. The shared pieces are `super::app`'s.
 
-/// The exchange id of stream `idx` on the current connection.
+/// The exchange id of stream `idx` on the current connection, while its
+/// exchange is open.
 #[cfg(feature = "app")]
 unsafe fn app_id(s: &HttpState, idx: usize) -> super::app::AppId {
     let conn = super::cur_slot(s)
@@ -2462,7 +2570,7 @@ unsafe fn app_id(s: &HttpState, idx: usize) -> super::app::AppId {
     super::app::AppId {
         origin: super::app::app_origin::TCP,
         conn,
-        stream: (*cur_h2(s).streams.as_ptr().add(idx)).id as u64,
+        stream: (*cur_h2(s).streams.as_ptr().add(idx)).app.stream,
     }
 }
 
@@ -2483,15 +2591,21 @@ unsafe fn emit_app_request(s: &mut HttpState, idx: i8) -> super::app::Emit {
     let target = core::slice::from_raw_parts(slot.hdr_buf, slot.target_len as usize);
     let headers =
         core::slice::from_raw_parts(slot.hdr_buf.add(H2_HDR_AT_OR_ZERO), slot.hdr_len as usize);
-    let peer: &[u8] = match super::peer_svid(s, conn_id) {
+    let peer: &[u8] = match super::peers::current(s) {
         Some(p) => core::slice::from_raw_parts(p.as_ptr(), p.len()),
         None => &[],
     };
     let held = slot.rx_len as usize;
+    // The rest of a body is waited for only while the client may send it. Its
+    // windows are not refilled before the body leaves, and every other stream
+    // takes from the connection's.
+    let window = cur_h2(s).recv_window.min(slot.recv_window).max(0) as u64;
+    let declared = super::app::declared_request_length(headers)
+        .filter(|n| n.saturating_sub(held as u64) <= window);
     let plan = super::app::plan_buffered(
         held,
         slot.end_stream_in != 0,
-        super::app::declared_request_length(headers),
+        declared,
         super::app::inline_room(s, target, headers, peer),
         slot.method_kind == super::super::wire::method::CONNECT
             || super::app::wants_continue(headers),
@@ -2504,8 +2618,14 @@ unsafe fn emit_app_request(s: &mut HttpState, idx: i8) -> super::app::Emit {
     } else {
         &[]
     };
+    let stream = s.server.app_gen_next;
+    let id = super::app::AppId {
+        origin: super::app::app_origin::TCP,
+        conn: u32::from(conn_id),
+        stream,
+    };
     let head = super::app::AppRequest {
-        id: app_id(s, idx as usize).exchange_id(),
+        id: id.exchange_id(),
         flags: if plan == super::app::BodyPlan::Stream {
             super::super::exchange::flag::MORE
         } else {
@@ -2522,21 +2642,16 @@ unsafe fn emit_app_request(s: &mut HttpState, idx: i8) -> super::app::Emit {
     };
     let r = super::app::emit_head(s, &head);
     if r == super::app::Emit::Sent {
+        s.server.app_gen_next = stream.wrapping_add(1);
         let now = s.server.now_ms;
-        let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
         if plan == super::app::BodyPlan::Inline {
             // The body left in the HEAD: what the stream window held for it
             // is refilled as for any body bytes that leave.
-            slot.rx_len = 0;
+            rx_taken(s, idx as usize, held);
             super::mark_progress(s);
         }
         let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
-        slot.app = super::app::opened(
-            slot.id as u64,
-            now,
-            plan == super::app::BodyPlan::Stream,
-            false,
-        );
+        slot.app = super::app::opened(stream, now, plan == super::app::BodyPlan::Stream, false);
         slot.state = SlotState::App;
     }
     r
@@ -2571,16 +2686,14 @@ pub(crate) unsafe fn app_record(
 ) {
     let saved = s.server.cur_slot;
     s.server.cur_slot = conn_idx as i32;
-    let idx = slot_for_id(s, id.stream as u32);
-    let open = idx >= 0 && {
-        let slot = &*cur_h2(s).streams.as_ptr().add(idx as usize);
-        slot.state == SlotState::App && slot.app.open() && slot.id as u64 == id.stream
-    };
-    if !open {
+    let named = cur_h2(s).streams.iter().position(|slot| {
+        slot.state == SlotState::App && slot.app.open() && slot.app.stream == id.stream
+    });
+    let Some(idx) = named.map(|i| i as i8) else {
         s.server.app_records_stale = s.server.app_records_stale.wrapping_add(1);
         s.server.cur_slot = saved;
         return;
-    }
+    };
     let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize);
     let mut x = slot.app;
     let mut q = core::ptr::read(&slot.app_queue);
@@ -2626,32 +2739,34 @@ unsafe fn refuse_stream(s: &mut HttpState, idx: i8, status: &[u8], body: &[u8]) 
     let body_open = (*cur_h2(s).streams.as_ptr().add(idx as usize)).end_stream_in == 0;
     emit_response(s, stream_id, status, b"text/plain", body);
     if body_open {
-        let at = cur_send_len(s) as usize;
-        if at + 13 <= SEND_BUF_SIZE {
-            let n = h2w::write_rst_stream(
-                cur_send_buf_mut_ptr(s).add(at),
-                stream_id,
-                h2w::ERR_NO_ERROR,
-            );
-            if let Some(cur) = cur_slot_mut(s) {
-                cur.send_len = (at + n) as u16;
-            }
-        }
+        queue_rst(s, stream_id, h2w::ERR_NO_ERROR);
     }
     free_slot(s, idx);
 }
 
-/// Reset stream `idx` with `code` and free it, queuing the frame behind
-/// whatever `send_buf` holds when it has room.
-unsafe fn reset_stream(s: &mut HttpState, idx: i8, code: u32) {
-    let stream_id = (*cur_h2(s).streams.as_ptr().add(idx as usize)).id;
+/// Queue RST_STREAM behind whatever `send_buf` holds. With no room there, the
+/// stream owes it, and keeps its slot until it has gone ([`free_slot`]): a
+/// client that is not told waits for the rest of an answer that nobody is
+/// sending.
+unsafe fn queue_rst(s: &mut HttpState, stream_id: u32, code: u32) {
     let at = cur_send_len(s) as usize;
-    if at + 13 <= SEND_BUF_SIZE {
+    if at + h2w::RST_STREAM_LEN <= SEND_BUF_SIZE {
         let n = h2w::write_rst_stream(cur_send_buf_mut_ptr(s).add(at), stream_id, code);
         if let Some(cur) = cur_slot_mut(s) {
             cur.send_len = (at + n) as u16;
         }
+        return;
     }
+    let idx = slot_for_id(s, stream_id);
+    if idx >= 0 {
+        (*cur_h2_mut(s).streams.as_mut_ptr().add(idx as usize)).reset_owed = code as u8 + 1;
+    }
+}
+
+/// Reset stream `idx` with `code` and free it.
+unsafe fn reset_stream(s: &mut HttpState, idx: i8, code: u32) {
+    let stream_id = (*cur_h2(s).streams.as_ptr().add(idx as usize)).id;
+    queue_rst(s, stream_id, code);
     free_slot(s, idx);
 }
 
@@ -2709,7 +2824,7 @@ pub(crate) unsafe fn on_conn_release(s: &mut HttpState, conn_idx: usize) {
             let id = super::app::AppId {
                 origin: super::app::app_origin::TCP,
                 conn: conn_id,
-                stream: st.id as u64,
+                stream: st.app.stream,
             };
             super::app::abort(s, id, reason);
         }
@@ -2735,19 +2850,24 @@ pub(crate) unsafe fn on_conn_release(s: &mut HttpState, conn_idx: usize) {
 }
 
 /// Drive every application stream on the connection: request bodies to the
-/// application on credit, progress deadlines, and — when `send_buf` is free
-/// — one stream's response onto the wire. True when `send_buf` was filled.
+/// application on credit, and progress deadlines. True when a stream was ended
+/// for its deadline, whose answer fills `send_buf`. The application's
+/// responses go out in `send_next`.
 #[cfg(feature = "app")]
 unsafe fn pump_app_streams(s: &mut HttpState) -> bool {
     let mut i = 0;
     while i < MAX_STREAMS {
         while forward_rx(s, i) {}
+        // Credit that `request_out` had no room for when it was due.
+        let st = &*cur_h2(s).streams.as_ptr().add(i);
+        if st.state == SlotState::App && st.app.resp_owed != 0 {
+            let (id, mut x) = (app_id(s, i), st.app);
+            super::app::grant(s, &id, &mut x, st.app_queue.is_empty());
+            (*cur_h2_mut(s).streams.as_mut_ptr().add(i)).app = x;
+        }
         i += 1;
     }
     rearm_refills(s);
-    if cur_send_len(s) != 0 {
-        return false;
-    }
     // Deadlines: the application holds the turn and has let it lapse.
     let now = s.server.now_ms;
     let mut i = 0;
@@ -2770,28 +2890,20 @@ unsafe fn pump_app_streams(s: &mut HttpState) -> bool {
         }
         i += 1;
     }
-    // Responses, round robin from the stream after the last one served.
-    let start = (cur_h2(s).app_cursor as usize + 1) % MAX_STREAMS;
-    for k in 0..MAX_STREAMS {
-        let i = (start + k) % MAX_STREAMS;
-        let st = &*cur_h2(s).streams.as_ptr().add(i);
-        if st.state != SlotState::App || st.app_queue.is_empty() {
-            continue;
-        }
-        if compose_app_frames(s, i) {
-            cur_h2_mut(s).app_cursor = i as u8;
-            return cur_send_len(s) != 0;
-        }
-    }
     false
 }
 
 /// Forward held request-body bytes of stream `i` the application has credit
-/// for, one record. True when a record went out.
+/// for, one record. True when a record went out. None does once the application
+/// has ended its answer: the exchange is over for it.
 #[cfg(feature = "app")]
 unsafe fn forward_rx(s: &mut HttpState, i: usize) -> bool {
     let st = &*cur_h2(s).streams.as_ptr().add(i);
-    if st.state != SlotState::App || !st.app.open() || st.app.is(super::app::ex::REQ_DONE) {
+    if st.state != SlotState::App
+        || !st.app.open()
+        || st.app.is(super::app::ex::REQ_DONE)
+        || st.app.is(super::app::ex::RESP_DONE)
+    {
         return false;
     }
     let n = (st.rx_len as usize)
@@ -2810,12 +2922,8 @@ unsafe fn forward_rx(s: &mut HttpState, i: usize) -> bool {
     if !super::app::emit_body(s, &id, &mut rec, n, last) {
         return false;
     }
+    rx_taken(s, i, n);
     let st = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(i);
-    let left = st.rx_len as usize - n;
-    if left > 0 {
-        core::ptr::copy(st.rx_buf.add(n), st.rx_buf, left);
-    }
-    st.rx_len = left as u32;
     st.app.req_credit -= n as u32;
     if last {
         st.app.state |= super::app::ex::REQ_DONE;
@@ -2850,8 +2958,9 @@ unsafe fn compose_app_frames(s: &mut HttpState, i: usize) -> bool {
             let Some(n) =
                 app_headers_frame(buf.add(used), SEND_BUF_SIZE - used, (*st).id, &h, end_here)
             else {
-                // A head that cannot be framed in one buffer: nothing went
-                // out, so the server answers for the application.
+                // A head that cannot be framed in one buffer, or not as it
+                // stands: nothing went out, so the server answers for the
+                // application.
                 s.server.app_violations = s.server.app_violations.wrapping_add(1);
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.send_len = used as u16;
@@ -2877,8 +2986,11 @@ unsafe fn compose_app_frames(s: &mut HttpState, i: usize) -> bool {
         let taken = (*st).app_queue.front_taken();
         let rest = &body[taken.min(body.len())..];
         let n = if (*st).resp_carries != 0 {
-            let window = cur_h2(s).send_window.min((*st).send_window).max(0) as usize;
+            let window = stream_window(cur_h2(s), i);
             let room = SEND_BUF_SIZE.saturating_sub(used + h2w::FRAME_HEADER_LEN);
+            if window == 0 && !rest.is_empty() {
+                wait_for_window(s, i as i8);
+            }
             rest.len().min(window).min(room)
         } else {
             rest.len()
@@ -2898,8 +3010,9 @@ unsafe fn compose_app_frames(s: &mut HttpState, i: usize) -> bool {
                 );
             }
             used += h2w::FRAME_HEADER_LEN + n;
-            cur_h2_mut(s).send_window -= n as i32;
-            (*st).send_window -= n as i32;
+            if n > 0 {
+                take_window(s, i as i8, n);
+            }
             framed = true;
         } else if (*st).resp_carries == 0 && end_here && (*st).headers_sent != 0 {
             // A bodiless response that streamed its head with MORE ends with
@@ -2953,7 +3066,7 @@ unsafe fn finish_app_stream(s: &mut HttpState, i: usize, mut used: usize) {
 /// Frame a response HEAD as one HEADERS frame at `dst`: `:status`,
 /// `content-type`, then the application's own meta fields, without the
 /// connection-specific ones h2 forbids (RFC 9113 §8.2.2) and the binding's own
-/// `:` fields. `None` when it does not fit.
+/// `:` fields. `None` when it does not fit, or a field cannot go out.
 #[cfg(feature = "app")]
 unsafe fn app_headers_frame(
     dst: *mut u8,
@@ -2964,7 +3077,7 @@ unsafe fn app_headers_frame(
 ) -> Option<usize> {
     use super::super::wire::hpack::encode_header;
     let start = h2w::FRAME_HEADER_LEN;
-    if cap <= start {
+    if cap <= start || !super::app::fields_sendable(h.meta) {
         return None;
     }
     let mut o = start;
@@ -3016,8 +3129,8 @@ unsafe fn app_headers_frame(
 }
 
 /// Populate slot's render state and mark Sending. The actual HEADERS
-/// frame is emitted lazily by `step_sending_body` so multiple slots'
-/// HEADERS can interleave on the wire.
+/// frame is emitted by `send_next` so multiple slots' HEADERS can
+/// interleave on the wire.
 unsafe fn arm_slot_for_emission(
     s: &mut HttpState,
     slot_idx: i8,
@@ -3032,20 +3145,27 @@ unsafe fn arm_slot_for_emission(
     slot.tmpl_pos = 0;
     slot.headers_sent = 0;
     slot.state = SlotState::Sending;
-    cur_h2_mut(s).sub = Sub::SendingBody;
+}
+
+/// Record whether stream `slot_idx` was given a reference on its route's
+/// cached body. The matching [`release_cached`] is `free_slot`'s.
+unsafe fn note_cached(s: &mut HttpState, slot_idx: i8, retained: bool) {
+    let slot = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(slot_idx as usize);
+    slot.cache_retained = u8::from(retained);
 }
 
 /// Try the body cache; on hit, arm for emission. On miss, mark the
-/// slot `Fetching`, claim `file_owner`, and stay in `Sub::SendingBody`
-/// so `drive_cache_fetch` ticks each step until the cache is filled —
-/// without blocking other in-flight inline streams.
+/// slot `Fetching` and claim `file_owner`: `drive_cache_fetch` goes on with
+/// it each pass until the cache is filled, without blocking the other
+/// streams.
 unsafe fn begin_cached_response(s: &mut HttpState, slot_idx: i8, handler: u8) {
     use super::cache::{cache_try_or_fetch, CacheLookup};
     use super::cur_matched_route;
     let matched = cur_matched_route(s);
     match cache_try_or_fetch(s, matched) {
-        CacheLookup::Hit | CacheLookup::NoSource => {
+        found @ (CacheLookup::Hit | CacheLookup::NoSource) => {
             arm_slot_for_emission(s, slot_idx, handler, -1, matched);
+            note_cached(s, slot_idx, found == CacheLookup::Hit);
         }
         CacheLookup::Failed => source_failed(s, slot_idx),
         CacheLookup::Pending | CacheLookup::Busy => {
@@ -3063,7 +3183,6 @@ unsafe fn begin_cached_response(s: &mut HttpState, slot_idx: i8, handler: u8) {
             slot.tmpl_pos = 0;
             slot.headers_sent = 0;
             cur_h2_mut(s).file_owner = slot_idx;
-            cur_h2_mut(s).sub = Sub::SendingBody;
         }
     }
 }
@@ -3123,10 +3242,10 @@ unsafe fn begin_file_response(s: &mut HttpState, slot_idx: i8, matched_route: i8
     }
 }
 
-/// Build a HEADERS + DATA pair into `send_buf`. The DATA frame carries
-/// END_STREAM. Caller must guarantee the combined payload fits within
-/// `SEND_BUF_SIZE` (current bodies do; static routes are capped by the
-/// body pool).
+/// Answer stream `stream_id` whole: a HEADERS and a DATA frame that ends the
+/// stream, both in the empty `send_buf`. `body` is a line that says what the
+/// status means. It is left out for a HEAD, and when the client has no window
+/// for it: the status is the answer, and does not wait.
 unsafe fn emit_response(
     s: &mut HttpState,
     stream_id: u32,
@@ -3134,30 +3253,29 @@ unsafe fn emit_response(
     content_type: &[u8],
     body: &[u8],
 ) {
-    emit_response_framed(s, stream_id, status, content_type, body, true)
-}
-
-/// As `emit_response`, but `end` chooses whether the DATA frame closes the
-/// stream. A streamed application response leaves it open and delimits the
-/// body with END_STREAM on its final chunk — h2 needs no `Content-Length` for
-/// that, which is why a streamed response costs the connection nothing here
-/// and costs h1 its keep-alive.
-unsafe fn emit_response_framed(
-    s: &mut HttpState,
-    stream_id: u32,
-    status: &[u8],
-    content_type: &[u8],
-    body: &[u8],
-    end: bool,
-) {
     let buf = cur_send_buf_mut_ptr(s);
     let cap = SEND_BUF_SIZE;
+    let idx = slot_for_id(s, stream_id);
+    let (window, head) = if idx >= 0 {
+        let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+        (
+            stream_window(cur_h2(s), idx as usize),
+            st.method_kind == method::HEAD,
+        )
+    } else {
+        (0, false)
+    };
+    let sent: &[u8] = if head || body.len() > window {
+        &[]
+    } else {
+        body
+    };
+    // What a GET would have got, or what follows.
+    let length = if head { body.len() } else { sent.len() };
 
-    // Encode the header block starting at offset 9 — leaving room for
-    // the HEADERS frame header that comes back-filled below.
+    // The header block goes at offset 9, leaving room for the frame's header.
     let block_start = h2w::FRAME_HEADER_LEN;
     let mut o = block_start;
-
     o += super::super::wire::hpack::encode_header(buf.add(o), cap - o, b":status", status);
     o += super::super::wire::hpack::encode_header(
         buf.add(o),
@@ -3165,50 +3283,24 @@ unsafe fn emit_response_framed(
         b"content-type",
         content_type,
     );
-
-    // `content-length` only when this frame IS the whole body. Declaring the
-    // first chunk's length on a streamed response would tell the peer the
-    // transfer is complete after that chunk, and every DATA frame after it
-    // would exceed the length the peer was told to expect. h2 delimits with
-    // END_STREAM instead, so omitting it is correct rather than merely safe.
-    if end {
-        let mut clen = [0u8; 11];
-        let n = super::super::fmt_u32_raw(clen.as_mut_ptr(), body.len() as u32);
-        o += super::super::wire::hpack::encode_header(
-            buf.add(o),
-            cap - o,
-            b"content-length",
-            core::slice::from_raw_parts(clen.as_ptr(), n),
-        );
-    }
-
-    let block_len = o - block_start;
-    h2w::write_headers_frame_header(buf, block_len, stream_id, false, true);
-
-    // DATA frame follows immediately after the HEADERS frame.
-    let data_hdr_off = o;
-    let data_off = data_hdr_off + h2w::FRAME_HEADER_LEN;
-    if data_off + body.len() > cap {
-        // Body too large for our send buffer in this slice — close the
-        // stream rather than emit a malformed frame.
-        let n = h2w::write_rst_stream(buf, stream_id, h2w::ERR_INTERNAL_ERROR);
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_len = n as u16;
-        }
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_offset = 0;
-        }
-        return;
-    }
-
-    h2w::write_data_frame_header(buf.add(data_hdr_off), body.len(), stream_id, end);
-    if !body.is_empty() {
-        core::ptr::copy_nonoverlapping(body.as_ptr(), buf.add(data_off), body.len());
+    let mut clen = [0u8; 11];
+    let n = super::super::fmt_u32_raw(clen.as_mut_ptr(), length as u32);
+    o += super::super::wire::hpack::encode_header(
+        buf.add(o),
+        cap - o,
+        b"content-length",
+        core::slice::from_raw_parts(clen.as_ptr(), n),
+    );
+    h2w::write_headers_frame_header(buf, o - block_start, stream_id, sent.is_empty(), true);
+    if !sent.is_empty() {
+        h2w::write_data_frame_header(buf.add(o), sent.len(), stream_id, true);
+        o += h2w::FRAME_HEADER_LEN;
+        core::ptr::copy_nonoverlapping(sent.as_ptr(), buf.add(o), sent.len());
+        o += sent.len();
+        take_window(s, idx, sent.len());
     }
     if let Some(cur) = cur_slot_mut(s) {
-        cur.send_len = (data_off + body.len()) as u16;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
+        cur.send_len = o as u16;
         cur.send_offset = 0;
     }
 }
@@ -3313,43 +3405,122 @@ unsafe fn any_stream_open(s: &HttpState) -> bool {
     false
 }
 
-/// Is a stream open whose next move is the PEER's — one not waiting on the
-/// application? Only those can stall.
-unsafe fn any_stream_open_on_peer(s: &HttpState) -> bool {
-    let h2 = cur_h2(s);
-    let mut i = 0;
-    while i < MAX_STREAMS {
-        let st = &h2.streams[i];
+/// Is stream `st`'s next move the PEER's? Only then can it stall. The others
+/// wait on this server, its source or the application, and a tunnel with
+/// nothing to say waits on nobody.
+fn waits_on_peer(st: &StreamSlot) -> bool {
+    match st.state {
+        SlotState::Idle | SlotState::Fetching | SlotState::Reset => false,
+        // The rest of its request.
+        SlotState::Open => true,
+        // Behind another stream's use of the source; or not taken yet by
+        // the application, which has no deadline of its own for that.
+        SlotState::Pending => st.app_route != 0 || st.no_window != 0,
+        // Window for the bytes there are.
+        SlotState::Sending | SlotState::WsActive => st.no_window != 0,
+        // The body the application has granted credit for, or window for
+        // the response bytes there are.
         #[cfg(feature = "app")]
-        if st.state == SlotState::App {
-            // An exchange waits on the peer while the application has granted
-            // body credit the peer has not filled, or while response bytes
-            // wait on the peer's flow-control window.
-            let body_due =
-                st.app.req_credit > 0 && !st.app.is(super::app::ex::REQ_DONE) && st.rx_len == 0;
-            let blocked = !st.app_queue.is_empty() && (st.send_window <= 0 || h2.send_window <= 0);
-            if body_due || blocked {
-                return true;
-            }
-            i += 1;
-            continue;
+        SlotState::App => {
+            let body_due = st.app.req_credit > 0
+                && !st.app.is(super::app::ex::REQ_DONE)
+                && !st.app.is(super::app::ex::RESP_DONE)
+                && st.rx_len == 0;
+            body_due || (!st.app_queue.is_empty() && st.no_window != 0)
         }
-        if st.state != SlotState::Idle {
-            return true;
-        }
-        i += 1;
+        #[cfg(not(feature = "app"))]
+        SlotState::App => false,
     }
-    false
 }
 
-unsafe fn queue_goaway(s: &mut HttpState, code: u32) {
+/// The time as [`StreamSlot::waits_ms`] keeps it, never 0: a millisecond off,
+/// which [`clock_streams`] allows for.
+fn stream_clock(s: &HttpState) -> u32 {
+    s.server.now_ms as u32 | 1
+}
+
+/// Keep each stream's clock: whether any waits for the client, and one that has
+/// for longer than `stall_ms` with nothing from it, or -1.
+unsafe fn clock_streams(s: &mut HttpState) -> (bool, i8) {
+    let limit = s.server.stall_ms;
+    let now = stream_clock(s);
+    let mut any = false;
+    let mut overdue = -1;
+    let mut next = u32::MAX;
+    for i in 0..MAX_STREAMS {
+        let st = &mut *cur_h2_mut(s).streams.as_mut_ptr().add(i);
+        if !waits_on_peer(st) {
+            st.waits_ms = 0;
+            continue;
+        }
+        any = true;
+        if st.waits_ms == 0 {
+            st.waits_ms = now;
+        }
+        match limit.checked_sub(now.wrapping_sub(st.waits_ms)) {
+            None => overdue = i as i8,
+            Some(left) => next = next.min(left + 1),
+        }
+    }
+    if limit == 0 {
+        return (any, -1);
+    }
+    if overdue >= 0 && super::lane::may_be_unheard(s) {
+        // What it said may be waiting on the lane.
+        for st in cur_h2_mut(s)
+            .streams
+            .iter_mut()
+            .filter(|st| st.waits_ms != 0)
+        {
+            st.waits_ms = now;
+        }
+        overdue = -1;
+        next = limit;
+    }
+    if next != u32::MAX {
+        let at = s.server.now_ms + u64::from(next);
+        super::super::wake_by(s, at);
+    }
+    (any, overdue)
+}
+
+/// Stream `idx` has waited too long for the client: end it, and with it what it
+/// held.
+unsafe fn end_overdue(s: &mut HttpState, idx: i8) {
+    super::count_deadline(s, super::DeadlineKind::Stall);
+    #[cfg(feature = "app")]
+    {
+        let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+        if st.state == SlotState::App && st.app.open() && !st.app.finished() {
+            let id = app_id(s, idx as usize);
+            super::app::abort(s, id, super::super::exchange::abort::STALLED);
+        }
+    }
+    let st = &*cur_h2(s).streams.as_ptr().add(idx as usize);
+    match st.state {
+        SlotState::WsActive => {
+            queue_rst(s, st.id, h2w::ERR_CANCEL);
+            end_tunnel(s);
+        }
+        _ if st.headers_sent == 0 && st.end_stream_in == 0 => {
+            refuse_stream(s, idx, b"408", b"Request Timeout\n");
+        }
+        _ => reset_stream(s, idx, h2w::ERR_CANCEL),
+    }
+}
+
+/// Fill the empty `send_buf` with a GOAWAY that names the last stream taken.
+unsafe fn write_goaway(s: &mut HttpState, code: u32) {
     let n = h2w::write_goaway(cur_send_buf_mut_ptr(s), cur_h2(s).last_stream_id, code);
     if let Some(cur) = cur_slot_mut(s) {
         cur.send_len = n as u16;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
         cur.send_offset = 0;
     }
+}
+
+/// Tell the client to go away, and close once that is out.
+unsafe fn queue_goaway(s: &mut HttpState, code: u32) {
+    write_goaway(s, code);
     cur_h2_mut(s).sub = Sub::Closing;
 }
 

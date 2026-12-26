@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # HTTP/3 CLIENT end to end: Wave `http` -> Fluxor `quic` -> aioquic server.
 #
-# The mirror of h3_e2e.sh. There, aioquic drives Wave's server; here aioquic IS
+# The mirror of h3_server.sh. There, aioquic drives Wave's server; here aioquic IS
 # the server and grades what Wave sends — it prints the method, path, authority
 # and scheme it decoded, so the verdict is an outside implementation's reading
 # of our request rather than our own bytes read back.

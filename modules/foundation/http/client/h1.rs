@@ -5,15 +5,10 @@
 //! stream the body out to the module's data port, close.
 //!
 
-use super::super::connection::{
-    net_proto, NET_BUF_SIZE, NET_CMD_SEND, NET_MSG_CLOSED, NET_MSG_CONNECTED, NET_MSG_DATA,
-    NET_MSG_ERROR,
-};
-use super::super::{
-    dev_millis, dev_requester_tag, net_read_frame, net_read_frame_sized, NET_FRAME_HDR, POLL_IN,
-};
+use super::super::connection::{net_proto, NET_BUF_SIZE, NET_CMD_SEND};
+use super::super::{dev_millis, NET_FRAME_HDR};
 use super::{
-    answer, build_request, is_foreign_frame, log, send_close_frame, HttpState, Phase,
+    answer, build_request, log, next_event, send_close_frame, Event, HttpState, Phase,
     CAUSE_CONNECT, CAUSE_LINK, CAUSE_PEER, CAUSE_TIMEOUT,
 };
 use fluxor_rt::StepReturn;
@@ -115,6 +110,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 }
                 log(s, b"[http] connecting");
                 super::dial_settled(s);
+                s.client.connect_start_ms = now;
                 s.client.phase = Phase::Connecting;
                 continue;
             }
@@ -129,12 +125,17 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 if !super::dial_due(s, now) {
                     return StepReturn::Continue;
                 }
-                // The tag (our module index) is echoed in MSG_CONNECTED so that
-                // when ip.net_out is fanned to another stream consumer (e.g. an
-                // OTLP exporter) we claim only our own outbound connection.
                 match super::dial(s) {
                     Some(true) => {}
-                    Some(false) => return StepReturn::Continue,
+                    // The transport is not taking dials, or too many earlier
+                    // ones are still unanswered.
+                    Some(false) => {
+                        let start = s.client.connect_start_ms;
+                        if super::connect_expired(s, start, now) {
+                            return connect_timed_out(s);
+                        }
+                        return StepReturn::Continue;
+                    }
                     None => {
                         log(s, b"[http] authority cannot be dialled");
                         s.client.fail_cause = CAUSE_CONNECT;
@@ -148,42 +149,10 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             }
 
             Phase::WaitConnect => {
-                if s.net_in_chan < 0 {
-                    return StepReturn::Continue;
-                }
-                let sys = &*s.syscalls;
-                let chan = s.net_in_chan;
-                let poll = (sys.channel_poll)(chan, POLL_IN);
-                if poll > 0 && (poll as u32 & POLL_IN) != 0 {
-                    let buf = s.net_buf.as_mut_ptr();
-                    let (msg_type, payload_len) = net_read_frame(sys, chan, buf, NET_BUF_SIZE);
-                    let connected = if msg_type == NET_MSG_CONNECTED {
-                        net_proto::connected_parts(core::slice::from_raw_parts(
-                            buf.add(NET_FRAME_HDR),
-                            payload_len,
-                        ))
-                    } else {
-                        None
-                    };
-                    if let Some(c) = connected {
-                        // Claim only our own outbound connection: the
-                        // requester tag echoes our CMD_CONNECT_TO's. Untagged
-                        // — which is what a sole consumer sees — or our tag →
-                        // ours; any other tag belongs to a co-wired consumer
-                        // sharing this fanned queue, so ignore it.
-                        let me = dev_requester_tag(sys);
-                        if c.requester_tag != 0 && c.requester_tag != me {
-                            return StepReturn::Continue; // another consumer's connection — keep waiting.
-                        }
-                        s.client.conn_id = c.conn_id;
-                        s.client.conn_present = 1;
+                match next_event(s, true) {
+                    Some(Event::Connected(generation)) => {
                         s.client.progress_ms = now;
-                        super::dial_settled(s);
                         log(s, b"[http] connected");
-                        // The generation is the connection's: a session
-                        // stage that negotiated h2 has promised the origin
-                        // HTTP/2 on it.
-                        let generation = super::negotiate(s, c.opening.alpn);
                         // A probe of a lost link proves the link and goes no
                         // further: there is no request behind it.
                         #[cfg(feature = "exchange")]
@@ -192,7 +161,9 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                             s.client.phase = Phase::Done;
                             continue;
                         }
-                        // HTTP/2 negotiated: the connection, and the request
+                        // The generation is the connection's: a session
+                        // stage that negotiated h2 has promised the origin
+                        // HTTP/2 on it. The connection, and the request
                         // waiting for it, go to the streams. A client with
                         // no streams to give it to cannot use it.
                         if generation == super::GEN_H2 {
@@ -217,37 +188,26 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         }
                         s.client.phase = Phase::SendRequest;
                         continue;
-                    } else if msg_type == NET_MSG_ERROR {
-                        // A connect failure carries our requester tag; ignore
-                        // another consumer's.
-                        let (e, etag) = net_proto::error_parts(core::slice::from_raw_parts(
-                            buf.add(NET_FRAME_HDR),
-                            payload_len,
-                        ))
-                        .map_or((0, net_proto::REQUESTER_TAG_NONE), |(_, e, tag)| (e, tag));
-                        if etag == 0 || etag == dev_requester_tag(sys) {
-                            // A busy transport (a full table, a session stage
-                            // mid-dial for someone else) is waited out and
-                            // dialled again: nothing of the request has gone.
-                            let anchor = s.client.connect_start_ms;
-                            if super::dial_retry(s, e, anchor, dev_millis(sys)) {
-                                s.client.phase = Phase::Connecting;
-                                return StepReturn::Continue;
-                            }
-                            log(s, b"[http] connect error");
-                            s.client.fail_cause = CAUSE_CONNECT;
-                            s.client.phase = Phase::Error;
-                            return StepReturn::error(super::dial_answer(e));
-                        }
                     }
+                    Some(Event::Refused(e)) => {
+                        // A busy transport (a full table, a session stage
+                        // mid-dial for someone else) is waited out and
+                        // dialled again: nothing of the request has gone.
+                        let anchor = s.client.connect_start_ms;
+                        if super::dial_retry(s, e, anchor, dev_millis(&*s.syscalls)) {
+                            s.client.phase = Phase::Connecting;
+                            return StepReturn::Continue;
+                        }
+                        log(s, b"[http] connect error");
+                        s.client.fail_cause = CAUSE_CONNECT;
+                        s.client.phase = Phase::Error;
+                        return StepReturn::error(super::dial_answer(e));
+                    }
+                    _ => {}
                 }
                 let start = s.client.connect_start_ms;
-                if super::connect_expired(s, start, dev_millis(sys)) {
-                    super::dial_settled(s);
-                    log(s, b"[http] connect timeout");
-                    s.client.fail_cause = CAUSE_CONNECT;
-                    s.client.phase = Phase::Error;
-                    return StepReturn::error(answer::TIMED_OUT);
+                if super::connect_expired(s, start, dev_millis(&*s.syscalls)) {
+                    return connect_timed_out(s);
                 }
                 return StepReturn::Continue;
             }
@@ -323,43 +283,27 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                     s.client.phase = Phase::Done;
                     continue;
                 }
-                let sys = &*s.syscalls;
                 if s.client.h1_input_offset == s.client.h1_input_len {
-                    if s.net_in_chan < 0 {
-                        return StepReturn::Continue;
+                    match next_event(s, false) {
+                        Some(Event::Data(start, end)) => {
+                            s.client.h1_input_offset = start as u16;
+                            s.client.h1_input_len = end as u16;
+                        }
+                        // A response that ends where its connection does is
+                        // complete only if its peer ended that one. After a
+                        // reset, or under TLS without its closing alert, the
+                        // rest may be missing (RFC 9112 §9.8).
+                        Some(Event::Ended { whole }) => {
+                            s.client.phase = if whole && s.client.response.eof().is_ok() {
+                                Phase::Done
+                            } else {
+                                s.client.fail_cause = CAUSE_LINK;
+                                Phase::Error
+                            };
+                            continue;
+                        }
+                        _ => return StepReturn::Continue,
                     }
-                    let nbuf = s.net_buf.as_mut_ptr();
-                    let (kind, len, declared) =
-                        net_read_frame_sized(sys, s.net_in_chan, nbuf, NET_BUF_SIZE);
-                    if kind == 0 {
-                        return StepReturn::Continue;
-                    }
-                    if len < 2 || len != declared {
-                        s.client.phase = Phase::Error;
-                        continue;
-                    }
-                    if is_foreign_frame(s, kind, len, nbuf) {
-                        return StepReturn::Continue;
-                    }
-                    if kind == NET_MSG_ERROR {
-                        s.client.fail_cause = CAUSE_LINK;
-                        s.client.phase = Phase::Error;
-                        continue;
-                    }
-                    if kind == NET_MSG_CLOSED {
-                        s.client.phase = if s.client.response.eof().is_ok() {
-                            Phase::Done
-                        } else {
-                            s.client.fail_cause = CAUSE_LINK;
-                            Phase::Error
-                        };
-                        continue;
-                    }
-                    if kind != NET_MSG_DATA {
-                        return StepReturn::Continue;
-                    }
-                    s.client.h1_input_offset = (NET_FRAME_HDR + 2) as u16;
-                    s.client.h1_input_len = (NET_FRAME_HDR + len) as u16;
                 }
                 let input =
                     &s.net_buf[s.client.h1_input_offset as usize..s.client.h1_input_len as usize];
@@ -399,8 +343,6 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                             s.client.phase = Phase::Writing;
                         } else if s.client.response.done() {
                             s.client.phase = Phase::Done;
-                        } else {
-                            return StepReturn::Continue;
                         }
                     }
                     Err(_) => {
@@ -513,65 +455,45 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     }
 }
 
+/// The connect timeout passed with no connection to show for it. The dial is
+/// answered later, and for nobody (`super::next_event`).
+unsafe fn connect_timed_out(s: &mut HttpState) -> StepReturn {
+    super::dial_settled(s);
+    log(s, b"[http] connect timeout");
+    s.client.fail_cause = CAUSE_CONNECT;
+    s.client.phase = Phase::Error;
+    StepReturn::error(answer::TIMED_OUT)
+}
+
 /// Drain what the step machine is not reading, and clear an idle connection
 /// on peer EOF, unsolicited bytes, or idle expiry. A closed idle socket is
 /// never automatically replayed after a request write.
 #[cfg(feature = "exchange")]
 pub(crate) unsafe fn idle(s: &mut HttpState) {
     // Only the phases that do not read `net_in` themselves. While an exchange
-    // is in flight the step machine drains the channel — foreign frames
-    // included, by `is_foreign_frame` — and taking frames from under it here
-    // would strip a response of its own bytes.
+    // is in flight the step machine reads it, and taking records from under it
+    // here would strip a response of its own bytes.
     if !matches!(s.client.phase, Phase::Init | Phase::Done | Phase::Error) {
         return;
     }
-    if s.net_in_chan < 0 {
-        return;
-    }
-    let sys = &*s.syscalls;
     if s.client.conn_present != 0 && s.client.phase == Phase::Done && s.client.client_stall_ms != 0
     {
         let (since, ms) = (s.client.idle_since_ms, u64::from(s.client.client_stall_ms));
-        if dev_millis(sys).wrapping_sub(since) >= ms {
+        if dev_millis(&*s.syscalls).wrapping_sub(since) >= ms {
             let _ = send_close_frame(s);
             return;
         }
         super::super::wake_after(s, since, ms);
     }
-    // `net_in` is fanned from a lane that other stream consumers share, so
-    // frames for THEIR connections arrive here too and this client has to read
-    // and drop them. That holds in every idle phase, including before it has
-    // ever dialled: a copy left unread fills its edge, and the back-pressure
-    // from a full edge reaches the provider, which then cannot deliver to the
-    // consumer the bytes were for. One leg the deployment wired but the
-    // program never used would otherwise stall the leg doing the work — and
-    // only once a response outgrew the edge, so small ones would pass.
-    for _ in 0..8 {
-        let (kind, n) = net_read_frame(sys, s.net_in_chan, s.net_buf.as_mut_ptr(), NET_BUF_SIZE);
-        if kind == 0 {
-            break;
-        }
-        let frame_conn = if n >= 2 {
-            Some(net_proto::conn_id(
-                &s.net_buf[NET_FRAME_HDR..NET_FRAME_HDR + n],
-            ))
-        } else {
-            None
-        };
-        // Anything at all on the PARKED connection ends its parking. It was
-        // kept on the promise that it was idle, and a frame is proof it was
-        // not — a close from the peer as much as unsolicited data.
-        if s.client.parked_present != 0 && frame_conn == Some(s.client.parked_id) {
-            let _ = super::close_parked(s);
-        }
-        // Ours is the only connection that means anything here: a frame on it
-        // between exchanges is the peer saying something the response decoder
-        // never asked for, so the connection cannot be reused. Without a
-        // connection of our own, nothing that arrives can be ours.
-        if s.client.conn_present != 0 && frame_conn == Some(s.client.conn_id) {
-            s.client.response.reusable = false;
-            let _ = send_close_frame(s);
-            break;
-        }
+    // Read in every idle phase, including before this client has ever dialled:
+    // the lane may carry records of other stream consumers, and a copy left
+    // unread fills its edge (`super::drain_unowned`).
+    //
+    // Of all that comes only what is on the connection in hand means anything
+    // here. Between exchanges that is the peer saying something the response
+    // decoder never asked for, so the connection cannot be reused.
+    if next_event(s, false).is_some() {
+        s.client.response.reusable = false;
+        let _ = send_close_frame(s);
     }
 }

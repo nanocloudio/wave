@@ -38,18 +38,16 @@
 //! - h2c only on this surface; h2-over-TLS arrives via the `tls`
 //!   module wrapping the cleartext channel.
 
-use super::super::connection::{
-    net_proto, NET_BUF_SIZE, NET_CMD_CLOSE, NET_CMD_SEND, NET_MSG_CLOSED, NET_MSG_CONNECTED,
-    NET_MSG_DATA, NET_MSG_ERROR,
-};
+use super::super::connection::{net_proto, NET_BUF_SIZE, NET_CMD_SEND};
 use super::super::wire::h2 as h2w;
 use super::super::wire::ws;
 use super::super::HttpState;
 use super::super::{
-    answer, dev_csprng_fill, dev_log, dev_millis, dev_requester_tag, net_read_frame,
-    net_read_frame_sized, NET_FRAME_HDR, POLL_IN, POLL_OUT,
+    answer, dev_csprng_fill, dev_log, dev_millis, NET_FRAME_HDR, POLL_IN, POLL_OUT,
 };
-use super::{send_close_frame, Phase as H1Phase, RECV_BUF_SIZE, REQUEST_BUF_SIZE};
+use super::{
+    next_event, send_close_frame, Event, Phase as H1Phase, RECV_BUF_SIZE, REQUEST_BUF_SIZE,
+};
 use fluxor_rt::StepReturn;
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -157,6 +155,16 @@ pub(crate) fn abandon(s: &mut HttpState) {
     }
 }
 
+/// The connect timeout passed with no connection to show for it. The dial is
+/// answered later, and for nobody (`super::next_event`).
+unsafe fn connect_timed_out(s: &mut HttpState) -> StepReturn {
+    super::dial_settled(s);
+    log(s, b"[http] connect timeout");
+    s.client.fail_cause = super::CAUSE_CONNECT;
+    set_phase(s, H2Phase::Error);
+    StepReturn::error(answer::TIMED_OUT)
+}
+
 /// Drive one tick. Returns 0 (idle), 1 (done), or a negative error.
 pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     // The h1 step machine uses `client.phase`; the h2 path uses
@@ -172,6 +180,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             H2Phase::Init => {
                 log(s, b"[http] connecting (h2c)");
                 super::dial_settled(s);
+                s.client.connect_start_ms = dev_millis(&*s.syscalls);
                 set_phase(s, H2Phase::Connecting);
                 continue;
             }
@@ -186,12 +195,17 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 if !super::dial_due(s, now) {
                     return StepReturn::Continue;
                 }
-                // Tagged with our module index (see
-                // modules/foundation/http/client/mod.rs), so a
-                // fanned `net_out` hands us only our own connection.
                 match super::dial(s) {
                     Some(true) => {}
-                    Some(false) => return StepReturn::Continue,
+                    // The transport is not taking dials, or too many earlier
+                    // ones are still unanswered.
+                    Some(false) => {
+                        let start = s.client.connect_start_ms;
+                        if super::connect_expired(s, start, now) {
+                            return connect_timed_out(s);
+                        }
+                        return StepReturn::Continue;
+                    }
                     None => {
                         log(s, b"[http] no authority to dial");
                         s.client.fail_cause = super::CAUSE_CONNECT;
@@ -205,39 +219,12 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
             }
 
             H2Phase::WaitConnect => {
-                if s.net_in_chan < 0 {
-                    return StepReturn::Continue;
-                }
-                let sys = &*s.syscalls;
-                let chan = s.net_in_chan;
-                let poll = (sys.channel_poll)(chan, POLL_IN);
-                if poll > 0 && (poll as u32 & POLL_IN) != 0 {
-                    let buf = s.net_buf.as_mut_ptr();
-                    let (msg_type, payload_len) = net_read_frame(sys, chan, buf, NET_BUF_SIZE);
-                    let connected = if msg_type == NET_MSG_CONNECTED {
-                        net_proto::connected_parts(core::slice::from_raw_parts(
-                            buf.add(NET_FRAME_HDR),
-                            payload_len,
-                        ))
-                    } else {
-                        None
-                    };
-                    if let Some(c) = connected {
-                        // Claim only our own outbound connection by requester tag
-                        // (see `h1`). Untagged or our tag → ours.
-                        let me = dev_requester_tag(sys);
-                        if c.requester_tag != 0 && c.requester_tag != me {
-                            return StepReturn::Continue;
-                        }
-                        s.client.conn_id = c.conn_id;
-                        s.client.conn_present = 1;
-                        s.client.peer_closed = 0;
-                        super::dial_settled(s);
+                match next_event(s, true) {
+                    Some(Event::Connected(generation)) => {
                         log(s, b"[http] connected (h2c)");
                         // A session stage that negotiated HTTP/1.1 has
                         // promised the origin that, not h2.
-                        let negotiated = super::negotiate(s, c.opening.alpn);
-                        if negotiated != super::GEN_H2 {
+                        if generation != super::GEN_H2 {
                             log(s, b"[http] http/1.1 negotiated on an h2 client");
                             set_phase(s, H2Phase::Error);
                             return StepReturn::error(answer::WRONG_MODE);
@@ -247,36 +234,25 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                         build_preface(s);
                         set_phase(s, H2Phase::SendPreface);
                         continue;
-                    } else if msg_type == NET_MSG_ERROR {
-                        // A connect failure carries our requester tag; ignore
-                        // another consumer's error on a fanned net_in.
-                        let (e, etag) = net_proto::error_parts(core::slice::from_raw_parts(
-                            buf.add(NET_FRAME_HDR),
-                            payload_len,
-                        ))
-                        .map_or((0, net_proto::REQUESTER_TAG_NONE), |(_, e, tag)| (e, tag));
-                        if etag == 0 || etag == dev_requester_tag(sys) {
-                            // A busy transport is waited out and dialled
-                            // again (see `h1`).
-                            let anchor = s.client.connect_start_ms;
-                            if super::dial_retry(s, e, anchor, dev_millis(sys)) {
-                                set_phase(s, H2Phase::Connecting);
-                                return StepReturn::Continue;
-                            }
-                            log(s, b"[http] connect error");
-                            s.client.fail_cause = super::CAUSE_CONNECT;
-                            set_phase(s, H2Phase::Error);
-                            return StepReturn::error(super::dial_answer(e));
-                        }
                     }
+                    Some(Event::Refused(e)) => {
+                        // A busy transport is waited out and dialled again
+                        // (see `h1`).
+                        let anchor = s.client.connect_start_ms;
+                        if super::dial_retry(s, e, anchor, dev_millis(&*s.syscalls)) {
+                            set_phase(s, H2Phase::Connecting);
+                            return StepReturn::Continue;
+                        }
+                        log(s, b"[http] connect error");
+                        s.client.fail_cause = super::CAUSE_CONNECT;
+                        set_phase(s, H2Phase::Error);
+                        return StepReturn::error(super::dial_answer(e));
+                    }
+                    _ => {}
                 }
                 let start = s.client.connect_start_ms;
-                if super::connect_expired(s, start, dev_millis(sys)) {
-                    super::dial_settled(s);
-                    log(s, b"[http] connect timeout");
-                    s.client.fail_cause = super::CAUSE_CONNECT;
-                    set_phase(s, H2Phase::Error);
-                    return StepReturn::error(answer::TIMED_OUT);
+                if super::connect_expired(s, start, dev_millis(&*s.syscalls)) {
+                    return connect_timed_out(s);
                 }
                 return StepReturn::Continue;
             }
@@ -1120,7 +1096,7 @@ unsafe fn process_ws_data(s: &mut HttpState, payload: *const u8, plen: usize) {
         Ok(Some(f)) => f,
         _ => return,
     };
-    let total = frame.header_len as usize + frame.payload_len as usize;
+    let total = frame.total();
     if total > plen {
         return;
     }
@@ -1239,63 +1215,32 @@ unsafe fn drain_request_buf(s: &mut HttpState) -> bool {
     true
 }
 
-/// Pump one NET_MSG_DATA into recv_buf. Returns true if any progress
-/// was made (bytes appended OR connection-level event consumed).
+/// Move the bytes of one record into `recv_buf`. Returns true if there was
+/// anything, the connection's end included.
 unsafe fn pump_inbound(s: &mut HttpState) -> bool {
-    if s.net_in_chan < 0 {
-        return false;
-    }
-    // Backpressure: refuse to pump if recv_buf can't hold a worst-case
-    // MSG_DATA payload. The bound is the data of the largest record `net_in`
-    // accepts, NOT the (much larger) outbound scratch `NET_BUF_SIZE` — using
-    // the latter against a 2048-byte recv_buf would refuse forever (h2 inbound
-    // stalls on aarch64). The channel queue then absorbs the backlog and
-    // ultimately TCP slows the peer.
-    let worst_case = super::NET_IN_DATA_MAX;
-    if s.client.recv_len as usize + worst_case > RECV_BUF_SIZE {
-        return false;
-    }
-    let sys = &*s.syscalls;
-    let chan = s.net_in_chan;
-    let poll = (sys.channel_poll)(chan, POLL_IN);
-    if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-        return false;
-    }
-    let buf = s.net_buf.as_mut_ptr();
-    // Alignment-safe: per the net_proto cap a MSG_DATA frame fits our buffer,
-    // but a misbehaving producer's oversized frame is drained rather than left
-    // to desync the FIFO.
-    let (msg_type, payload_len, _full) = net_read_frame_sized(sys, chan, buf, NET_BUF_SIZE);
-    // Established-stream isolation: ignore DATA/CLOSED/ERROR frames for other
-    // connections sharing a fanned net_in (e.g. an OTLP exporter).
-    if matches!(msg_type, NET_MSG_DATA | NET_MSG_CLOSED | NET_MSG_ERROR)
-        && payload_len >= 2
-        && net_proto::conn_id(core::slice::from_raw_parts(
-            buf.add(NET_FRAME_HDR),
-            payload_len,
-        )) != s.client.conn_id
-    {
-        return false;
-    }
-    if msg_type == NET_MSG_CLOSED {
-        // Peer hung up: nothing more arrives on this connection.
-        log(s, b"[http] premature close");
-        s.client.peer_closed = 1;
-        return true;
-    }
-    if msg_type != NET_MSG_DATA || payload_len < 2 {
-        return false;
-    }
-    let data_ptr = buf.add(NET_FRAME_HDR + 2);
-    let data_len = payload_len - 2;
+    // Backpressure: nothing is read until `recv_buf` can hold the data of the
+    // largest record `net_in` accepts, NOT the (much larger) outbound scratch
+    // `NET_BUF_SIZE` — using the latter against a 2048-byte recv_buf would
+    // refuse forever (h2 inbound stalls on aarch64). The channel queue then
+    // absorbs the backlog and ultimately TCP slows the peer.
     let cur = s.client.recv_len as usize;
-    let space = RECV_BUF_SIZE - cur;
-    let to_copy = data_len.min(space);
-    if to_copy > 0 {
-        core::ptr::copy_nonoverlapping(data_ptr, s.client.recv_buf.as_mut_ptr().add(cur), to_copy);
-        s.client.recv_len += to_copy as u16;
+    if cur + super::NET_IN_DATA_MAX > RECV_BUF_SIZE {
+        return false;
     }
-    true
+    match next_event(s, false) {
+        Some(Event::Data(start, end)) => {
+            let n = (end - start).min(RECV_BUF_SIZE - cur);
+            s.client.recv_buf[cur..cur + n].copy_from_slice(&s.net_buf[start..start + n]);
+            s.client.recv_len = (cur + n) as u16;
+            true
+        }
+        Some(Event::Ended { .. }) => {
+            log(s, b"[http] premature close");
+            s.client.peer_closed = 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Walk frames in recv_buf until we see and consume a SETTINGS frame

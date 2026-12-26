@@ -188,8 +188,19 @@ pub fn contains_nul(bytes: &[u8]) -> bool {
     found
 }
 
-/// `MAIL FROM:<addr>\r\n`.
+/// Whether `addr` stays inside the `<…>` a command puts it in. A line break
+/// would end the command and begin one of the address's own choosing, and a
+/// bracket would end the address and begin the command's parameters.
+pub fn smtp_address_ok(addr: &[u8]) -> bool {
+    addr.iter()
+        .all(|b| !b.is_ascii_control() && *b != b'<' && *b != b'>')
+}
+
+/// `MAIL FROM:<addr>\r\n`; `None` for an address [`smtp_address_ok`] refuses.
 pub fn smtp_mail_from(addr: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !smtp_address_ok(addr) {
+        return None;
+    }
     let mut p = 0;
     smtp_put(out, &mut p, b"MAIL FROM:<")?;
     smtp_put(out, &mut p, addr)?;
@@ -197,8 +208,11 @@ pub fn smtp_mail_from(addr: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(p)
 }
 
-/// `RCPT TO:<addr>\r\n`.
+/// `RCPT TO:<addr>\r\n`; `None` for an address [`smtp_address_ok`] refuses.
 pub fn smtp_rcpt_to(addr: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !smtp_address_ok(addr) {
+        return None;
+    }
     let mut p = 0;
     smtp_put(out, &mut p, b"RCPT TO:<")?;
     smtp_put(out, &mut p, addr)?;
@@ -224,9 +238,11 @@ pub fn smtp_quit(out: &mut [u8]) -> Option<usize> {
 /// transparency-encoded a little at a time, as far as the output has room.
 ///
 /// RFC 5321 §4.5.2: any line beginning with `.` gets an extra leading `.`. A
-/// bare LF counts as a line boundary for that purpose (so a `.` after one is
-/// stuffed) but is copied verbatim, as is a bare CR: the caller supplies the
-/// message's line endings, and this does not rewrite them.
+/// bare LF and a bare CR count as line boundaries for that purpose, since a
+/// server or a gateway behind it may end a line at either: a `.` between two of
+/// them would be its end of the message, and the rest of the body its next
+/// commands. Both are copied verbatim: the caller supplies the message's line
+/// endings, and this does not rewrite them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmtpStuff {
     /// The next input byte begins a line and its transparency dot, if it needs
@@ -300,7 +316,7 @@ pub fn smtp_stuff(st: &mut SmtpStuff, input: &[u8], out: &mut [u8]) -> (usize, u
         out[p] = b;
         p += 1;
         i += 1;
-        st.at_line_start = b == b'\n';
+        st.at_line_start = matches!(b, b'\r' | b'\n');
         st.ends_crlf = st.prev_cr && b == b'\n';
         st.prev_cr = b == b'\r';
     }
@@ -447,7 +463,9 @@ pub enum SmtpAuthPlan {
 
 /// Decide the next command from the current phase and a FINAL reply code. Every
 /// step demands its specific success code (220/250/[235]/250/250/354/250/221);
-/// any other code aborts (`Fail`). Pure and total.
+/// any other code aborts (`Fail`). A recipient has a second one: 251, for a
+/// server that takes the message and forwards it (RFC 5321 §3.4). Pure and
+/// total.
 pub fn smtp_on_reply(phase: SmtpPhase, code: u16, auth: SmtpAuthPlan) -> (SmtpCmd, SmtpPhase) {
     match phase {
         SmtpPhase::Greet if code == 220 => (SmtpCmd::SendEhlo, SmtpPhase::Ehlo),
@@ -461,7 +479,7 @@ pub fn smtp_on_reply(phase: SmtpPhase, code: u16, auth: SmtpAuthPlan) -> (SmtpCm
         // retrying turns a configuration error into a lockout.
         SmtpPhase::Auth if code == 235 => (SmtpCmd::SendMailFrom, SmtpPhase::MailFrom),
         SmtpPhase::MailFrom if code == 250 => (SmtpCmd::SendRcptTo, SmtpPhase::RcptTo),
-        SmtpPhase::RcptTo if code == 250 => (SmtpCmd::SendData, SmtpPhase::Data),
+        SmtpPhase::RcptTo if matches!(code, 250 | 251) => (SmtpCmd::SendData, SmtpPhase::Data),
         SmtpPhase::Data if code == 354 => (SmtpCmd::SendBody, SmtpPhase::Body),
         SmtpPhase::Body if code == 250 => (SmtpCmd::SendQuit, SmtpPhase::Quit),
         SmtpPhase::Quit if code == 221 => (SmtpCmd::Complete, SmtpPhase::Done),

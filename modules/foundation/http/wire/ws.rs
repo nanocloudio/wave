@@ -39,6 +39,9 @@ pub(crate) const CLOSE_NORMAL: u16 = 1000;
 pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
 pub(crate) const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 pub(crate) const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+/// The IANA registry's "Try Again Later": this end cannot serve the client as
+/// things are, and it may well be able to on a new connection.
+pub(crate) const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// RFC 6455 magic GUID concatenated with the client key before SHA-1.
 const MAGIC_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -104,13 +107,22 @@ pub struct Frame {
     pub payload_len: u32,
 }
 
+impl Frame {
+    /// Header and payload together. Saturating: the length is the peer's word,
+    /// and on a 32-bit target one near 4 GiB would wrap to a frame small
+    /// enough to pass every bound a caller checks it against.
+    pub fn total(&self) -> usize {
+        usize::from(self.header_len).saturating_add(self.payload_len as usize)
+    }
+}
+
 /// Parse a frame header. Returns `Ok(Some(frame))` on success,
 /// `Ok(None)` if the header is incomplete (caller should buffer more
 /// data and retry), and `Err(())` on protocol violation.
 ///
-/// Frames with 64-bit extended length are rejected as
-/// "message too big" — the http module is sized for embedded targets
-/// and never accepts payloads beyond 65535 bytes.
+/// A payload past `u32::MAX` is a protocol violation here. A shorter one is
+/// the caller's to bound, through [`Frame::total`]: how much it can take
+/// depends on the buffer it reads into.
 pub unsafe fn parse_frame(buf: *const u8, len: usize) -> Result<Option<Frame>, ()> {
     let slice = core::slice::from_raw_parts(buf, len);
     match ws_decode_header(slice) {
@@ -280,127 +292,4 @@ pub(crate) unsafe fn write_handshake_response(
     put!(b"\r\n\r\n");
 
     off
-}
-
-/// Locate the value of a header field in a parsed HTTP/1 request,
-/// case-insensitive. `name` should not include the trailing `:`. The
-/// search ends at the blank line that closes the head.
-///
-/// Returns `(offset, length)` of the trimmed value within `buf`, or
-/// `None` if the header is not present.
-pub(crate) unsafe fn find_header_value(
-    buf: *const u8,
-    len: usize,
-    name: &[u8],
-) -> Option<(usize, usize)> {
-    let mut line_start = 0usize;
-    while line_start < len {
-        // Find end of line.
-        let mut eol = line_start;
-        while eol + 1 < len {
-            if *buf.add(eol) == b'\r' && *buf.add(eol + 1) == b'\n' {
-                break;
-            }
-            eol += 1;
-        }
-        if eol + 1 >= len {
-            return None;
-        }
-        if eol == line_start {
-            // Blank line — end of headers.
-            return None;
-        }
-
-        // Look for `name:` at the start of this line, case-insensitive.
-        if eol - line_start > name.len() && *buf.add(line_start + name.len()) == b':' {
-            let mut matches = true;
-            let mut j = 0;
-            while j < name.len() {
-                let a = ascii_lower(*buf.add(line_start + j));
-                let b = ascii_lower(name[j]);
-                if a != b {
-                    matches = false;
-                    break;
-                }
-                j += 1;
-            }
-            if matches {
-                let mut v_start = line_start + name.len() + 1;
-                while v_start < eol && (*buf.add(v_start) == b' ' || *buf.add(v_start) == b'\t') {
-                    v_start += 1;
-                }
-                let mut v_end = eol;
-                while v_end > v_start
-                    && (*buf.add(v_end - 1) == b' ' || *buf.add(v_end - 1) == b'\t')
-                {
-                    v_end -= 1;
-                }
-                return Some((v_start, v_end - v_start));
-            }
-        }
-
-        line_start = eol + 2;
-    }
-    None
-}
-
-/// Search for `needle` in the value of a header, case-insensitive,
-/// treating commas as separators. Useful for `Connection: keep-alive,
-/// Upgrade` where `Upgrade` must be present alongside other tokens.
-pub(crate) unsafe fn header_value_contains_token(
-    buf: *const u8,
-    val_off: usize,
-    val_len: usize,
-    needle: &[u8],
-) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let mut tok_start = val_off;
-    let end = val_off + val_len;
-    let mut i = val_off;
-    loop {
-        if i >= end || *buf.add(i) == b',' {
-            // Trim whitespace around [tok_start, i).
-            let mut s = tok_start;
-            let mut e = i;
-            while s < e && (*buf.add(s) == b' ' || *buf.add(s) == b'\t') {
-                s += 1;
-            }
-            while e > s && (*buf.add(e - 1) == b' ' || *buf.add(e - 1) == b'\t') {
-                e -= 1;
-            }
-            if e - s == needle.len() {
-                let mut ok = true;
-                let mut j = 0;
-                while j < needle.len() {
-                    let a = ascii_lower(*buf.add(s + j));
-                    let b = ascii_lower(needle[j]);
-                    if a != b {
-                        ok = false;
-                        break;
-                    }
-                    j += 1;
-                }
-                if ok {
-                    return true;
-                }
-            }
-            if i >= end {
-                break;
-            }
-            tok_start = i + 1;
-        }
-        i += 1;
-    }
-    false
-}
-
-#[inline]
-fn ascii_lower(b: u8) -> u8 {
-    if b.is_ascii_uppercase() {
-        b + 32
-    } else {
-        b
-    }
 }

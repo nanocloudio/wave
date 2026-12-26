@@ -12,9 +12,10 @@ installed, and `aiosip` (the only pip option) is dead on Python 3.13. So this
 file is written deliberately and its limits are stated rather than implied:
 
   * It CANNOT tell you Wave's SIP bytes are right. That is what
-    `modules/foundation/sip/tests/sip_vectors.rs` and `modules/foundation/sip/tests/sip_dialog_vectors.rs` are for — they pin
-    the formatters and the dialog FSM against the origin implementation the
-    module was extracted from, which IS independent.
+    `tests/harness/tests/sip_vectors.rs` and
+    `tests/harness/tests/sip_dialog_vectors.rs` are for — they pin the
+    formatters and the dialog FSM against the origin implementation the module
+    was extracted from, which IS independent.
   * It CAN tell you the media path works end to end on a real link: that a call
     is answered, that the answer's SDP names a port audio actually arrives on,
     and that audio sent to the DUT comes back out of it. That is a system
@@ -131,8 +132,8 @@ def main(argv):
         a = _dialog(dut_ip, dut_port, local_ip, local_port, rtp_port, 50, "wave-diag-a", "8801")
         print(f"DIAG call-a-media answered={int(a[0])} rtp_in={a[2]} rtp_tone={a[4]} bye={int(a[3])}", flush=True)
         time.sleep(1)
-        # Same local SIP port as call A, deliberately: the module answers to its
-        # CONFIGURED peer_sip_port, so a second call on a different local port
+        # Same local SIP port as call A, deliberately: the module answers to the
+        # port its `authority` names, so a second call on a different local port
         # is unanswerable by construction — that looked like a one-call-per-boot
         # defect until the port was the thing that changed.
         b = _dialog(dut_ip, dut_port, local_ip, local_port, rtp_port + 2, 0,
@@ -197,7 +198,7 @@ def _dialog(dut_ip, dut_port, local_ip, local_port, rtp_port, frames, call_id, t
                 break
     if answer is None or media_port is None:
         sip.close(); rtp.close()
-        return (answer is not None, media_port, 0, False)
+        return (answer is not None, media_port, 0, False, 0)
     print(f"SDP-MEDIA-PORT {media_port}", flush=True)
 
     sip.sendto(ack(dut_ip, dut_port, local_ip, local_port, call_id, "1", tag, to_tag),

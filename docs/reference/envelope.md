@@ -8,12 +8,11 @@ The effective envelope is the SMALLEST ceiling on the path, which is rarely
 the layer being asked about. The TLS row is the ceiling on the tls module's
 `sessions` parameter, not what an instance seats: an instance seats
 8 sessions on aarch64 and 1 on rp2350 unless its graph sets
-`sessions`, and each seat is module heap the graph pays for. So by default
-the tls instance bounds HTTPS concurrency on both targets, at 8 on aarch64
-and 1 on rp2350, while the HTTP tables there hold
-256 and 4. A plaintext rp2350 listener serves
-4 connections; an HTTPS one serves 1 at a time, or
-2 with `sessions: 2` (about 39 KiB of heap per seat).
+`sessions`, and each seat is module heap the graph pays for: about 94 KiB on
+aarch64 and 41 KiB on rp2350. So by default the tls instance bounds HTTPS
+concurrency on both targets, at 8 on aarch64 and 1 on rp2350, while the HTTP
+tables there hold 256 and 4. A plaintext rp2350 listener serves
+4 connections; an HTTPS one serves 1 at a time, or 2 with `sessions: 2`.
 
 ## Per target
 
@@ -21,7 +20,7 @@ and 1 on rp2350, while the HTTP tables there hold
 |---|---|---|---|---|---|
 | TCP connections | `ip::MAX_TCP_CONNS` | 65536 | 8 | Fluxor profile constant | SYN unanswered |
 | TLS sessions | `tls::MAX_SESSIONS` | 512 | 2 | Fluxor profile constant | accepted conn closed, `[tls] no session slot` |
-| HTTP slots | `http::MAX_CONCURRENT_CONNS` | 256 | 4 | Wave, from the Fluxor profile (floor 2: rp2040 holds 2) | idle keepalive evicted, else accept closed (`conns_refused_slots`) |
+| HTTP slots | `http::MAX_CONCURRENT_CONNS` | 256 | 4 | Wave, from the Fluxor profile (floor 2: rp2040 holds 2) | the connection idle for longest evicted, else accept closed (`conns_refused_slots`) |
 | HTTP arena working set | `http::ARENA_WORKING_SET_CONNS` | 256 | 4 | Wave, from the Fluxor profile (with the slots on an MCU) | accept closed (`conns_refused_arena`) |
 | HTTP receive buffer / conn | `http::RECV_BUF_SIZE` | 8192 | 2048 | Fluxor profile constant | demux stalls (`demux_stalls`) |
 | h2 streams / connection | `h2::MAX_STREAMS` | 16 | 16 | Wave | REFUSED_STREAM (`h2_streams_refused`) |

@@ -19,10 +19,10 @@
 //! hence `HANDLER_WEBSOCKET_SESSION`, which is identical wiring with replay
 //! suppressed.
 
-use super::super::wire::ws;
+use super::super::wire::{h1, ws};
 use super::response::build_error;
 use super::routes::HANDLER_WEBSOCKET_FANOUT;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_channel_record_len, StepReturn};
 // The admission record layouts, mounted at the module root as `ws_admit`.
 // Reached relative to this module rather than through `crate::`: the module
 // root is the crate root only in the PIC build, and a `crate::` path here
@@ -35,7 +35,8 @@ pub(crate) use super::super::ws_admit::{
 use super::{
     cur_conn_id, cur_recv_buf_mut_ptr, cur_recv_buf_ptr, cur_recv_len, cur_send_buf_mut_ptr,
     cur_slot, cur_slot_mut, cur_ws_fan_out, find_sentinel_ws_fanout_slot, find_slot_by_conn_id,
-    heap_alloc, heap_free, HttpState, Phase, POLL_IN, RECV_BUF_SIZE, SEND_BUF_SIZE,
+    heap_alloc, heap_free, HttpState, Phase, MAX_CONCURRENT_CONNS, POLL_IN, RECV_BUF_SIZE,
+    SEND_BUF_SIZE,
 };
 
 // ── Retention buffer sizing ───────────────────────────────────────────────
@@ -88,45 +89,31 @@ pub(crate) unsafe fn begin_ws_upgrade(s: &mut HttpState) -> bool {
 /// `None` when the request is not a well-formed upgrade; the caller's error
 /// response and phase have already been set.
 pub(crate) unsafe fn ws_validate_upgrade(s: &mut HttpState) -> Option<[u8; 28]> {
-    let buf = cur_recv_buf_ptr(s);
-    let len = cur_recv_len(s) as usize;
-
-    let upgrade = ws::find_header_value(buf, len, b"Upgrade");
-    let connection = ws::find_header_value(buf, len, b"Connection");
-    let key = ws::find_header_value(buf, len, b"Sec-WebSocket-Key");
-    let version = ws::find_header_value(buf, len, b"Sec-WebSocket-Version");
-
-    let upgrade_ok = match upgrade {
-        Some((off, n)) => ws::header_value_contains_token(buf, off, n, b"websocket"),
-        None => false,
-    };
-    let connection_ok = match connection {
-        Some((off, n)) => ws::header_value_contains_token(buf, off, n, b"upgrade"),
-        None => false,
-    };
-    let version_ok = match version {
-        Some((off, n)) => n == 2 && *buf.add(off) == b'1' && *buf.add(off + 1) == b'3',
-        None => false,
-    };
-
-    let (key_off, key_len) = match key {
-        Some(v) if upgrade_ok && connection_ok && version_ok => v,
-        _ => {
-            build_error(s, b"400 Bad Request", b"Bad Request\n");
-            if let Some(cur) = cur_slot_mut(s) {
-                cur.phase = Phase::DrainSend;
-            }
-            return None;
+    // The head, and none of what may have come behind it.
+    let len = cur_slot(s).map_or(0, |c| c.header_end_off as usize);
+    let head = core::slice::from_raw_parts(cur_recv_buf_ptr(s), len);
+    if h1::asks_for_websocket(head)
+        && h1::find_header(head, b"sec-websocket-version") == Some(b"13")
+    {
+        if let Some(key) = h1::find_header(head, b"sec-websocket-key") {
+            let mut accept = [0u8; 28];
+            ws::compute_accept(key.as_ptr(), key.len(), accept.as_mut_ptr());
+            return Some(accept);
         }
-    };
-
-    let mut accept = [0u8; 28];
-    ws::compute_accept(buf.add(key_off), key_len, accept.as_mut_ptr());
-    Some(accept)
+    }
+    build_error(s, b"400 Bad Request", b"Bad Request\n");
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.phase = Phase::DrainSend;
+    }
+    None
 }
 
 /// Compose the 101 response for an accept value, optionally naming the
-/// subprotocol the application chose.
+/// subprotocol the application chose. The request is over: `recv_buf` has what
+/// came behind it, which is the first of the client's frames. A client is to
+/// wait with them (RFC 6455 §4.1), but one that did not is not to lose them, or
+/// what follows would be read from the middle of a frame.
+#[inline(never)]
 pub(crate) unsafe fn ws_compose_accept(s: &mut HttpState, accept: &[u8; 28], protocol: &[u8]) {
     let written =
         ws::write_handshake_response(cur_send_buf_mut_ptr(s), SEND_BUF_SIZE, accept.as_ptr());
@@ -136,12 +123,15 @@ pub(crate) unsafe fn ws_compose_accept(s: &mut HttpState, accept: &[u8; 28], pro
     }
     if let Some(cur) = cur_slot_mut(s) {
         cur.send_len = written as u16;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = 0;
-    }
-    if let Some(cur) = cur_slot_mut(s) {
+        let head = u32::from(cur.header_end_off).min(cur.recv_len);
+        cur.recv_len -= head;
+        cur.header_end_off = 0;
         cur.recv_parsed = 0;
+        core::ptr::copy(
+            cur.recv_buf.add(head as usize),
+            cur.recv_buf,
+            cur.recv_len as usize,
+        );
     }
 }
 
@@ -211,21 +201,8 @@ pub(crate) unsafe fn ws_queue_frame_fin(
     // fragmentation serve both generations from one place.
     #[cfg(feature = "h2")]
     if matches!(super::cur_phase(s), Phase::H2Active) {
-        use super::super::wire::h2 as h2w;
-        let buf = cur_send_buf_mut_ptr(s);
-        let written = ws::write_frame(
-            buf.add(h2w::FRAME_HEADER_LEN),
-            SEND_BUF_SIZE - h2w::FRAME_HEADER_LEN,
-            fin,
-            opcode,
-            payload,
-            payload_len,
-        );
-        let stream_id = super::cur_h2(s).ws_stream_id;
-        h2w::write_data_frame_header(buf, written, stream_id, false);
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.send_offset = 0;
-            cur.send_len = (h2w::FRAME_HEADER_LEN + written) as u16;
+        if super::h2::tunnel_room(s) >= payload_len.max(1) {
+            super::h2::queue_ws_frame(s, opcode, fin, payload, payload_len, false);
         }
         return;
     }
@@ -248,10 +225,11 @@ pub(crate) unsafe fn ws_queue_frame_fin(
 /// The largest payload one wire fragment may carry on the current slot.
 ///
 /// An h1 connection is bounded by `send_buf` less the frame header reserve;
-/// an h2 tunnel by the same, less the DATA frame header it is wrapped in; an
+/// an h2 tunnel by the same, less the DATA frame header it is wrapped in, and
+/// by the window its client has left it; an
 /// h3 tunnel by its own stream send buffer (`h3::TUNNEL_FRAME_MAX`), which is
 /// not `send_buf` at all.
-pub(crate) unsafe fn ws_frag_max_chunk(s: &HttpState) -> usize {
+pub(crate) unsafe fn ws_frag_max_chunk(s: &mut HttpState) -> usize {
     let base = SEND_BUF_SIZE.saturating_sub(WS_FRAG_HDR_RESERVE);
     #[cfg(feature = "h3")]
     if matches!(super::cur_phase(s), Phase::H3Tunnel) {
@@ -259,20 +237,52 @@ pub(crate) unsafe fn ws_frag_max_chunk(s: &HttpState) -> usize {
     }
     #[cfg(feature = "h2")]
     if matches!(super::cur_phase(s), Phase::H2Active) {
-        return base.saturating_sub(super::super::wire::h2::FRAME_HEADER_LEN);
+        return base
+            .saturating_sub(super::super::wire::h2::FRAME_HEADER_LEN)
+            .min(super::h2::tunnel_room(s));
     }
     #[cfg(not(any(feature = "h2", feature = "h3")))]
     let _ = s;
     base
 }
 
+/// Whether slot `idx` has a fan-out socket that is open, and so is one an
+/// envelope can be for. A connection goes on without one: an HTTP/2 connection
+/// whose tunnel has ended, a slot whose HTTP/3 stream another request has by
+/// now, an upgrade that has said CLOSE, one that is let go.
+pub(crate) unsafe fn has_fan_out_socket(s: &HttpState, idx: usize) -> bool {
+    let slot = &*s.server.slots.as_ptr().add(idx);
+    if slot.conn_id < 0 || slot.ws_fan_out == 0 || slot.ws_behind != 0 {
+        return false;
+    }
+    match slot.phase {
+        Phase::WsActive | Phase::WsHandshake => true,
+        #[cfg(feature = "h2")]
+        Phase::H2Active => !slot.h2.is_null() && (*slot.h2).ws_active != 0,
+        #[cfg(feature = "h3")]
+        Phase::H3Tunnel => super::h3::tunnel_live(s, idx),
+        _ => false,
+    }
+}
+
 /// Whether slot `idx` is too busy to take another envelope onto its send
-/// path: its own `send_buf` still owes bytes, a fragmentation is in flight,
-/// or — for an HTTP/3 tunnel — its stream still owes bytes to the transport.
-unsafe fn target_send_busy(s: &HttpState, idx: usize) -> bool {
+/// path: its own `send_buf` still owes bytes, or a message ([`has_message`]),
+/// its client has no window for one, or — for an HTTP/3 tunnel — its stream
+/// still owes bytes to the transport.
+unsafe fn target_send_busy(s: &mut HttpState, idx: usize) -> bool {
     let slot = &*s.server.slots.as_ptr().add(idx);
     if slot.send_len > slot.send_offset || !slot.ws_frag_buf.is_null() {
         return true;
+    }
+    if matches!(slot.phase, Phase::WsHandshake) {
+        return true;
+    }
+    #[cfg(feature = "h2")]
+    if matches!(slot.phase, Phase::H2Active) {
+        let saved = core::mem::replace(&mut s.server.cur_slot, idx as i32);
+        let room = super::h2::tunnel_room(s);
+        s.server.cur_slot = saved;
+        return room == 0;
     }
     #[cfg(feature = "h3")]
     if matches!(slot.phase, Phase::H3Tunnel) && slot.h3_stream >= 0 {
@@ -281,9 +291,45 @@ unsafe fn target_send_busy(s: &HttpState, idx: usize) -> bool {
     false
 }
 
+/// Whether slot `idx` has a message of its own to send first.
+unsafe fn has_message(s: &HttpState, idx: usize) -> bool {
+    !(*s.server.slots.as_ptr().add(idx)).ws_frag_buf.is_null()
+}
+
+/// Why the active socket has to end, if it does: the code for its CLOSE.
+///
+/// - No worker will serve its session: the attach was refused, or a refused
+///   swap could not give it back.
+/// - The server drains. A tunnel is long-lived by construction, so waiting for
+///   the peer to close it is waiting forever.
+/// - It is a connection of its own, and another took the fan-out over, which has
+///   one client only.
+/// - It fell behind ([`hold_feed`]).
+pub(crate) unsafe fn ws_must_close(s: &HttpState) -> Option<u16> {
+    let slot = cur_slot(s)?;
+    if super::session::cur_failed(s) {
+        return Some(super::session::WS_CLOSE_SESSION_FAILED);
+    }
+    if slot.ws_behind != 0 {
+        return Some(ws::CLOSE_TRY_AGAIN_LATER);
+    }
+    let displaced = matches!(slot.phase, Phase::WsActive)
+        && s.server.ws_multi_client == 0
+        && slot.ws_fan_out != 0
+        && s.server.latest_fanout_slot >= 0
+        && s.server.latest_fanout_slot != s.server.cur_slot;
+    (displaced || s.server.draining != 0).then_some(ws::CLOSE_GOING_AWAY)
+}
+
 /// Build a CLOSE frame carrying `code` (network-byte-order u16) and
-/// transition to the close-flush phase.
+/// transition to the close-flush phase. An h2 tunnel ends, and its connection
+/// stays.
 pub(crate) unsafe fn ws_begin_close(s: &mut HttpState, code: u16) {
+    #[cfg(feature = "h2")]
+    if matches!(super::cur_phase(s), Phase::H2Active) {
+        super::h2::queue_ws_close(s, code);
+        return;
+    }
     let payload = [(code >> 8) as u8, (code & 0xFF) as u8];
     ws_queue_frame(s, ws::OP_CLOSE, payload.as_ptr(), 2);
     if let Some(cur) = cur_slot_mut(s) {
@@ -387,35 +433,36 @@ pub(crate) unsafe fn ws_emit_fanout_frame(
     true
 }
 
-/// Try to read one outbound WsFrame from a worker's data port and queue it
-/// toward the connection the envelope names. Returns true if a wire frame was
-/// queued, false if no data was available or the frame couldn't fit.
+/// How long a worker's envelopes for the others wait behind one whose client
+/// has not taken the message before it.
+///
+/// A client that takes that long is behind by all the transport holds for it as
+/// well, and each envelope there is more of would hold up the others again.
+const FEED_HOLD_MS: u32 = 1_000;
+
+/// Try to take one envelope from a worker's data port and queue it toward the
+/// connection it names. True when the active slot has a frame to send, or an
+/// envelope was taken.
 ///
 /// Every worker's port is polled, not just worker 0's, and the envelope's own
 /// address picks the target slot — so any connection's step can serve any
 /// other's envelope. How the frame is queued is the target's business: an h1
 /// slot takes wire bytes in `send_buf`, an h2 tunnel a DATA frame, an h3
-/// tunnel a frame on its stream. `target_send_busy` is what holds an envelope
-/// back for a target that still owes bytes; a busy target's envelope is
-/// written back rather than dropped.
+/// tunnel a frame on its stream.
 ///
-/// **Fragmentation**: when the source envelope's payload exceeds
-/// `ws_frag_max_chunk` for the target, the message is split across
-/// multiple wire frames per RFC 6455 §5.4. The first fragment carries
-/// the original opcode (BINARY/TEXT) with `fin=0`; subsequent
-/// fragments carry `OP_CONTINUATION` with `fin=0`; the last carries
-/// `fin=1` if the source envelope had `fin=1`. While a fragmentation
-/// is in flight on the active slot (`ws_frag_buf` non-null) the
-/// function emits the next continuation chunk instead of reading
-/// from `ws_in` — preserving the message ordering guarantee that no
-/// other frame interleaves with the fragmented one on the wire.
+/// **A busy target** ([`target_send_busy`]) is given the envelope to keep, and
+/// the ones behind it, which are other clients', go on. It keeps one. The next
+/// for it stays in the port, and so do those behind that ([`hold_feed`]).
+///
+/// **Fragmentation**: when the envelope's payload exceeds `ws_frag_max_chunk`
+/// for the target, the message is split across multiple wire frames per RFC
+/// 6455 §5.4. The first carries the original opcode (BINARY/TEXT) with `fin=0`;
+/// those after it `OP_CONTINUATION`, and the last one `fin=1` if the source
+/// envelope had it. While the active slot has a message to send, the function
+/// goes on with that instead of reading from `ws_in`, which preserves the order:
+/// no other data frame interleaves with it (RFC 6455 §5.4 forbids it).
 pub(crate) unsafe fn ws_drain_fanout_input(s: &mut HttpState) -> bool {
-    // If a fragmentation is in flight on the active slot, emit the
-    // next continuation chunk — do not read a new frame from ws_in.
-    let frag_in_flight = cur_slot(s)
-        .map(|c| !c.ws_frag_buf.is_null())
-        .unwrap_or(false);
-    if frag_in_flight {
+    if cur_slot(s).is_some_and(|c| !c.ws_frag_buf.is_null()) {
         return ws_emit_next_fragment(s);
     }
 
@@ -434,135 +481,96 @@ pub(crate) unsafe fn ws_drain_fanout_input(s: &mut HttpState) -> bool {
     false
 }
 
-/// Read one envelope from worker `w`'s data channel `chan` and queue it on
-/// its target slot. See [`ws_drain_fanout_input`].
+/// The slot envelope `hdr` is for, or none when it is for nobody here.
+///
+/// `ws_stream` stamps the recipient's `conn_id` at bytes 0-3 of every envelope;
+/// the active slot may not be the target, so without explicit routing one
+/// client's bytes could be delivered to another. Real ids fit the net_proto u16
+/// width and originate from the transport's table; the socket on one may have
+/// closed between the producer's write and our read.
+///
+/// Until `ws_stream` observes an inbound frame from the browser it stamps
+/// the all-ones `CONN_UNCLAIMED` — producer-first bundles (server pushes
+/// immediately on connect) ride this path. Those go to the one fan-out socket
+/// there is; routing them by a default id of 0 would alias a valid id. With
+/// several open the envelope cannot say which it is for, and is for nobody.
+unsafe fn envelope_target(s: &HttpState, hdr: &[u8]) -> Option<usize> {
+    match ws_frame::conn_id(hdr) {
+        ws_frame::CONN_UNCLAIMED => find_sentinel_ws_fanout_slot(s),
+        id => find_slot_by_conn_id(s, id as u16).filter(|i| has_fan_out_socket(s, *i)),
+    }
+}
+
+/// Take one envelope from worker `w`'s data channel `chan` for the slot it is
+/// for. See [`ws_drain_fanout_input`].
+///
+/// The port may be a mailbox or a ring: the envelope is looked at where it is,
+/// and read alone.
 unsafe fn ws_drain_fanout_from(s: &mut HttpState, w: usize, chan: i32) -> bool {
     let sys = &*s.syscalls;
-    let poll = (sys.channel_poll)(chan, POLL_IN);
-    if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-        return false;
-    }
-
     let mut frame_buf = [0u8; super::super::abi::CHANNEL_BUFFER_SIZE];
-    // mailbox-mode read pulls a complete WsFrame in one shot.
-    let n = (sys.channel_read)(
-        chan,
-        frame_buf.as_mut_ptr(),
-        super::super::abi::CHANNEL_BUFFER_SIZE,
-    );
-    if n < WS_FRAME_HDR as i32 {
+    let n = (sys.channel_peek)(chan, frame_buf.as_mut_ptr(), WS_FRAME_HDR);
+    if n <= 0 {
         return false;
     }
     let payload_len = ws_frame::payload_len(&frame_buf) as usize;
     let total = WS_FRAME_HDR + payload_len;
-    if (n as usize) < total {
-        // The envelope claims more than one channel read carries. It has
-        // already been consumed, so it is lost — count it rather than let a
-        // silently missing frame look like a producer that never sent one.
-        s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
-        return false;
-    }
     let opcode = ws_frame::opcode(&frame_buf);
     let fin = ws_frame::fin(&frame_buf) != 0;
+    let whole = n as usize == WS_FRAME_HDR;
+    let target = envelope_target(s, &frame_buf).filter(|_| whole);
 
-    // Route by envelope conn_id. ws_stream stamps the recipient
-    // conn_id at bytes 0-3 of every envelope; the active slot
-    // calling ws_drain may not be the target, so without explicit
-    // routing one client's bytes could be delivered to another.
-    //
-    // Special case: until ws_stream observes an inbound frame
-    // from the browser it stamps the `u32::MAX` "unclaimed"
-    // sentinel — producer-first bundles (server pushes
-    // immediately on connect) ride this path. Sentinel envelopes
-    // go to the first ws-fan-out slot found; routing them by a
-    // default id of 0 would alias slot 0, which is typically the
-    // IP listener and never a fan-out target.
-    //
-    // Real conn_ids fit the net_proto u16 width and originate from the IP
-    // module's TCP slot table (`MAX_TCP_CONNS`, independent of HTTP's
-    // `MAX_CONCURRENT_CONNS`); on the wire bytes 2..4 are zero for a real
-    // id. The contract's all-ones CONN_UNCLAIMED is how "no real id yet" is
-    // told apart from a valid id — including a valid id 0.
-    // `find_slot_by_conn_id` returns `None` when no slot owns the requested
-    // id (the conn may have closed between the producer's write and our
-    // read), so it doubles as the validity check.
-    let conn_u32 = ws_frame::conn_id(&frame_buf);
-    let target_idx = if conn_u32 == ws_frame::CONN_UNCLAIMED {
-        match find_sentinel_ws_fanout_slot(s) {
-            Some(i) => i,
-            None => {
-                // Either no fan-out slot is active, or several are and the
-                // sentinel cannot say which one this envelope is for. Both are
-                // a drop, and both are counted — the second would otherwise be
-                // a silent delivery to the wrong client.
-                s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
-                return false;
-            }
+    let busy = target.is_some_and(|i| target_send_busy(s, i));
+    if let Some(i) = target.filter(|i| busy && has_message(s, *i)) {
+        return hold_feed(s, i);
+    }
+    let read = whole
+        && total <= frame_buf.len()
+        && (sys.channel_read)(chan, frame_buf.as_mut_ptr(), total) == total as i32;
+    if !read {
+        // No envelope, or one larger than a module can be handed: counted, so
+        // that a missing frame does not look like a producer that never sent
+        // one. A mailbox lets go of what it holds whole or not at all.
+        let len = if whole { total } else { n as usize };
+        if (sys.channel_discard)(chan, len) < 0 {
+            let _ = (sys.channel_discard)(chan, u16::MAX as usize + WS_FRAME_HDR);
         }
-    } else {
-        match find_slot_by_conn_id(s, conn_u32 as u16) {
-            Some(i) => i,
-            None => {
-                // Unknown conn — the conn closed between the
-                // producer's write and our read. Drop the envelope;
-                // unavoidable loss for a closed recipient, but a rising
-                // count distinguishes "the peer went away" from "the
-                // producer is addressing connections that never existed".
-                s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
-                return false;
-            }
-        }
+        s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
+        return true;
+    }
+    let Some(target_idx) = target else {
+        // Unavoidable loss for a closed recipient, but a rising count
+        // distinguishes "the peer went away" from "the producer is addressing
+        // connections that never existed".
+        s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
+        return true;
     };
-
     // A session is spoken for by exactly one worker at a time. An envelope
     // from any other — a detached worker still writing, a standby that has
     // not been resumed — is not the session's and is dropped, counted.
     if !super::session::envelope_admitted(s, target_idx, w) {
-        return false;
+        return true;
     }
 
-    // The target slot's send_buf must be empty before we overwrite
-    // it. The active caller's own send_buf is empty by contract,
-    // but the target's may not be. We've already consumed the
-    // envelope from the mailbox (so ws_stream's tx_pending retry
-    // can't replay it for us), so on contention we write it back:
-    //
-    //   * After `channel_read` the mailbox is STREAMING.
-    //   * `channel_write` of the same envelope returns it to READY.
-    //   * The cross-domain pump's POLL_OUT check observes
-    //     non-STREAMING and holds — ws_stream stays in tx_pending
-    //     until the mailbox is free again.
-    //   * The next ws_drain on any slot reads the same envelope
-    //     and re-attempts routing.
-    //
-    // The hold is bounded by the target's send_buf drain time —
-    // typically a handful of ticks.
-    if target_send_busy(s, target_idx) {
-        let _ = (sys.channel_write)(chan, frame_buf.as_ptr(), total);
-        return false;
+    // The helpers all key off `cur_slot`. Restored on the way out so the
+    // caller's loop continues on its own slot.
+    let payload = frame_buf.as_ptr().add(WS_FRAME_HDR);
+    let saved_cur = core::mem::replace(&mut s.server.cur_slot, target_idx as i32);
+    let queued = if busy {
+        ws_keep_message(s, opcode, fin, payload, payload_len)
+    } else {
+        ws_queue_envelope_on_active(s, opcode, fin, payload, payload_len)
+    };
+    if !queued {
+        // No memory for it, and a stream with a piece missing is worse than
+        // none.
+        let_go(s);
     }
-
-    // Switch cur_slot to target for the queue operation; the helpers
-    // (ws_queue_frame_fin, cur_slot_mut, cur_send_buf_mut_ptr) all
-    // key off cur_slot. Restore on the way out so the caller's
-    // WsActive loop continues on its own slot.
-    let saved_cur = s.server.cur_slot;
-    s.server.cur_slot = target_idx as i32;
-
-    let queued = ws_queue_envelope_on_active(
-        s,
-        opcode,
-        fin,
-        frame_buf.as_ptr().add(WS_FRAME_HDR),
-        payload_len,
-    );
     s.server.cur_slot = saved_cur;
     if !queued {
-        return false;
+        s.server.ws_envelopes_dropped = s.server.ws_envelopes_dropped.wrapping_add(1);
+        return true;
     }
-    // Counted on queue, never on read: the write-back above means an
-    // envelope can be read more than once, and only the queue is the
-    // moment the client's prefix grows (`session.rs` §Delivery cursors).
     super::session::note_relayed(s, target_idx, total);
 
     // Capture: append this envelope to the retention buffer so a
@@ -570,30 +578,53 @@ unsafe fn ws_drain_fanout_from(s: &mut HttpState, w: usize, chan: i32) -> bool {
     // without the producer re-emitting. Idle-gap reset wipes the
     // buffer on the first envelope after a long quiet period so we
     // hold the *latest* state, not an unbounded history.
-    retain_capture_envelope(
-        s,
-        opcode,
-        fin,
-        frame_buf.as_ptr().add(WS_FRAME_HDR),
-        payload_len,
-    );
-
+    retain_capture_envelope(s, opcode, fin, payload, payload_len);
     true
 }
 
-/// Queue one logical envelope on the currently-active slot. Single-
-/// frame fast path if the payload fits within `SEND_BUF_SIZE -
-/// WS_FRAG_HDR_RESERVE`; otherwise stamps the slot's `ws_frag_*`
-/// fields and emits the first fragment, with subsequent
-/// continuations driven by `ws_emit_next_fragment` on later ticks.
-///
-/// Caller guarantees:
-///   * the active slot's `send_buf` is empty
-///   * no fragmentation is currently in flight on the active slot
-///
-/// Returns `false` on heap-alloc failure (only possible for the
-/// fragmentation path); the caller must treat that as "this envelope
-/// is dropped and the producer must retry."
+/// The envelope at the head of a worker's port is for slot `idx`, which has yet
+/// to send the one before it. It waits, and so do those behind it. When that
+/// has taken [`FEED_HOLD_MS`] and they may be others', the slot is let go, and
+/// the envelope is for nobody: true, and the port can go on.
+unsafe fn hold_feed(s: &mut HttpState, idx: usize) -> bool {
+    let alone = (0..super::MAX_CONCURRENT_CONNS)
+        .filter(|i| has_fan_out_socket(s, *i))
+        .take(2)
+        .count()
+        < 2;
+    if alone {
+        return false;
+    }
+    let since = (*s.server.slots.as_ptr().add(idx)).ws_frag_ms;
+    let held = (s.server.now_ms as u32).wrapping_sub(since) as i32;
+    if held <= FEED_HOLD_MS as i32 {
+        let left = i64::from(FEED_HOLD_MS) + 1 - i64::from(held);
+        let at = s.server.now_ms.saturating_add_signed(left);
+        super::super::wake_by(s, at);
+        return false;
+    }
+    let saved = core::mem::replace(&mut s.server.cur_slot, idx as i32);
+    let_go(s);
+    s.server.cur_slot = saved;
+    true
+}
+
+/// End the active slot's socket for want of a client that keeps up: with a
+/// CLOSE once it can take one ([`ws_must_close`]). What it had yet to send goes.
+unsafe fn let_go(s: &mut HttpState) {
+    super::count_deadline(s, super::DeadlineKind::Stall);
+    ws_drop_fragments(s);
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.ws_behind = 1;
+    }
+    super::mark_progress(s);
+}
+
+/// Queue one message on the currently-active slot, whose `send_buf` is empty
+/// and which has no other: in one frame if it fits [`ws_frag_max_chunk`], else
+/// the first fragment of it, with the others driven by
+/// [`ws_emit_next_fragment`] on later ticks. False when there was no memory for
+/// that, and nothing was queued.
 pub(crate) unsafe fn ws_queue_envelope_on_active(
     s: &mut HttpState,
     opcode: u8,
@@ -601,25 +632,39 @@ pub(crate) unsafe fn ws_queue_envelope_on_active(
     payload: *const u8,
     payload_len: usize,
 ) -> bool {
-    let max_chunk = ws_frag_max_chunk(s);
-    if payload_len <= max_chunk {
+    if payload_len <= ws_frag_max_chunk(s) {
         ws_queue_frame_fin(s, opcode, fin, payload, payload_len);
         return true;
     }
-    let sys = &*s.syscalls;
-    let frag_buf = heap_alloc(sys, payload_len as u32);
-    if frag_buf.is_null() {
+    if !ws_keep_message(s, opcode, fin, payload, payload_len) {
         return false;
     }
-    core::ptr::copy_nonoverlapping(payload, frag_buf, payload_len);
-    if let Some(cur) = cur_slot_mut(s) {
-        cur.ws_frag_buf = frag_buf;
-        cur.ws_frag_total = payload_len as u16;
-        cur.ws_frag_offset = max_chunk as u16;
-        cur.ws_frag_opcode = opcode;
-        cur.ws_frag_orig_fin = if fin { 1 } else { 0 };
-    }
-    ws_queue_frame_fin(s, opcode, false, frag_buf, max_chunk);
+    let _ = ws_emit_next_fragment(s);
+    true
+}
+
+/// Keep a message for the active slot to send as it can
+/// ([`ws_emit_next_fragment`]). It has no other. False when there is no memory
+/// for it.
+unsafe fn ws_keep_message(
+    s: &mut HttpState,
+    opcode: u8,
+    fin: bool,
+    payload: *const u8,
+    payload_len: usize,
+) -> bool {
+    let buf = heap_alloc(&*s.syscalls, payload_len.max(1) as u32);
+    let now = s.server.now_ms as u32 | 1;
+    let Some(cur) = cur_slot_mut(s).filter(|_| !buf.is_null()) else {
+        return false;
+    };
+    core::ptr::copy_nonoverlapping(payload, buf, payload_len);
+    cur.ws_frag_buf = buf;
+    cur.ws_frag_total = payload_len as u16;
+    cur.ws_frag_offset = 0;
+    cur.ws_frag_ms = now;
+    cur.ws_frag_opcode = opcode;
+    cur.ws_frag_orig_fin = u8::from(fin);
     true
 }
 
@@ -689,47 +734,86 @@ pub(crate) unsafe fn retain_capture_envelope(
     s.server.retained_at_ms = now;
 }
 
-/// Emit the next continuation fragment from the active slot's
-/// in-flight fragmentation. Frees `ws_frag_buf` and clears state on
-/// the final fragment (which carries the original `fin` bit).
+/// Send what fits of the message the active slot keeps, and let go of it with
+/// the last of it, which carries the original `fin` bit.
+///
+/// It waits while what went before it is still to go: an HTTP/3 stream that owes
+/// bytes has no room for it, and an HTTP/2 client that has given no window takes
+/// none.
 pub(crate) unsafe fn ws_emit_next_fragment(s: &mut HttpState) -> bool {
-    let max_chunk = ws_frag_max_chunk(s);
-    let (buf, total, offset, orig_fin) = {
-        let Some(cur) = cur_slot(s) else {
+    #[cfg(feature = "h3")]
+    if matches!(super::cur_phase(s), Phase::H3Tunnel) {
+        let idx = cur_slot(s).map_or(-1, |c| c.h3_stream);
+        if idx < 0 || super::h3::tunnel_busy(s, idx as usize) {
             return false;
-        };
-        (
-            cur.ws_frag_buf,
-            cur.ws_frag_total as usize,
-            cur.ws_frag_offset as usize,
-            cur.ws_frag_orig_fin,
-        )
-    };
-    if buf.is_null() || offset >= total {
-        return false;
+        }
     }
-
-    let remaining = total - offset;
+    let max_chunk = ws_frag_max_chunk(s);
+    let Some(cur) = cur_slot(s).filter(|c| !c.ws_frag_buf.is_null() && max_chunk != 0) else {
+        return false;
+    };
+    let offset = cur.ws_frag_offset as usize;
+    let remaining = cur.ws_frag_total as usize - offset;
     let chunk = remaining.min(max_chunk);
     let is_last = chunk == remaining;
-    let final_fin = is_last && orig_fin != 0;
+    let fin = is_last && cur.ws_frag_orig_fin != 0;
+    let opcode = if offset == 0 {
+        cur.ws_frag_opcode
+    } else {
+        ws::OP_CONTINUATION
+    };
+    let from = cur.ws_frag_buf.add(offset);
 
-    ws_queue_frame_fin(s, ws::OP_CONTINUATION, final_fin, buf.add(offset), chunk);
+    ws_queue_frame_fin(s, opcode, fin, from, chunk);
 
     if is_last {
-        let sys = &*s.syscalls;
-        heap_free(sys, buf);
-        if let Some(cur) = cur_slot_mut(s) {
-            cur.ws_frag_buf = core::ptr::null_mut();
-            cur.ws_frag_total = 0;
-            cur.ws_frag_offset = 0;
-            cur.ws_frag_opcode = 0;
-            cur.ws_frag_orig_fin = 0;
-        }
+        ws_drop_fragments(s);
     } else if let Some(cur) = cur_slot_mut(s) {
         cur.ws_frag_offset = (offset + chunk) as u16;
     }
     true
+}
+
+/// Let go of the message the active slot was sending in fragments, sent whole
+/// or not.
+pub(crate) unsafe fn ws_drop_fragments(s: &mut HttpState) {
+    let sys = s.syscalls;
+    if let Some(cur) = cur_slot_mut(s) {
+        if !cur.ws_frag_buf.is_null() {
+            heap_free(&*sys, cur.ws_frag_buf);
+            cur.ws_frag_buf = core::ptr::null_mut();
+        }
+        cur.ws_frag_total = 0;
+        cur.ws_frag_offset = 0;
+        cur.ws_frag_ms = 0;
+        cur.ws_frag_opcode = 0;
+        cur.ws_frag_orig_fin = 0;
+    }
+}
+
+/// Whether the active slot can see to the next frame its client sent: nothing
+/// is on its way out, or the frame needs no room there. A worker's client is
+/// heard while it reads slowly, and what it sends does not hold up the lane.
+///
+/// A CLOSE takes the place of a frame of which nothing has gone out: there is
+/// nothing more to say. One that has been begun is finished first.
+pub(crate) unsafe fn ws_may_process(s: &HttpState) -> bool {
+    let Some(cur) = cur_slot(s) else {
+        return false;
+    };
+    if cur.send_len == 0 || cur.recv_len == 0 {
+        return cur.recv_len != 0;
+    }
+    let Ok(Some(f)) = ws::parse_frame(cur.recv_buf, cur.recv_len as usize) else {
+        return false;
+    };
+    match f.opcode {
+        ws::OP_CLOSE => cur.send_offset == 0,
+        ws::OP_PONG | ws::OP_TEXT | ws::OP_BINARY | ws::OP_CONTINUATION => {
+            cur.ws_fan_out != 0 && f.masked && f.total() <= RECV_BUF_SIZE
+        }
+        _ => false,
+    }
 }
 
 /// Process WebSocket frames buffered in `recv_buf`. Returns `true` if a
@@ -754,7 +838,7 @@ pub(crate) unsafe fn ws_process_inbound(s: &mut HttpState) -> bool {
         }
     };
 
-    let total = frame.header_len as usize + frame.payload_len as usize;
+    let total = frame.total();
     if total > RECV_BUF_SIZE {
         // Frame won't fit in our receive buffer; close cleanly with
         // 1009 (Message Too Big) rather than reading partial data we
@@ -816,16 +900,19 @@ pub(crate) unsafe fn ws_process_inbound(s: &mut HttpState) -> bool {
                     return false;
                 }
             } else {
-                // Echo: send back as the same data opcode. Continuation
-                // frames keep the original opcode the peer chose; the
-                // echo pattern doesn't need to track fragmented messages
-                // because we mirror them frame-for-frame.
-                let echo_op = if frame.opcode == ws::OP_CONTINUATION {
-                    ws::OP_CONTINUATION
-                } else {
-                    frame.opcode
-                };
-                ws_queue_frame(s, echo_op, payload_ptr, frame.payload_len as usize);
+                // Echo: mirrored frame for frame, so a fragmented message needs
+                // no tracking. One that does not fit `send_buf` goes back in
+                // fragments of its own.
+                if !ws_queue_envelope_on_active(
+                    s,
+                    frame.opcode,
+                    frame.fin,
+                    payload_ptr,
+                    frame.payload_len as usize,
+                ) {
+                    ws::unmask(payload_ptr, frame.payload_len, &frame.mask_key);
+                    return false;
+                }
             }
         }
         _ => {
@@ -837,15 +924,9 @@ pub(crate) unsafe fn ws_process_inbound(s: &mut HttpState) -> bool {
     // Shift any bytes after this frame to the start of the buffer.
     let consumed = total;
     let leftover = len - consumed;
-    if leftover > 0 {
-        let mut i = 0;
-        while i < leftover {
-            *buf_ptr.add(i) = *buf_ptr.add(consumed + i);
-            i += 1;
-        }
-    }
+    core::ptr::copy(buf_ptr.add(consumed), buf_ptr, leftover);
     if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = leftover as u16;
+        cur.recv_len = leftover as u32;
     }
     true
 }
@@ -891,25 +972,73 @@ pub(crate) struct PendingWsEvent {
 /// Bounded header block reported with an admission request.
 const WS_ADMIT_HDR_MAX: usize = 1024;
 
+/// How long a decision may still come. The one who asked has been told no after
+/// half of it ([`WS_ADMIT_TIMEOUT_MS`]).
+const DECISION_LOST_MS: u64 = 2 * WS_ADMIT_TIMEOUT_MS;
+
+/// A request the application has not answered yet.
+///
+/// The answer names a connection by its id alone, and the client it was asked
+/// for may have left by then, and the id be another's. So one is noted until
+/// its answer comes, whoever is there to take it, and nobody else is asked for
+/// under the id before.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
+    /// When the application was asked. 0 in a free place, so zeroed state has
+    /// nothing but those.
+    at_ms: u64,
+    conn: u16,
+}
+
+/// The place to note a request in for the client on `conn`. `None` while one is
+/// out for the id, or as many are as there are places.
+fn place_to_ask(s: &mut HttpState, conn: u16) -> Option<usize> {
+    let now = s.server.now_ms;
+    let (mut place, mut asked, mut look_again) = (None, false, u64::MAX);
+    for (i, q) in s.server.ws_asked.iter_mut().enumerate() {
+        if now.saturating_sub(q.at_ms) >= DECISION_LOST_MS {
+            q.at_ms = 0;
+        }
+        if q.at_ms == 0 {
+            place = place.or(Some(i));
+        } else {
+            asked |= q.conn == conn;
+            look_again = look_again.min(q.at_ms + DECISION_LOST_MS);
+        }
+    }
+    if asked || place.is_none() {
+        super::super::wake_by(s, look_again);
+        return None;
+    }
+    place
+}
+
 /// Offer this slot's admission request on `ws_admit_out`.
 ///
 /// Returns true once the channel has taken it. Until then the request is
 /// offered again on later steps: dropping it because the channel was briefly
-/// full would leave the peer waiting on a decision nobody was ever asked for.
+/// full, or because an answer to the client before is still to come
+/// ([`Asked`]), would leave the peer waiting on a decision nobody was ever asked
+/// for.
 pub(crate) unsafe fn ws_offer_admission(s: &mut HttpState) -> bool {
     let chan = s.server.ws_admit_out_chan;
     if chan < 0 {
         return false;
     }
+    let conn = cur_conn_id(s);
+    let Some(place) = place_to_ask(s, conn) else {
+        return false;
+    };
     let sys = &*s.syscalls;
     let poll = (sys.channel_poll)(chan, 0x02);
     if poll <= 0 || (poll as u32 & 0x02) == 0 {
         return false;
     }
 
-    let conn = u32::from(cur_conn_id(s));
     let buf = cur_recv_buf_ptr(s);
-    let len = cur_recv_len(s) as usize;
+    // The head, and none of what may have come behind it: the application
+    // decides by these fields.
+    let len = cur_slot(s).map_or(0, |c| c.header_end_off as usize);
 
     // The request line's path, and the header block after it.
     let mut path_at = 0usize;
@@ -940,29 +1069,29 @@ pub(crate) unsafe fn ws_offer_admission(s: &mut HttpState) -> bool {
         *slot = *buf.add(hdr_start + k);
     }
 
-    let mut protocols = [0u8; WS_PROTOCOL_MAX * 4];
-    let proto_len = match ws::find_header_value(buf, len, b"Sec-WebSocket-Protocol") {
-        Some((off, n)) => {
-            let take = n.min(protocols.len());
-            for (k, slot) in protocols.iter_mut().enumerate().take(take) {
-                *slot = *buf.add(off + k);
-            }
-            take
-        }
-        None => 0,
-    };
+    // SAFETY: the head is `len` bytes at `buf`.
+    let head = core::slice::from_raw_parts(buf, len);
+    let offered = h1::find_header(head, b"sec-websocket-protocol").unwrap_or(&[]);
+    let proto_len = offered.len().min(WS_PROTOCOL_MAX * 4);
 
     let mut out = [0u8; WS_ADMIT_REQ_HDR + 256 + WS_ADMIT_HDR_MAX + WS_PROTOCOL_MAX * 4];
     let Some(total) = write_ws_admit_request(
-        conn,
+        u32::from(conn),
         &path[..path_len],
         &headers[..hdr_len],
-        &protocols[..proto_len],
+        &offered[..proto_len],
         &mut out,
     ) else {
         return false;
     };
-    (sys.channel_write)(chan, out.as_ptr(), total) == total as i32
+    if (sys.channel_write)(chan, out.as_ptr(), total) != total as i32 {
+        return false;
+    }
+    s.server.ws_asked[place] = Asked {
+        at_ms: s.server.now_ms.max(1),
+        conn,
+    };
+    true
 }
 
 /// Report a committed lifecycle fact on `ws_event_out`.
@@ -1097,56 +1226,88 @@ pub(crate) fn http_status_line(status: u16, out: &mut [u8]) -> usize {
     p
 }
 
-/// The outcome of looking for this slot's admission decision.
-pub(crate) enum AdmitPoll {
-    /// No decision for this connection yet.
-    Waiting,
-    /// Admitted, naming the subprotocol to echo (empty for none).
-    Accept([u8; WS_PROTOCOL_MAX], usize),
-    /// Refused, with the status and reason to answer.
-    Reject(u16, [u8; WS_REASON_MAX], usize),
-}
+/// The most decisions acted on in one step.
+const DECISIONS_PER_STEP: usize = 32;
 
-/// Read one admission decision addressed to `conn`.
+/// Read the decisions that have arrived, and act on each for the connection it
+/// names.
 ///
-/// A decision for another connection is left on the channel: slots are served
-/// in whatever order their peers arrive, and consuming another slot's answer
-/// would strand it.
-pub(crate) unsafe fn ws_poll_admission(s: &mut HttpState, conn: u32) -> AdmitPoll {
+/// One reader for all of them, ahead of the slots: the application answers in
+/// its own order, so a slot that read the channel for itself would take answers
+/// its neighbours wait for.
+pub(crate) unsafe fn drain_admissions(s: &mut HttpState) {
     let chan = s.server.ws_admit_in_chan;
     if chan < 0 {
-        return AdmitPoll::Waiting;
-    }
-    let sys = &*s.syscalls;
-    let poll = (sys.channel_poll)(chan, 0x01);
-    if poll <= 0 || (poll as u32 & 0x01) == 0 {
-        return AdmitPoll::Waiting;
+        return;
     }
     let mut buf = [0u8; WS_ADMIT_DEC_HDR + WS_PROTOCOL_MAX + WS_REASON_MAX];
-    let n = (sys.channel_read)(chan, buf.as_mut_ptr(), buf.len());
-    if n <= 0 {
-        return AdmitPoll::Waiting;
+    for _ in 0..DECISIONS_PER_STEP {
+        let sys = &*s.syscalls;
+        let whole = dev_channel_record_len(sys, chan);
+        if whole <= 0 {
+            return;
+        }
+        let n = (whole as usize).min(buf.len());
+        if (sys.channel_read)(chan, buf.as_mut_ptr(), n) != n as i32 {
+            return;
+        }
+        if whole as usize > n {
+            (sys.channel_discard)(chan, whole as usize - n);
+        }
+        let Some(view) = parse_ws_admit_decision(&buf[..n]) else {
+            continue;
+        };
+        let asked =
+            (s.server.ws_asked.iter_mut()).find(|q| q.at_ms != 0 && u32::from(q.conn) == view.conn);
+        let Some(asked) = asked else {
+            continue;
+        };
+        asked.at_ms = 0;
+        // The one it was asked for, who has waited, or another client by now.
+        let conn = asked.conn;
+        let waiting = find_slot_by_conn_id(s, conn).filter(|idx| {
+            let slot = &*s.server.slots.as_ptr().add(*idx);
+            slot.phase == Phase::WsAwaitAdmit && slot.ws_admit_sent != 0
+        });
+        let Some(idx) = waiting else {
+            continue;
+        };
+        let saved = s.server.cur_slot;
+        s.server.cur_slot = idx as i32;
+        ws_decided(s, Some((&view, &buf)));
+        s.server.cur_slot = saved;
     }
-    let Some(view) = parse_ws_admit_decision(&buf[..n as usize]) else {
-        return AdmitPoll::Waiting;
+    super::super::wake_next_pass(s);
+}
+
+/// The current slot's wait for a decision is over: `decision`, or none in time.
+pub(crate) unsafe fn ws_decided(
+    s: &mut HttpState,
+    decision: Option<(&super::super::ws_admit::WsAdmitDecView, &[u8])>,
+) {
+    let Some(cur) = cur_slot_mut(s) else {
+        return;
     };
-    if view.conn != conn {
-        // Not ours. It has been taken off the channel, so it cannot be
-        // returned; the slot it belongs to falls back on its own deadline
-        // rather than waiting forever for a record that no longer exists.
-        return AdmitPoll::Waiting;
+    if let Some((view, record)) = decision.filter(|(view, _)| view.accepted()) {
+        cur.phase = Phase::WsHandshake;
+        let accept = cur.ws_accept;
+        let protocol = &record[view.protocol_at..][..view.protocol_len.min(WS_PROTOCOL_MAX)];
+        ws_compose_accept(s, &accept, protocol);
+        return;
     }
-    if view.accepted() {
-        let mut protocol = [0u8; WS_PROTOCOL_MAX];
-        let take = view.protocol_len.min(WS_PROTOCOL_MAX);
-        protocol[..take].copy_from_slice(&buf[view.protocol_at..view.protocol_at + take]);
-        AdmitPoll::Accept(protocol, take)
-    } else {
-        let mut reason = [0u8; WS_REASON_MAX];
-        let take = view.reason_len.min(WS_REASON_MAX);
-        reason[..take].copy_from_slice(&buf[view.reason_at..view.reason_at + take]);
-        let status = if view.status == 0 { 403 } else { view.status };
-        AdmitPoll::Reject(status, reason, take)
+    // A refusal is an HTTP status, which the browser reports as a failed
+    // connection, and not a socket that opens and goes quiet.
+    cur.phase = Phase::DrainSend;
+    cur.ws_fan_out = 0;
+    match decision {
+        Some((view, record)) => {
+            let status = if view.status == 0 { 403 } else { view.status };
+            let mut line = [0u8; 32];
+            let n = http_status_line(status, &mut line);
+            let reason = &record[view.reason_at..][..view.reason_len.min(WS_REASON_MAX)];
+            build_error(s, &line[..n], reason);
+        }
+        None => build_error(s, b"503 Service Unavailable", b"No admission decision\n"),
     }
 }
 
@@ -1182,12 +1343,12 @@ pub(crate) unsafe fn ws_idle_policy(s: &mut HttpState) -> Option<StepReturn> {
         Some(c) => (c.inbound_ms, c.ws_ping_ms, c.send_len),
         None => return None,
     };
-    let elapsed = s.server.now_ms.saturating_sub(progress);
-    if elapsed >= limit {
+    if super::silent_for(s, progress, limit) {
         super::count_deadline(s, super::DeadlineKind::Idle);
         ws_begin_close(s, ws::CLOSE_GOING_AWAY);
         return Some(StepReturn::Burst);
     }
+    let elapsed = s.server.now_ms.saturating_sub(progress);
     // One ping per silence: a ping newer than the last progress is still
     // unanswered, so another would only add bytes to a socket that is not
     // reading them.
@@ -1201,7 +1362,6 @@ pub(crate) unsafe fn ws_idle_policy(s: &mut HttpState) -> Option<StepReturn> {
         }
         return Some(StepReturn::Burst);
     }
-    super::super::wake_after(s, progress, limit);
     if ping_ms <= progress && send_len == 0 {
         super::super::wake_after(s, progress, limit / 2);
     }

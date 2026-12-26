@@ -18,9 +18,9 @@
 //! ends through it.
 //!
 //! **Subsystems** — `routes`, `listeners`, `params`, `cache`, `response`,
-//! `body`, `ws`, `proxy` — each own one concern and are driven BY the front
-//! ends, so all three generations share them. A template renders identically on
-//! h1, h2 and h3 because `body` is the only thing that knows how.
+//! `body`, `ws`, `proxy`, `lane`, `peers` — each own one concern and are driven
+//! BY the front ends, so all three generations share them. A template renders
+//! identically on h1, h2 and h3 because `body` is the only thing that knows how.
 //!
 //! The dependency runs one way: a front end calls into a subsystem, a subsystem
 //! calls back only into the slot helpers here. The short `use` block below is
@@ -47,6 +47,7 @@ macro_rules! server_mod {
 // Subsystems of the core: each owns one concern and is driven by the
 // per-generation front ends below.
 server_mod!(
+    ahead,
     // Application fan-out is feature-gated: the `web` variant exists for
     // rp2350 flash, and a handler that forwards to a module the device does
     // not run is pure cost there. Every other variant carries it.
@@ -54,8 +55,11 @@ server_mod!(
     app,
     body,
     cache,
+    lane,
     listeners,
     params,
+    #[cfg(feature = "app")]
+    peers,
     proxy,
     reqbody,
     response,
@@ -144,11 +148,37 @@ pub(crate) mod session {
     }
 }
 
+/// The identity table's surface without an application: nobody asks who a
+/// client is, the port is not in the variant's manifest, and nothing is kept.
+#[cfg(not(feature = "app"))]
+pub(crate) mod peers {
+    use super::HttpState;
+
+    pub(crate) struct Peers {
+        pub(crate) unbound: u32,
+    }
+    impl Peers {
+        pub(crate) fn init(&mut self) {
+            self.unbound = 0;
+        }
+    }
+    pub(crate) unsafe fn resolve_port(_s: &mut HttpState) {}
+    pub(crate) unsafe fn drain(_s: &mut HttpState) {}
+    pub(crate) unsafe fn forget(_s: &mut HttpState, _conn_id: i32, _generation: Option<u16>) {}
+    pub(crate) unsafe fn seat(_s: &mut HttpState, _conn: u16, _generation: u16) {}
+}
+
 // What the core itself needs back from them. Short by design: everything else
 // flows the other way, from a subsystem reaching into the slot helpers below.
-use cache::{cache_release_for_route, CacheEntry, VarEntry};
+pub(crate) use ahead::RX_AHEAD_BUDGET;
+use ahead::{hold_or_shed, relay_ahead_end, relay_room, rx_ahead, rx_ahead_end, rx_room, Ahead};
+use cache::{cache_release_for_slot, CacheEntry, VarEntry};
 use fluxor_rt::StepReturn;
 use h1::step_active_slot;
+use lane::{
+    backend_ended, close_net_conn, close_net_conn_how, flush_closes, keep_lane, lane_wanted,
+    retire_id, write_close, LaneAge, OwedCloses,
+};
 #[cfg(feature = "dyn_tables")]
 use listeners::DynListeners;
 use listeners::{is_listen_port, pump_listeners};
@@ -170,17 +200,21 @@ server_mod!(
 );
 
 use super::connection::{
-    net_proto, stream_credit, NET_BUF_SIZE, NET_CMD_CLOSE, NET_CMD_SEND, NET_MSG_ACCEPTED,
-    NET_MSG_BOUND, NET_MSG_CLOSED, NET_MSG_CONNECTED, NET_MSG_DATA, NET_MSG_ERROR,
+    net_proto, stream_credit, stream_trace, NET_BUF_SIZE, NET_CMD_CLOSE, NET_CMD_SEND,
+    NET_MSG_ACCEPTED, NET_MSG_BOUND, NET_MSG_CLOSED, NET_MSG_CONNECTED, NET_MSG_DATA,
+    NET_MSG_ERROR, NET_MSG_PEER, NET_MSG_TRACE_CTX,
 };
+use super::dials::Dials;
 use super::wire;
 use super::HttpState;
 use super::{
-    dev_bind_port, dev_channel_flush, dev_channel_port, dev_csprng_fill, dev_input_flow_budget,
-    dev_log, dev_micros, dev_millis, dev_requester_tag, dev_self_index, dev_telemetry_enabled,
-    dev_telemetry_span, fmt_u32_raw, heap_alloc, heap_free, heap_realloc, msg_read, net_read_frame,
-    net_write_frame, p_u16, p_u32, p_u8, MSG_HDR_SIZE, NET_FRAME_HDR, POLL_ERR, POLL_HUP, POLL_IN,
+    dev_bind_port, dev_channel_flush, dev_channel_port, dev_channel_writable, dev_csprng_fill,
+    dev_input_flow_budget, dev_log, dev_micros, dev_millis, dev_requester_tag, dev_self_index,
+    dev_telemetry_enabled, dev_telemetry_span, fmt_u32_raw, heap_alloc, heap_free, msg_read,
+    net_read_frame, net_write_frame, p_u16, p_u32, p_u8, MSG_HDR_SIZE, NET_FRAME_HDR, POLL_ERR,
+    POLL_HUP, POLL_IN,
 };
+use net_proto::ErrorOf;
 
 // ── Sizes / capacities ─────────────────────────────────────────────────────
 //
@@ -233,6 +267,7 @@ const _: () = assert!(
     MAX_CONCURRENT_CONNS <= TCP_CONNS,
     "http slots cannot exceed the TCP table they serve"
 );
+
 const _: () = assert!(
     ARENA_WORKING_SET_CONNS <= MAX_CONCURRENT_CONNS,
     "the arena working set cannot exceed the slot table"
@@ -255,10 +290,13 @@ pub(crate) use table_consumer::{TableConsumer, TableSink};
 #[cfg_attr(not(feature = "dyn_tables"), allow(dead_code))]
 /// Key buffer for a table row — the `/dataplane/…` path that names it, and so
 /// its stable identity across upsert and remove. One bound for both consumers:
-/// they subscribe to sibling prefixes of the same store.
-pub(crate) const MAX_DYN_KEY: usize = 64;
-/// Input port carrying `peer_identity` records from `tls` (manifest: index 9).
-pub(crate) const PEER_IDENTITY_PORT_INDEX: u8 = 9;
+/// they subscribe to sibling prefixes of the same store. A host holds any key
+/// the store does; a board refuses the rows of longer ones, and counts them.
+pub(crate) const MAX_DYN_KEY: usize = if MAX_DYN_ROUTES > 8 {
+    super::abi::contracts::storage::handle::STORAGE_KEY_MAX
+} else {
+    64
+};
 
 #[cfg_attr(not(feature = "dyn_tables"), allow(dead_code))]
 /// Find the `;`-separated `tag=` field's value in a compact record.
@@ -298,17 +336,6 @@ pub(crate) fn dyn_u32(b: &[u8]) -> u32 {
         }
     }
     n
-}
-
-/// Decode one hex digit (`0-9a-fA-F`) for percent-unescaping request
-/// paths. Returns `None` for non-hex bytes.
-pub(crate) fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
 }
 
 // ── Phase machine ─────────────────────────────────────────────────────────
@@ -384,49 +411,15 @@ pub(crate) enum Phase {
 
     /// An HTTP/3 WebSocket tunnel's seat at the fan-out seam. In h3 mode the
     /// connection table is otherwise unused, so each RFC 9220 tunnel on a
-    /// fan-out route takes a slot: its `conn_id` is the tunnel's H3 stream
-    /// slot index (the identity `WsFrame` envelopes name), `h3_stream` points
-    /// back, and the session anchor treats it exactly as an h1 upgrade. Never
-    /// stepped by the h1 phase machine; `h3::step_mux` drives it.
+    /// fan-out route takes a slot: its `conn_id` is a number of the tunnel's own
+    /// (the identity `WsFrame` envelopes name), `h3_stream` points back, and
+    /// the session anchor treats it exactly as an h1 upgrade. Never stepped by
+    /// the h1 phase machine; `h3::step_mux` drives it.
     #[cfg(feature = "h3")]
     H3Tunnel = 26,
 
     Error = 255,
 }
-
-// ── Verified peers ────────────────────────────────────────────────────────
-
-/// Longest peer fingerprint retained, taken from the contract that defines the
-/// record rather than chosen here — a second opinion about a field's width is
-/// how the two drift apart.
-///
-/// A fingerprint longer than this is refused rather than truncated: half a
-/// fingerprint is not a weaker identity, it is a different one, and it can
-/// collide with somebody else's.
-pub(crate) const MAX_PEER_SVID: usize = crate::abi::contracts::net::peer_identity::MAX_FINGERPRINT;
-
-/// One verified peer, keyed by CONNECTION rather than by slot.
-///
-/// The identity does not arrive in step with the slot. `tls` emits it the
-/// moment a handshake completes, which can be before this module has processed
-/// the `MSG_ACCEPTED` for that connection, so an identity keyed by slot would
-/// find none and be dropped — and a dropped identity is not a visible error,
-/// it is a caller the application sees as anonymous.
-#[derive(Clone, Copy)]
-pub(crate) struct PeerEntry {
-    /// `-1` when free.
-    pub(crate) conn_id: i32,
-    pub(crate) svid: [u8; MAX_PEER_SVID],
-    pub(crate) len: u8,
-}
-
-/// A free entry. `conn_id = -1` and not zero, because zero is a valid
-/// connection id: a table left zeroed reads as "connection 0 is this peer".
-pub(crate) const PEER_EMPTY: PeerEntry = PeerEntry {
-    conn_id: -1,
-    svid: [0; MAX_PEER_SVID],
-    len: 0,
-};
 
 // ── Server state ──────────────────────────────────────────────────────────
 
@@ -452,6 +445,9 @@ pub(crate) struct ConnSlot {
     pub(crate) phase: Phase,
     pub(crate) matched_route: i8,
     pub(crate) recv_parsed: u8,
+    /// How much of `recv_buf` holds no end of a line, and so no end of the head
+    /// either (`h1::find_end`). 0 again for the next request.
+    pub(crate) head_looked: u16,
     pub(crate) req_path_len: u16,
     /// Method of the request currently being served, as a
     /// `wire::method` value. Set in `Phase::RecvRequest`,
@@ -460,6 +456,8 @@ pub(crate) struct ConnSlot {
     /// connection: a keep-alive connection serves many, and a stale
     /// method would suppress the body of the GET that followed a HEAD.
     pub(crate) req_method: u8,
+    /// 0 while the client may still send; [`PEER_FIN`] or [`PEER_GONE`] since
+    /// the transport said otherwise.
     pub(crate) peer_closed: u8,
     /// Keep-alive for the current request. Derived in
     /// `Phase::RecvRequest` from the version + `Connection:` header,
@@ -468,8 +466,6 @@ pub(crate) struct ConnSlot {
     /// Set to 1 when the matched route uses
     /// `HANDLER_WEBSOCKET_FANOUT` and the upgrade succeeded.
     pub(crate) ws_fan_out: u8,
-    /// 1 while this slot's upgrade is waiting on an admission decision.
-    pub(crate) ws_admit_pending: u8,
     /// 1 once the admission request has been handed to `ws_admit_out`.
     ///
     /// The request is offered until the channel takes it: a request dropped
@@ -484,8 +480,8 @@ pub(crate) struct ConnSlot {
     /// Kept because the request buffer is reused while the decision is
     /// outstanding, and the key it was derived from would be gone.
     pub(crate) ws_accept: [u8; 28],
-    /// When the wait for a decision began (`now_ms`, at least 1), against
-    /// `WS_ADMIT_TIMEOUT_MS`; 0 until the first step that waits.
+    /// When the wait to be asked for a decision and to get one began (`now_ms`,
+    /// at least 1), against `WS_ADMIT_TIMEOUT_MS`; 0 until its first step.
     pub(crate) ws_admit_since_ms: u64,
     /// The RFC 6455 close code observed for this connection, or 0 when it
     /// ended without one.
@@ -495,18 +491,14 @@ pub(crate) struct ConnSlot {
     /// fragment will carry `fin=1`; intermediate ones carry `fin=0`.
     pub(crate) ws_frag_orig_fin: u8,
     /// 1 while this slot is rendering bytes from a body-cache
-    /// entry (incremented on `cache_try_or_fetch::Hit` or
-    /// `cache_fetch_step::Ready`; decremented on transition out
-    /// of body emission via `cache_release_for_route`). Pair-flag
-    /// so over- or under-release can't happen if the slot enters
-    /// DrainSend more than once.
+    /// entry, which it holds until `cache_release_for_slot`.
     pub(crate) cache_retained: u8,
     /// 1 once a close-delimited body has ended short of its whole: the
     /// connection is reset rather than closed, since an orderly close is what
     /// tells the peer such a body is complete.
     pub(crate) cut_short: u8,
 
-    pub(crate) recv_len: u16,
+    pub(crate) recv_len: u32,
     /// Offset in `recv_buf` of the first byte after `\r\n\r\n` (or
     /// the start of the next pipelined request). 0 before parse.
     pub(crate) header_end_off: u16,
@@ -628,8 +620,8 @@ pub(crate) struct ConnSlot {
     /// 1 once at least one response has completed on this connection. Decides
     /// which limit an empty `RecvRequest` is measured against: a connection
     /// that has never sent a request is on the header clock, one between
-    /// requests is on the keepalive clock, and only the second kind is a
-    /// candidate for idle eviction.
+    /// requests is on the keepalive clock, and the second kind is the first to
+    /// give its slot to a new caller ([`evict_idle`]).
     pub(crate) served: u8,
     pub(crate) req_path: [u8; MAX_PATH],
     /// Heap-allocated request buffer. Allocated by
@@ -638,7 +630,8 @@ pub(crate) struct ConnSlot {
     /// the slot table can scale to thousands of connections without
     /// reserving 8 KB × N permanent memory.
     pub(crate) recv_buf: *mut u8,
-    pub(crate) recv_cap: u16,
+    /// `RECV_BUF_SIZE`, or more while the connection reads ahead (`ahead`).
+    pub(crate) recv_cap: u32,
 
     /// Heap-allocated response buffer; lifecycle parallels `recv_buf`.
     pub(crate) send_buf: *mut u8,
@@ -646,35 +639,31 @@ pub(crate) struct ConnSlot {
 
     /// HTTP/2 connection state. Heap-allocated lazily on the h2c
     /// preface (or h2-via-ALPN entry); null while the slot is in
-    /// h1 mode or idle. Sized at ~3 KB on aarch64 (4 streams + WS
-    /// reassembly buffer), so making it lazy saves ~3 MB on a
-    /// 1024-slot table for h1-only workloads.
+    /// h1 mode or idle. The stream table and the WebSocket reassembly buffer
+    /// make it 6 KB on aarch64 and 3 KB on a board, which h1 connections do
+    /// not pay for.
     #[cfg(feature = "h2")]
     pub(crate) h2: *mut h2::H2State,
 
-    // ── WebSocket fan-out fragmentation state ──────────────────────
+    // ── The WebSocket message being sent ──────────────────────────
     //
-    // When a WsFrame envelope read from `ws_in` carries a payload
-    // larger than `SEND_BUF_SIZE - WS_FRAG_HDR_RESERVE`, it can't
-    // fit as a single wire frame. The first fragment is queued
-    // immediately with the original opcode and `fin=0`; subsequent
-    // chunks ride out as `CONTINUATION` frames over later step()
-    // iterations. `ws_frag_buf` holds the source payload until the
-    // final fragment is queued, then is freed.
-    /// Heap-allocated copy of the source payload during fragmentation.
-    /// `null` outside fragmentation. Size = `ws_frag_total` bytes.
+    // One that does not go out in a single frame, since it is larger than one
+    // may be here or its client takes nothing just now, is kept until it is
+    // sent. What is left of it follows as `CONTINUATION` frames.
+    /// The message, on the heap. `null` when none is kept.
     pub(crate) ws_frag_buf: *mut u8,
-    /// Total source payload length (bytes still belonging to the
-    /// in-flight logical message). 0 when no fragmentation in flight.
+    /// Its length.
     pub(crate) ws_frag_total: u16,
-    /// Bytes already queued in earlier fragments. Next fragment
-    /// starts at `ws_frag_buf + ws_frag_offset`.
+    /// How much of it has gone out.
     pub(crate) ws_frag_offset: u16,
-    /// Original opcode (BINARY/TEXT) the source frame carried, used
-    /// only on the first fragment; subsequent fragments carry
-    /// `OP_CONT (0x0)`.
+    /// Since when it is kept, as `now_ms` counts it, never 0. 0 when none is.
+    pub(crate) ws_frag_ms: u32,
+    /// Its opcode, which only the first frame carries.
     pub(crate) ws_frag_opcode: u8,
-    _slot_pad1: [u8; 3],
+    /// The client is too slow for what a worker has to send it, and is let go
+    /// ([`ws::ws_must_close`]).
+    pub(crate) ws_behind: u8,
+    _slot_pad1: [u8; 2],
 
     // ── Retention replay state ─────────────────────────────────────
     //
@@ -750,46 +739,75 @@ pub(crate) struct ConnSlot {
     // match dials an upstream backend and relays bytes both ways
     // within this slot's existing `recv_buf` (client→backend) and
     // `send_buf` (backend→client) windows — no extra arenas.
-    /// Upstream backend conn id latched from `MSG_CONNECTED`; `-1`
-    /// when no backend conn is dialed / open.
+    /// The backend's connection; `-1` while there is none.
     pub(crate) backend_conn_id: i32,
-    /// Dyn-route index driving this relay (`-1` = static proxy route
-    /// or none). Used to advance `rr_cursor` + reselect on failover.
-    pub(crate) proxy_dyn_idx: i16,
     /// The selected backend's authority, `host[:port]`, for the (re)dial.
     pub(crate) proxy_be: [u8; routes::MAX_BACKEND_AUTHORITY],
     pub(crate) proxy_be_len: u8,
-    /// Client's source address for `X-Forwarded-For`. 0 (`0.0.0.0`)
-    /// when unknown — the net layer's `MSG_ACCEPTED` carries only
-    /// `[conn_id][local_port]`, not the peer address (P1 correction),
-    /// so this stays 0 in production until a peer-address surface
-    /// lands. The XFF injection path itself is real and exercised.
-    pub(crate) client_ip: u32,
-    /// Wall-clock ms the current dial started (connect timeout).
-    pub(crate) proxy_connect_start_ms: u32,
-    /// Connect attempts made so far (0 = first). Retry budget is 1.
-    pub(crate) proxy_attempt: u8,
-    /// 1 once demux latched `MSG_CONNECTED` for our pending dial.
-    pub(crate) proxy_connected: u8,
-    /// The answer of a connect `MSG_ERROR` demux saw for our pending dial
-    /// (negative), or 0 while none has come.
+    /// The client's address (`MSG_PEER`), for `X-Forwarded-For`: IPv4 in the
+    /// first four bytes, network order. `client_family` says which it is, or
+    /// 0 when the transport reported none.
+    pub(crate) client_addr: [u8; 16],
+    pub(crate) client_family: u8,
+    /// The dial whose answer the slot waits for; `DIAL_NONE` while it waits for
+    /// none. Its answer, should it come after that, is nobody's.
+    pub(crate) proxy_dial: net_proto::DialId,
+    /// Why the transport opened no connection for it, negative; 0 while it has
+    /// not said so.
     pub(crate) proxy_connect_err: i8,
-    /// Redials of the dial in flight that the transport refused as busy,
-    /// and the clock (ms) the next may go at.
+    /// Backends asked before this one. There is one retry.
+    pub(crate) proxy_attempt: u8,
+    /// When the slot turned to this backend (`now_ms`), for the connect timeout.
+    pub(crate) proxy_connect_start_ms: u64,
+    /// How many of its dials the transport refused as busy, and when the next may
+    /// go (`now_ms`).
+    pub(crate) proxy_dial_due_ms: u64,
     pub(crate) proxy_dial_retries: u8,
-    pub(crate) proxy_dial_due_ms: u32,
-    /// 1 once the backend peer closed (`MSG_CLOSED` on `backend_conn_id`).
+    /// 1 once the backend closed. `backend_conn_id` is then `-1`: the id has
+    /// been given back.
     pub(crate) backend_closed: u8,
-    /// Read cursor into `recv_buf` for the client→backend body relay.
-    pub(crate) proxy_creq_off: u16,
-    _proxy_pad: u8,
+    /// How far into its answer the backend is (`proxy::note_answer`).
+    pub(crate) proxy_answer: super::wire::h1::AnswerStart,
+    /// What the relay does with client bytes (`proxy::RELAY_*`).
+    pub(crate) proxy_relay: u8,
+    /// `recv_buf[proxy_creq_off..proxy_creq_end]` belongs to the request
+    /// being relayed and is owed to the backend. Past `proxy_creq_end` the
+    /// framing has not been read yet.
+    pub(crate) proxy_creq_off: u32,
+    pub(crate) proxy_creq_end: u32,
 
-    /// Send credit for the client connection and for the proxy backend, both
-    /// zero (off) until the transport grants `net_proto::flag::CREDIT` on the
-    /// connection's own `MSG_ACCEPTED` / `MSG_CONNECTED`.
+    // ── Inbound hold ───────────────────────────────────────────────
+    /// When the demux first found a frame of this connection's that
+    /// `recv_buf` has no room for, or when some of what was in it was last
+    /// used up since; 0 while it holds none. Until it is taken nothing behind
+    /// it on the lane is read (`hold_or_shed`).
+    pub(crate) rx_held_ms: u64,
+    /// `recv_len` as it was at `rx_held_ms`.
+    pub(crate) rx_held_len: u32,
+    /// The connection ends with the response in hand, so what the peer still
+    /// sends is read and dropped rather than held on the shared lane.
+    pub(crate) rx_discard: u8,
+    /// 1 while `net_out` has no room for what the slot has to write.
+    pub(crate) out_refused: u8,
+    /// Steps read ahead for the answer to its dial (`ahead`).
+    pub(crate) rx_ahead_steps: u8,
+    /// What was last read ahead was for the sake of the others, and all of it is
+    /// to be used (`ahead::rx_room`).
+    pub(crate) rx_ahead_late: u8,
+    /// What the backend it relays has sent, past what `send_buf` holds.
+    pub(crate) ahead: Ahead,
+
+    /// Send credit, off until the transport grants `net_proto::flag::CREDIT`
+    /// on the connection's own `MSG_ACCEPTED`. A server that relays asks for
+    /// none (`listeners::bind_payload`), nor does it for a backend.
     pub(crate) credit: SendCredit,
-    pub(crate) backend_credit: SendCredit,
 }
+
+/// The client has finished sending. It may still be reading.
+pub(crate) const PEER_FIN: u8 = 1;
+/// The client's connection has ended. Nothing reaches it any more, and its id
+/// is about to be another's.
+pub(crate) const PEER_GONE: u8 = 2;
 
 /// One connection's send credit (`stream_credit`). While `on`, every
 /// `CMD_SEND` for the connection stays inside `limit`, the stream offset the
@@ -798,6 +816,10 @@ pub(crate) struct ConnSlot {
 /// sends and closes share. Off, sends go out as they always did. The limit
 /// starts at 0: the transport queues the first credit right behind the
 /// grant, before any data could be owed.
+///
+/// A credit report comes on the lane behind whatever the connection's peer
+/// sent before it, so a connection out of credit goes on reading to reach it
+/// ([`rx_ahead`]).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SendCredit {
@@ -806,7 +828,10 @@ pub(crate) struct SendCredit {
     /// The offset sends may reach, mod 2^32.
     pub(crate) limit: u32,
     pub(crate) on: u8,
-    _pad: [u8; 3],
+    /// Bytes for the connection were kept back for want of credit, and none
+    /// has come since: its peer is not reading what it is sent.
+    pub(crate) unread: u8,
+    _pad: [u8; 2],
 }
 
 impl SendCredit {
@@ -837,6 +862,9 @@ impl SendCredit {
         if self.on != 0 && limit.wrapping_sub(self.limit) < 0x8000_0000 {
             self.limit = limit;
         }
+        if self.room(1) != 0 {
+            self.unread = 0;
+        }
     }
 }
 
@@ -860,152 +888,27 @@ unsafe fn slot_init_zero(slot: &mut ConnSlot) {
     slot.matched_route = -1;
     slot.file_index = -1;
     slot.fs_file = -1;
-    // Proxy relay sentinels — a zero-fill leaves these at 0, which is
-    // a *valid* conn id / route index, so they must be re-set to -1.
+    // Proxy relay sentinel — a zero-fill leaves it at 0, which is a
+    // *valid* conn id, so it must be re-set to -1.
     slot.backend_conn_id = -1;
-    slot.proxy_dyn_idx = -1;
     slot.h3_stream = -1;
     session::slot_init(slot);
 }
 
-/// Drain every pending `peer_identity` record onto its connection.
-///
-/// Bounded per step so a burst cannot starve the protocol work: identities are
-/// small and one per handshake, and whatever is left is read on the next tick.
-///
-/// # Safety
-/// Single-threaded module step; `s` is the live module state.
-pub(crate) unsafe fn drain_peer_identities(s: &mut HttpState) {
-    use crate::abi::contracts::net::peer_identity as pid;
-    const PER_STEP: usize = 8;
-    let chan = s.server.peer_chan;
-    if chan < 0 {
-        return;
-    }
-    let sys = &*s.syscalls;
-    let rounds = rounds_for_grant(
-        dev_input_flow_budget(sys, PEER_IDENTITY_PORT_INDEX),
-        pid::MAX_TOTAL,
-        PER_STEP,
-        64,
-    );
-    for _ in 0..rounds {
-        let poll = (sys.channel_poll)(chan, POLL_IN);
-        if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-            return;
-        }
-        // Sized from the contract, so the buffer holds the largest record the
-        // layout admits. One too small is not a short read: the length check
-        // fails, no identity binds, and the undelivered bytes desync whatever
-        // follows.
-        let mut buf = [0u8; pid::MAX_TOTAL];
-        let n = (sys.channel_read)(chan, buf.as_mut_ptr(), buf.len());
-        if n <= 0 {
-            return;
-        }
-        // The contract's accessor rather than literal offsets: this module does
-        // not own the layout, and a reader counting somebody else's bytes is
-        // invisible to review and to the compiler when a field moves.
-        let Some((msg_type, plen)) =
-            pid::frame_parts(&buf[..n as usize]).map(|(t, p)| (t, p.len()))
-        else {
-            continue;
-        };
-        if msg_type != pid::MSG_PEER_IDENTITY {
-            continue;
-        }
-        // A record that arrives and binds NOTHING presents exactly as
-        // plaintext: the application sees an anonymous caller either way.
-        // Counted rather than logged — one line per handshake is noise, and a
-        // counter is the same evidence without it.
-        if note_peer_identity(s, &buf[pid::FRAME_HDR..pid::FRAME_HDR + plen]) {
-            s.server.peers_bound = s.server.peers_bound.wrapping_add(1);
-        } else {
-            s.server.peers_unbound = s.server.peers_unbound.wrapping_add(1);
-        }
-    }
-    // Every round taken: records left are read next pass.
-    super::wake_next_pass(s);
-}
-
-/// The verified peer fingerprint bound to `conn_id`, if any.
-///
-/// Looked up by connection rather than passed down, because both HTTP
-/// generations reach the envelope writer by different paths and the identity is
-/// a property of the connection either way.
-#[cfg(feature = "app")]
-pub(crate) unsafe fn peer_svid(s: &HttpState, conn_id: u16) -> Option<&[u8]> {
-    for i in 0..MAX_CONCURRENT_CONNS {
-        let e = &*s.server.peers.as_ptr().add(i);
-        if e.conn_id == i32::from(conn_id) && e.len > 0 {
-            return Some(&e.svid[..e.len as usize]);
-        }
-    }
-    None
-}
-
-/// Forget the peer bound to `conn_id`. Called when the connection ends:
-/// connection ids are RECYCLED, and an identity left behind would authenticate
-/// the next holder of the id as the previous one.
-pub(crate) unsafe fn forget_peer(s: &mut HttpState, conn_id: i32) {
-    for i in 0..MAX_CONCURRENT_CONNS {
-        let e = &mut *s.server.peers.as_mut_ptr().add(i);
-        if e.conn_id == conn_id {
-            *e = PEER_EMPTY;
-        }
-    }
-}
-
-/// Record a verified peer identity against its connection.
-///
-/// Whether a record binds at all is the contract's decision, not this
-/// module's: `fingerprint` yields bytes only for a handshake that succeeded,
-/// whose chain validated, and whose peer proved possession of the key. A
-/// certificate that was merely presented is a different fact from a peer that
-/// was authenticated, and treating the first as the second is the
-/// confused-deputy shape mutual TLS exists to close.
-pub(crate) unsafe fn note_peer_identity(s: &mut HttpState, payload: &[u8]) -> bool {
-    use crate::abi::contracts::net::peer_identity as pid;
-    if payload.len() < pid::PAYLOAD_FIXED {
-        return false;
-    }
-    let conn_id = i32::from(pid::conn_id(payload));
-    let fingerprint = pid::fingerprint(payload);
-
-    // Always CLEAR first: a record that does not bind an identity, for a
-    // connection that previously had one, must REMOVE it — a renegotiation
-    // that downgrades the peer must not leave the old identity standing.
-    forget_peer(s, conn_id);
-    let Some(fp) = fingerprint else {
-        return false;
-    };
-    if fp.len() > MAX_PEER_SVID {
-        return false;
-    }
-    for i in 0..MAX_CONCURRENT_CONNS {
-        let e = &mut *s.server.peers.as_mut_ptr().add(i);
-        if e.conn_id >= 0 {
-            continue;
-        }
-        e.conn_id = conn_id;
-        e.svid[..fp.len()].copy_from_slice(fp);
-        e.len = fp.len() as u8;
-        return true;
-    }
-    false
-}
-
 /// Free a slot's heap allocations (recv_buf, send_buf, h2),
 /// zero its metadata, and clear its bit in the ready bitmap.
-/// Called from `free_slot` (close path) and as the cleanup half
-/// of `alloc_free_slot` when a buffer's allocation fails.
+/// Called from `reset_connection`, where every path that ends a connection
+/// arrives, and for the seat of an HTTP/3 tunnel.
 unsafe fn slot_release_buffers(s: &mut HttpState, idx: usize) {
     // Connection ids are RECYCLED, so the peer bound to this one must go with
     // it — otherwise the next holder of the id inherits somebody's identity.
+    // The record of a session still to come on the id is not this one's.
     {
-        let cid = (*s.server.slots.as_ptr().add(idx)).conn_id;
-        if cid >= 0 {
-            forget_peer(s, cid);
+        let slot = &*s.server.slots.as_ptr().add(idx);
+        let (conn_id, generation) = (slot.conn_id, slot.session_generation);
+        if conn_id >= 0 {
+            s.server.slots_held -= 1;
+            peers::forget(s, conn_id, Some(generation));
         }
     }
     // An anchored session owes its workers a detach, for the same reason
@@ -1015,6 +918,8 @@ unsafe fn slot_release_buffers(s: &mut HttpState, idx: usize) {
     // application is told it is over, whichever path ended it.
     #[cfg(feature = "app")]
     app::on_slot_release(s, idx);
+    #[cfg(feature = "h2")]
+    h2::release_conn(s, idx);
     #[cfg(all(feature = "app", feature = "h2"))]
     h2::on_conn_release(s, idx);
     // A connection that opened owes a committed closure. Reported here, where
@@ -1048,32 +953,20 @@ unsafe fn slot_release_buffers(s: &mut HttpState, idx: usize) {
     if s.server.file_chan_owner == idx as i16 {
         s.server.file_chan_owner = -1;
     }
-    // Same for a serialised proxy connect owned by this slot — a slot
-    // freed mid-dial must not wedge the connect serialisation.
-    if s.server.proxy_connect_owner == idx as i16 {
-        s.server.proxy_connect_owner = -1;
-    }
     // If this slot was the current fan-out winner, clear the
     // pointer so the next subscriber doesn't immediately self-close
     // against a stale index.
     if s.server.latest_fanout_slot == idx as i32 {
         s.server.latest_fanout_slot = -1;
     }
-    // If this slot was retaining a body-cache entry (mid-emission
-    // close), release the retain so the entry can be evicted.
-    {
-        let slot = &*s.server.slots.as_ptr().add(idx);
-        if slot.cache_retained != 0 && slot.matched_route >= 0 {
-            let route_idx = slot.matched_route;
-            cache_release_for_route(s, route_idx as u8);
-            let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-            slot.cache_retained = 0;
-        }
-    }
+    // Closed in the middle of a cached body.
+    cache_release_for_slot(s, idx);
+    relay_ahead_end(s, idx);
     let sys = s.syscalls;
     let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
     if !slot.recv_buf.is_null() {
         heap_free(&*sys, slot.recv_buf);
+        s.server.rx_ahead -= slot.recv_cap - RECV_BUF_SIZE as u32;
         slot.recv_buf = core::ptr::null_mut();
         slot.recv_cap = 0;
     }
@@ -1096,6 +989,7 @@ unsafe fn slot_release_buffers(s: &mut HttpState, idx: usize) {
         slot.ws_frag_buf = core::ptr::null_mut();
         slot.ws_frag_total = 0;
         slot.ws_frag_offset = 0;
+        slot.ws_frag_ms = 0;
     }
     // And for application records held for a connection slow to take them.
     #[cfg(feature = "app")]
@@ -1107,9 +1001,8 @@ unsafe fn slot_release_buffers(s: &mut HttpState, idx: usize) {
     ready_clear(s, idx);
 }
 
-/// Allocate the per-slot heap buffers. Returns `false` on
-/// allocation failure — caller is expected to release any partial
-/// allocation via `slot_release_buffers` and close the conn.
+/// Allocate the per-slot heap buffers. Returns `false`, with nothing
+/// allocated, when the arena has no room for both.
 unsafe fn slot_acquire_buffers(s: &mut HttpState, idx: usize) -> bool {
     let sys = s.syscalls;
     let recv = heap_alloc(&*sys, RECV_BUF_SIZE as u32);
@@ -1123,7 +1016,7 @@ unsafe fn slot_acquire_buffers(s: &mut HttpState, idx: usize) -> bool {
     }
     let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
     slot.recv_buf = recv;
-    slot.recv_cap = RECV_BUF_SIZE as u16;
+    slot.recv_cap = RECV_BUF_SIZE as u32;
     slot.send_buf = send;
     slot.send_cap = SEND_BUF_SIZE as u16;
     true
@@ -1150,9 +1043,9 @@ pub(crate) struct ServerState {
     /// Slot index that currently owns `file_chan` (-1 = free). A
     /// handler that needs the channel calls `try_acquire_file_chan`
     /// to claim it; if another slot is mid-fetch, the caller stalls
-    /// in `DispatchRoute` and retries on the next tick. Released on
-    /// transition to `DrainSend` (fetch / body-send complete) and
-    /// in `slot_release_buffers` (any close path).
+    /// in `DispatchRoute` and retries on the next tick. Released as soon as
+    /// nothing more is read from it (`cache::release_body_source`), and in
+    /// `slot_release_buffers` (any close path).
     pub(crate) file_chan_owner: i16,
     _file_chan_pad: [u8; 2],
     /// `stream_select` handle bound on the `file_data` input port, through
@@ -1167,10 +1060,8 @@ pub(crate) struct ServerState {
     pub(crate) ws_admit_out_chan: i32,
     /// Where admission decisions arrive.
     pub(crate) ws_admit_in_chan: i32,
-    /// Where verified peer identities arrive, or `-1` when the graph left the
-    /// port unwired. Unwired is the plaintext deployment and is silent, not an
-    /// error: every request is simply anonymous.
-    pub(crate) peer_chan: i32,
+    /// The admission requests still to be answered.
+    pub(crate) ws_asked: [ws::Asked; MAX_CONCURRENT_CONNS],
     /// Where committed lifecycle facts are reported.
     pub(crate) ws_event_out_chan: i32,
     /// Input channel for `ws_in` (manifest port in[3]). Carries
@@ -1212,8 +1103,6 @@ pub(crate) struct ServerState {
     /// `post_params` and server-wide, so every connection's dispatch keys
     /// off one answer rather than re-deriving it per request.
     pub(crate) unrouted_mode: u8,
-    pub(crate) cache_count: u8,
-    pub(crate) cache_tick: u8,
     /// Telemetry-variable count. Updates arrive on `var_chan` and
     /// apply to every connection's template render — vars are
     /// shared so two concurrent renders see the same snapshot.
@@ -1235,11 +1124,9 @@ pub(crate) struct ServerState {
     pub(crate) body_pool: *mut u8,
     pub(crate) body_pool_cap: u32,
     pub(crate) draining: u8,
-    /// Set to `1` after the IP module's `MSG_BOUND` arrives. Gates
-    /// `demux_inbound` so it stays dormant during the bind sequence
-    /// (Init → Binding → WaitBound) but stays active once binding
-    /// has succeeded — even if slot 0 cycles Init → assigned →
-    /// Init → assigned through subsequent connections.
+    /// Set to `1` once the transport has answered this server's own bind.
+    /// Until then a `MSG_BOUND` for its port is that answer, and slot 0, which
+    /// asked, serves nobody.
     pub(crate) bound: u8,
 
     /// Per-connection slot table. Each slot can independently be in
@@ -1247,17 +1134,8 @@ pub(crate) struct ServerState {
     /// the first free slot, the close path resets the slot back to
     /// free.
     pub(crate) slots: [ConnSlot; MAX_CONCURRENT_CONNS],
-    /// Verified peers, by connection. One per concurrent connection — a
-    /// connection can only have one peer.
-    pub(crate) peers: [PeerEntry; MAX_CONCURRENT_CONNS],
-    /// Peer records that bound an identity, and those that did not.
-    ///
-    /// The second is the load-bearing one: non-zero on a listener configured
-    /// for mutual TLS means callers are reaching the application anonymous.
-    /// Nothing at request level shows that — the request succeeds, and the
-    /// application simply never learns who made it.
-    pub(crate) peers_bound: u32,
-    pub(crate) peers_unbound: u32,
+    /// Verified peers, by connection and session.
+    pub(crate) peers: peers::Peers,
     /// id 18 `requests_total` — every HTTP/1 request whose response fully
     /// drained, including those whose span was not sampled, so the rate it
     /// yields does not shrink when sampling tightens.
@@ -1282,9 +1160,8 @@ pub(crate) struct ServerState {
     /// iterator should call `step_active_slot` for slot `i` this
     /// tick. Allocating a slot via `alloc_free_slot` sets the bit;
     /// freeing it via `slot_release_buffers` clears it. Slot 0
-    /// stays set during the boot bind sequence
-    /// (Init → Binding → WaitBound) and the WaitBound→WaitAccept
-    /// transition clears it. This makes per-tick cost O(active)
+    /// is set from the start, to ask for the port, and the answer
+    /// clears it. This makes per-tick cost O(active)
     /// instead of O(MAX_CONCURRENT_CONNS).
     pub(crate) ready_bits: [u64; READY_BITS_WORDS],
 
@@ -1364,25 +1241,31 @@ pub(crate) struct ServerState {
     pub(crate) routes_scratch: [u8; DYN_SCRATCH],
 
     // ── Proxy relay bookkeeping ────────────────────────────────────
-    /// Slot index owning the in-flight proxy `CONNECT` handshake, or
-    /// `-1`. `MSG_CONNECTED`/`MSG_ERROR` carry only `[conn_id][tag]`
-    /// and the tag is the module index (identical across slots), so
-    /// the CONNECT→CONNECTED window is serialised — demux correlates
-    /// the reply to this owner. Mirrors `file_chan_owner`; the relay
-    /// itself (the long part) runs concurrently across slots.
-    pub(crate) proxy_connect_owner: i16,
-    _proxy_owner_pad: [u8; 2],
+    /// The dials to backends. One may outlive the request it was made for.
+    pub(crate) dials: Dials,
+    /// Bytes still on `net_in` of a data frame that did not fit its slot
+    /// whole, and the connection they belong to. They lead the channel, with
+    /// no header of their own.
+    pub(crate) rx_rest: u16,
+    pub(crate) rx_rest_conn: u16,
+    /// How old what is still on `net_in` may be, and who holds it there.
+    pub(crate) lane: LaneAge,
+    /// Closes that `net_out` had no room for.
+    pub(crate) closes: OwedCloses,
+    /// Heap bytes held to read ahead with (`ahead`), at most
+    /// [`RX_AHEAD_BUDGET`].
+    rx_ahead: u32,
     /// Cumulative failover retries (`http.proxy.retries`). A reader
     /// surfaces this via telemetry, never a store key.
     pub(crate) proxy_retries: u32,
     /// Cumulative relay 5xx responses (`http.proxy.5xx`).
     pub(crate) proxy_5xx: u32,
 
-    /// The next h1 request generation: the stream half of an h1 exchange's
-    /// id. Connection ids are recycled by the transport, so a connection
-    /// released with an exchange still open can be followed by a new peer
-    /// holding the same id; the generation keeps a late answer to the first
-    /// from reaching the second. On the server rather than the slot because
+    /// The number the next exchange is given, on every generation: the stream
+    /// half of its id. Connection ids are recycled by the transport, so a
+    /// connection released with an exchange still open can be followed by a
+    /// new peer holding the same id; the number keeps a late answer to the
+    /// first from reaching the second. On the server and not the slot because
     /// `slot_release_buffers` zeroes the slot exactly when the id is about to
     /// be reused.
     #[cfg(feature = "app")]
@@ -1520,11 +1403,15 @@ pub(crate) struct ServerState {
     pub(crate) conns_timeout_header: u32,
     pub(crate) conns_timeout_idle: u32,
     pub(crate) conns_timeout_stall: u32,
-    /// An accept found no free slot and took the longest-idle keepalive
-    /// connection's instead (`http.conns.evicted.idle`, id 23). A new caller
-    /// is never refused in favour of a silent one.
+    /// An accept found no free slot and took that of a connection with nothing
+    /// to be served instead (`http.conns.evicted.idle`, id 23; [`evict_idle`]).
+    /// A new caller is never refused in favour of a silent one.
     pub(crate) conns_evicted_idle: u32,
-    /// Most slots allocated at once since boot. Reported in the `[http]
+    /// How many slots hold a connection. `alloc_free_slot` and
+    /// `slot_release_buffers` keep it: every idle connection asks for it on
+    /// every step (`keepalive_limit_ms`), which is no place to count them.
+    pub(crate) slots_held: u16,
+    /// Most slots held at once since boot. Reported in the `[http]
     /// state` heartbeat beside the live count, so a capture shows both what
     /// the table is carrying now and the peak it had to carry.
     pub(crate) slots_high_water: u16,
@@ -1594,6 +1481,7 @@ pub(crate) unsafe fn ready_clear(s: &mut HttpState, idx: usize) {
 /// Find the slot whose `conn_id` matches `conn_id`. Returns `None`
 /// when no slot owns that conn id (e.g. an MSG_DATA arrived for a
 /// peer that already closed and got pruned).
+#[inline(never)]
 pub(crate) unsafe fn find_slot_by_conn_id(s: &HttpState, conn_id: u16) -> Option<usize> {
     let needle = conn_id as i32;
     for i in 0..MAX_CONCURRENT_CONNS {
@@ -1629,10 +1517,7 @@ pub(crate) unsafe fn find_slot_by_conn_id(s: &HttpState, conn_id: u16) -> Option
 /// counts the drop — an unaddressable envelope becomes a visible loss rather
 /// than an invisible delivery to the wrong peer.
 pub(crate) unsafe fn find_sentinel_ws_fanout_slot(s: &HttpState) -> Option<usize> {
-    let is_live_fanout = |i: usize| -> bool {
-        let slot = &*s.server.slots.as_ptr().add(i);
-        slot.conn_id >= 0 && slot.ws_fan_out != 0
-    };
+    let is_live_fanout = |i: usize| ws::has_fan_out_socket(s, i);
     // The most recent fan-out upgrade, when it is still live: the connection a
     // producer-first bundle is for.
     let latest = if s.server.ws_multi_client == 0 {
@@ -1709,14 +1594,12 @@ pub(crate) unsafe fn alloc_free_slot(
     // are unactionable: "connections are being refused" does not say whether
     // to raise the slot table or the arena, and raising the wrong one changes
     // nothing while looking like a fix.
-    // Table full: before refusing, reclaim the longest-idle keepalive
-    // connection. A slot holding a connection that has finished its last
-    // request and buffered nothing since is occupancy, not work, and a new
-    // caller outranks it. Only when no such slot exists is the accept
-    // refused.
+    // Table full: before refusing, take the slot of a connection that has
+    // nothing to be served. It is occupancy, not work, and a new caller
+    // outranks it.
     let chosen = match chosen {
         Some(i) => Some(i),
-        None => evict_idle_keepalive(s),
+        None => evict_idle(s),
     };
     let idx = match chosen {
         Some(i) => i,
@@ -1749,39 +1632,46 @@ pub(crate) unsafe fn alloc_free_slot(
     slot.deadline_phase = Phase::Init as u8;
     slot.served = 0;
     ready_set(s, idx);
-    let live = active_slot_count(s) as u16;
-    if live > s.server.slots_high_water {
-        s.server.slots_high_water = live;
+    s.server.slots_held += 1;
+    if s.server.slots_held > s.server.slots_high_water {
+        s.server.slots_high_water = s.server.slots_held;
     }
     Some(idx)
 }
 
-/// Close the longest-idle keepalive connection and return its slot, now
-/// free, or `None` when no connection qualifies.
+/// How long a connection has for its request head before a new caller may have
+/// its slot. An honest client sends one within a round trip of connecting.
+const HEAD_GRACE_MS: u64 = 1_000;
+
+/// Close the connection that has had nothing to be served for longest and
+/// return its slot, now free, or `None` when no connection qualifies.
 ///
-/// Qualifies: an h1 slot in `RecvRequest` that has served at least one
-/// response and has nothing buffered — the definition of "between requests"
-/// — and whose peer has not already closed (that slot is about to free itself
-/// anyway). Connections mid-request, WebSockets, h2 sessions and anything
-/// with bytes waiting are admitted work and are never evicted.
+/// Two kinds do. One is a keepalive between requests: an h1 slot in
+/// `RecvRequest` that has served at least one response and has nothing
+/// buffered. The other is one whose request head has been arriving for over
+/// [`HEAD_GRACE_MS`]: else as many silent sockets as there are slots would keep
+/// everybody out for `header_timeout_ms`, and for good when opened again each
+/// time. A slot whose peer has already closed is about to free itself. Requests
+/// that are whole, WebSockets and h2 sessions are admitted work and are never
+/// evicted.
 ///
 /// Closing goes through `reset_connection` with the victim as the current
 /// slot, so it takes exactly the path a `CloseConn` phase would: CMD_CLOSE to
 /// the transport, buffers back to the arena, metadata zeroed. Counted as
 /// `conns_evicted_idle`.
-pub(crate) unsafe fn evict_idle_keepalive(s: &mut HttpState) -> Option<usize> {
-    let mut victim: Option<usize> = None;
-    let mut oldest: u64 = u64::MAX;
+pub(crate) unsafe fn evict_idle(s: &mut HttpState) -> Option<usize> {
+    let late = s.server.now_ms.saturating_sub(HEAD_GRACE_MS);
+    let mut oldest = u64::MAX;
+    let mut victim = None;
     for i in 0..MAX_CONCURRENT_CONNS {
         let slot = &*s.server.slots.as_ptr().add(i);
-        if slot.conn_id >= 0
-            && matches!(slot.phase, Phase::RecvRequest)
-            && slot.served != 0
-            && slot.recv_len == 0
-            && slot.peer_closed == 0
-            && slot.progress_ms < oldest
-        {
-            oldest = slot.progress_ms;
+        if slot.conn_id < 0 || slot.phase != Phase::RecvRequest || slot.peer_closed != 0 {
+            continue;
+        }
+        let idle = slot.served != 0 && slot.recv_len == 0;
+        let since = if idle { slot.progress_ms } else { slot.head_ms };
+        if since < oldest && (idle || since < late) {
+            oldest = since;
             victim = Some(i);
         }
     }
@@ -1823,8 +1713,18 @@ pub(crate) unsafe fn slot_deadline_limit(s: &HttpState) -> (u32, DeadlineKind) {
         | Phase::CacheStream
         | Phase::ProxySendRequest
         | Phase::ProxyRelayBody
-        | Phase::WsHandshake
-        | Phase::WsClose => (s.server.stall_ms, DeadlineKind::Stall),
+        | Phase::WsHandshake => (s.server.stall_ms, DeadlineKind::Stall),
+        // It is over but for a CLOSE, so when seats are few it is not waited
+        // for longer than an idle client is.
+        Phase::WsClose => {
+            let (stall, idle) = (s.server.stall_ms, keepalive_limit_ms(s));
+            let limit = if stall == 0 || idle == 0 {
+                stall.max(idle)
+            } else {
+                stall.min(idle)
+            };
+            (limit, DeadlineKind::Stall)
+        }
         // Dispatch waits on the peer while a body that will ride in an
         // application's HEAD is still arriving; otherwise on this server.
         #[cfg(feature = "app")]
@@ -1858,7 +1758,7 @@ pub(crate) unsafe fn slot_deadline_limit(s: &HttpState) -> (u32, DeadlineKind) {
 /// which is the truth of that device.
 pub(crate) unsafe fn keepalive_limit_ms(s: &HttpState) -> u32 {
     let threshold = (MAX_CONCURRENT_CONNS * 3 / 4).max(1);
-    if active_slot_count(s) >= threshold && s.server.pressure_idle_ms != 0 {
+    if usize::from(s.server.slots_held) >= threshold && s.server.pressure_idle_ms != 0 {
         // Under pressure the SHORTER of the two applies, so a graph that set
         // an ordinary limit below the pressure one is not lengthened by it.
         if s.server.keepalive_idle_ms != 0 && s.server.keepalive_idle_ms < s.server.pressure_idle_ms
@@ -1937,9 +1837,11 @@ pub(crate) unsafe fn enforce_slot_deadline(s: &mut HttpState) -> bool {
         Some(c) => c.progress_ms,
         None => return false,
     };
-    let elapsed = s.server.now_ms.saturating_sub(since);
-    if entered || elapsed < limit as u64 {
-        super::wake_after(s, since, limit as u64);
+    if entered {
+        super::wake_after(s, since, u64::from(limit));
+        return false;
+    }
+    if !silent_for(s, since, u64::from(limit)) {
         return false;
     }
     count_deadline(s, kind);
@@ -1954,6 +1856,25 @@ pub(crate) unsafe fn enforce_slot_deadline(s: &mut HttpState) -> bool {
         }
     }
     true
+}
+
+/// Whether the current slot's peer has let `limit` ms pass since `since` with
+/// nothing heard or taken; never when `limit` is 0. When it has not, the wake
+/// for that moment is armed.
+pub(crate) unsafe fn silent_for(s: &mut HttpState, since: u64, limit: u64) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let now = s.server.now_ms;
+    let since = if now.saturating_sub(since) < limit {
+        since
+    } else if lane::may_be_unheard(s) {
+        now
+    } else {
+        return true;
+    };
+    super::wake_after(s, since, limit);
+    false
 }
 
 /// Rounds a bounded pump may run this step, from the kernel's flow-budget
@@ -2029,7 +1950,7 @@ pub(crate) unsafe fn cur_ws_fan_out(s: &HttpState) -> u8 {
 
 /// Convenience read of the active slot's `recv_len`. 0 when no slot.
 #[inline(always)]
-pub(crate) unsafe fn cur_recv_len(s: &HttpState) -> u16 {
+pub(crate) unsafe fn cur_recv_len(s: &HttpState) -> u32 {
     cur_slot(s).map(|c| c.recv_len).unwrap_or(0)
 }
 
@@ -2119,9 +2040,11 @@ pub(crate) unsafe fn ensure_h2_state(s: &mut HttpState) -> bool {
     // streams inherit peer_initial_window_size). h2 DATA emission
     // would then stall waiting for a WINDOW_UPDATE the peer has no
     // reason to send.
-    core::ptr::write(raw as *mut h2::H2State, h2::H2State::zeroed());
+    let state = raw as *mut h2::H2State;
+    core::ptr::write(state, h2::H2State::zeroed());
+    (*state).first_table = h2::first_table(&*sys);
     let slot_mut = &mut *s.server.slots.as_mut_ptr().add(idx);
-    slot_mut.h2 = raw as *mut h2::H2State;
+    slot_mut.h2 = state;
     true
 }
 
@@ -2168,13 +2091,6 @@ pub(crate) unsafe fn cur_conn_id(s: &HttpState) -> u16 {
     cur_slot(s).map(|c| c.conn_id as u16).unwrap_or(0)
 }
 
-/// Number of slots currently in use (any phase other than `Init`
-/// with a non-negative `conn_id`). Used by the step iterator to
-/// know when to round-robin and by tests to assert occupancy.
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 /// The server's share of the step's progress mark (`progress_mark` in the
 /// module root): every live connection's phase, buffers, session stage and
 /// exchange, its HTTP/2 streams, the HTTP/3 streams, and the server-wide
@@ -2183,9 +2099,12 @@ pub(crate) unsafe fn cur_conn_id(s: &HttpState) -> u16 {
 pub(crate) unsafe fn progress_mark(s: &HttpState) -> u64 {
     let mut h = u64::from(s.server.bound)
         | u64::from(s.server.ws_event_len) << 8
-        | (s.server.proxy_connect_owner as u16 as u64) << 24
         | (s.server.file_chan_owner as u16 as u64) << 40;
-    h = super::fold(h, u64::from(s.server.retained_used));
+    h = super::fold(h, s.server.dials.mark());
+    h = super::fold(
+        h,
+        u64::from(s.server.retained_used) | u64::from(s.server.closes.count) << 32,
+    );
     h = super::fold(h, session::progress_mark(s));
     #[cfg(feature = "app")]
     {
@@ -2194,44 +2113,62 @@ pub(crate) unsafe fn progress_mark(s: &HttpState) -> u64 {
     for w in s.server.ready_bits.iter() {
         h = super::fold(h, *w);
     }
+    // The walk ends with the last slot that holds a connection. They are given
+    // out from the front, so a large table costs a quiet server nothing. Slot 0
+    // counts without one: it asks for the port.
+    let mut held = s.server.slots_held;
     for i in 0..MAX_CONCURRENT_CONNS {
+        if i > 0 && held == 0 {
+            break;
+        }
         let c = &*s.server.slots.as_ptr().add(i);
         if c.is_free() {
             continue;
         }
+        held -= u16::from(c.conn_id >= 0);
         h = super::fold(
             h,
             c.phase as u64
                 | u64::from(c.sc_phase) << 8
                 | u64::from(c.peer_closed) << 16
                 | u64::from(c.backend_closed) << 24
-                | u64::from(c.proxy_connected) << 32
+                | u64::from(c.rx_ahead_steps) << 32
                 | u64::from(c.ws_admit_sent) << 40
                 | u64::from(c.body_pending) << 48
                 | u64::from(c.served) << 56,
         );
         h = super::fold(
             h,
-            u64::from(c.recv_len)
-                | u64::from(c.send_offset) << 16
-                | u64::from(c.send_len) << 32
-                | u64::from(c.ws_frag_offset) << 48,
+            u64::from(c.recv_len) | u64::from(c.send_offset) << 32 | u64::from(c.send_len) << 48,
         );
         h = super::fold(h, u64::from(c.fs_sent) | u64::from(c.tmpl_pos) << 32);
         h = super::fold(
             h,
             u64::from(c.retained_replay_offset)
                 | u64::from(c.index_pos) << 32
-                | u64::from(c.proxy_creq_off) << 48,
+                | u64::from(c.ws_frag_offset) << 48,
         );
         h = super::fold(h, c.body_total);
         h = super::fold(
             h,
-            u64::from(c.credit.limit) | u64::from(c.backend_credit.limit) << 32,
+            u64::from(c.proxy_creq_off) | u64::from(c.proxy_creq_end) << 32,
+        );
+        h = super::fold(h, c.ahead.mark());
+        // The last four decide what the demux makes of a frame it had to leave
+        // on the lane. It ran before the slots did: when one of them turns, the
+        // lane has to be looked at again, and nothing else calls for that.
+        h = super::fold(
+            h,
+            u64::from(c.recv_cap)
+                | u64::from(c.proxy_relay) << 32
+                | u64::from(c.credit.unread) << 40
+                | u64::from(c.rx_discard) << 48
+                | u64::from(c.out_refused) << 49
+                | u64::from(c.body_active) << 56,
         );
         h = super::fold(
             h,
-            u64::from(c.credit.sent) | u64::from(c.backend_credit.sent) << 32,
+            u64::from(c.credit.limit) | u64::from(c.credit.sent) << 32,
         );
         h = super::fold(
             h,
@@ -2256,17 +2193,6 @@ pub(crate) unsafe fn progress_mark(s: &HttpState) -> u64 {
     h
 }
 
-pub(crate) unsafe fn active_slot_count(s: &HttpState) -> usize {
-    let mut count = 0;
-    for i in 0..MAX_CONCURRENT_CONNS {
-        let slot = &*s.server.slots.as_ptr().add(i);
-        if !slot.is_free() {
-            count += 1;
-        }
-    }
-    count
-}
-
 // ── Init / post-params ────────────────────────────────────────────────────
 
 /// `pool_bytes` is the body pool `params::admit_body_pool` sized from the
@@ -2279,15 +2205,8 @@ pub(crate) unsafe fn init(s: &mut HttpState, pool_bytes: u32) {
     s.server.file_select = -1;
     s.server.ws_out_chan = -1;
     s.server.ws_admit_out_chan = -1;
-    s.server.peer_chan = -1;
-    // `conn_id = -1` is FREE. The arena arrives zeroed, and zero is a valid
-    // connection id — an uninitialised table would read as "connection 0 has
-    // this identity" and hand it to whoever connected first.
-    for i in 0..MAX_CONCURRENT_CONNS {
-        *s.server.peers.as_mut_ptr().add(i) = PEER_EMPTY;
-    }
-    s.server.peers_bound = 0;
-    s.server.peers_unbound = 0;
+    s.server.peers.init();
+    s.server.lane = LaneAge::NEW;
     s.server.requests_total = 0;
     s.server.lat_hist = [0; 16];
     s.server.ws_admit_in_chan = -1;
@@ -2301,7 +2220,6 @@ pub(crate) unsafe fn init(s: &mut HttpState, pool_bytes: u32) {
     // The route arena, listener table, their shadows and the
     // TableConsumers are zero-init (kernel zero-fills state) — every table
     // empty, equivalent to `TableConsumer::new()`.
-    s.server.proxy_connect_owner = -1;
     s.server.sc.init();
     s.server.port = 80;
     if let Some(cur) = cur_slot_mut(s) {
@@ -2326,10 +2244,10 @@ pub(crate) unsafe fn init(s: &mut HttpState, pool_bytes: u32) {
         let slot = &mut *s.server.slots.as_mut_ptr().add(i);
         slot_init_zero(slot);
     }
-    // Slot 0 owns the bind sequence (Init → Binding → WaitBound →
-    // WaitAccept). Mark it ready so the iterator drives it; the
-    // WaitBound→WaitAccept transition clears the bit, making the
-    // slot truly idle until the demux re-allocates it.
+    // Slot 0 asks for the port (Init → WaitBound). Mark it ready so the
+    // iterator drives it; the demux clears the bit when it reads the answer
+    // (WaitBound → WaitAccept), making the slot truly idle until it is given a
+    // connection.
     s.server.cur_slot = 0;
     s.server.step_cursor = 0;
     s.server.ready_bits = [0u64; READY_BITS_WORDS];
@@ -2377,7 +2295,7 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) {
     //   out[7] = ws_admit_out      (OctetStream, admission requests)
     //   out[8] = ws_event_out      (OctetStream, committed lifecycle facts)
     //   in[9]  = peer_identity     (OctetStream, mTLS only; -1 when unwired)
-    s.server.peer_chan = dev_channel_port(sys, 0, PEER_IDENTITY_PORT_INDEX);
+    peers::resolve_port(s);
     s.server.ws_admit_in_chan = dev_channel_port(sys, 0, 7);
     s.server.ws_admit_out_chan = dev_channel_port(sys, 1, 7);
     s.server.ws_event_out_chan = dev_channel_port(sys, 1, 8);
@@ -2602,18 +2520,30 @@ pub(crate) unsafe fn release_file_chan_external(s: &mut HttpState) {
     release_file_chan(s);
 }
 
+/// End the current slot's connection and free the slot.
+///
+/// A connection the PEER closed still gets our CMD_CLOSE, which fluxor's `ip`
+/// needs to leave CloseWait promptly: a client-closed connection whose close is
+/// withheld holds its TCP slot for the transport's whole grace interval, and a
+/// burst of them fills the TCP table while this module's own table reads empty.
+/// One that is gone altogether is let go by the transport in any case, so if its
+/// close cannot be written now it is not owed.
 pub(crate) unsafe fn reset_connection(s: &mut HttpState) {
-    // A connection the PEER closed still gets our CMD_CLOSE. net_proto keeps
-    // the id this consumer's for `CLOSED_ID_GRACE_MS` after MSG_CLOSED, so
-    // the close can never land on a newcomer, and fluxor's `ip` needs it to
-    // leave CloseWait promptly: a client-closed connection whose close is
-    // withheld holds its TCP slot for the transport's whole grace interval,
-    // and a burst of them fills the TCP table while this module's own table
-    // reads empty.
-    if cur_phase(s) as u8 > Phase::WaitAccept as u8 && s.net_out_chan >= 0 {
-        let abort = cur_slot(s).is_some_and(|c| c.cut_short != 0);
-        close_net_conn_how(s, cur_conn_id(s), abort);
+    if let Some(cur) = cur_slot(s).filter(|c| c.conn_id >= 0) {
+        let (conn, abort) = (cur.conn_id as u16, cur.cut_short != 0);
+        if cur.peer_closed == PEER_GONE {
+            // As for a backend that is (`backend_ended`).
+            let _ = write_close(s, conn, abort);
+        } else {
+            close_net_conn_how(s, conn, abort);
+        }
     }
+    abandon_connection(s);
+}
+
+/// Free the current slot, whose connection has been closed or was never this
+/// server's to close.
+pub(crate) unsafe fn abandon_connection(s: &mut HttpState) {
     // Close any FS_CONTRACT file left open by a previous response. The
     // FS dispatch handles CLOSE on a mid-stream slot, so this is safe
     // even if the connection dropped before we reached EOF.
@@ -2627,20 +2557,9 @@ pub(crate) unsafe fn reset_connection(s: &mut HttpState) {
             0,
         );
     }
-    // Proxy relay teardown: close the upstream backend conn (if any,
-    // and not already closed by the peer) and drop any serialised
-    // connect ownership this slot held.
-    let (backend, backend_closed) = match cur_slot(s) {
-        Some(c) => (c.backend_conn_id, c.backend_closed),
-        None => (-1, 0),
-    };
-    if backend >= 0 && backend_closed == 0 && s.net_out_chan >= 0 {
+    // A backend it was relayed from. One that closed first has no id here.
+    if let Some(backend) = cur_slot(s).map(|c| c.backend_conn_id).filter(|b| *b >= 0) {
         close_net_conn(s, backend as u16);
-    }
-    if let Some(idx) = current_slot_index(s) {
-        if s.server.proxy_connect_owner == idx as i16 {
-            s.server.proxy_connect_owner = -1;
-        }
     }
     // Release the slot's heap buffers (recv_buf, send_buf) and zero
     // every per-conn field so the next `alloc_free_slot` call can
@@ -2665,31 +2584,6 @@ pub(crate) unsafe fn current_slot_index(s: &HttpState) -> Option<usize> {
     } else {
         Some(idx as usize)
     }
-}
-
-pub(crate) unsafe fn close_net_conn(s: &mut HttpState, conn_id: u16) {
-    close_net_conn_how(s, conn_id, false);
-}
-
-/// Close `conn_id`: in order, or reset when `abort`.
-#[inline(never)]
-unsafe fn close_net_conn_how(s: &mut HttpState, conn_id: u16, abort: bool) {
-    if s.net_out_chan < 0 {
-        return;
-    }
-    let sys = &*s.syscalls;
-    let chan = s.net_out_chan;
-    let buf = s.net_buf.as_mut_ptr();
-    let payload = net_proto::close(conn_id, abort);
-    net_write_frame(
-        sys,
-        chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        buf,
-        NET_BUF_SIZE,
-    );
 }
 
 // ── Outbound data send (CMD_SEND envelope) ────────────────────────────────
@@ -2720,6 +2614,13 @@ pub(crate) unsafe fn net_send_conn(
     if to_send == 0 {
         return 0;
     }
+    // On an old lane the id may be somebody else's by now, that of the slot
+    // which holds it not excepted. What waits is taken up again once the lane
+    // has been read.
+    if s.server.lane.old() {
+        lane_wanted(s);
+        return 0;
+    }
     // Inside the connection's send credit, when the transport grants one. A
     // short or empty answer is backpressure on this connection alone: every
     // caller advances its own offset by what was taken, and the transport
@@ -2731,6 +2632,9 @@ pub(crate) unsafe fn net_send_conn(
         None => to_send,
     };
     if to_send == 0 {
+        if let Some(c) = credit {
+            (*c).unread = 1;
+        }
         s.server.credit_waits = s.server.credit_waits.wrapping_add(1);
         return 0;
     }
@@ -2749,6 +2653,9 @@ pub(crate) unsafe fn net_send_conn(
     core::ptr::copy_nonoverlapping(data, scratch.add(5), to_send);
     let total = NET_FRAME_HDR + payload_len;
     let written = (sys.channel_write)(chan, scratch, total);
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.out_refused = u8::from(written != total as i32);
+    }
     if written == total as i32 {
         if let Some(c) = credit {
             (*c).sent = (*c).sent.wrapping_add(to_send as u32);
@@ -2760,6 +2667,8 @@ pub(crate) unsafe fn net_send_conn(
         to_send as i32
     } else {
         // Atomic FIFO write rejected — treat as backpressure.
+        let now = s.server.now_ms;
+        s.server.lane.refused(now, total);
         s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
         0
     }
@@ -2767,14 +2676,12 @@ pub(crate) unsafe fn net_send_conn(
 
 /// Apply the `MSG_SEND_CREDIT` sitting in `net_buf` to the connection it
 /// names. Unknown connections are ignored: a fanned channel carries other
-/// consumers' credit. Every reader of `net_in` routes it here, the pre-bound
-/// accept loop included, since a connection whose first credit was dropped
-/// would wait for one that never comes.
+/// consumers' credit.
 ///
 /// # Safety
 ///
 /// `net_buf` holds a frame whose payload is `payload_len` bytes long.
-pub(crate) unsafe fn apply_send_credit(s: &mut HttpState, payload_len: usize) {
+unsafe fn apply_send_credit(s: &mut HttpState, payload_len: usize) {
     let Some((conn, limit)) = stream_credit::credit_parts(core::slice::from_raw_parts(
         s.net_buf.as_ptr().add(NET_FRAME_HDR),
         payload_len,
@@ -2784,10 +2691,6 @@ pub(crate) unsafe fn apply_send_credit(s: &mut HttpState, payload_len: usize) {
     if let Some(idx) = find_slot_by_conn_id(s, conn) {
         (*s.server.slots.as_mut_ptr().add(idx))
             .credit
-            .advance(limit);
-    } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
-        (*s.server.slots.as_mut_ptr().add(idx))
-            .backend_credit
             .advance(limit);
     }
 }
@@ -2815,9 +2718,9 @@ pub fn per_send_cap(host_tcp: u8) -> usize {
 /// One TCP segment's payload over Ethernet: the non-aarch64 send cap.
 pub(crate) const PER_SEND_MSS: usize = 1460;
 
-/// The send credit `conn_id` is held to, if any: the current slot's client or
-/// backend connection when it is either (every hot-path send), else whichever
-/// slot owns it.
+/// The send credit `conn_id` is held to, if any: the current slot's when the
+/// connection is its client or its backend (every hot-path send), else that of
+/// whichever slot it is the client of.
 unsafe fn credit_for(s: &mut HttpState, conn_id: u16) -> Option<*mut SendCredit> {
     let needle = conn_id as i32;
     if let Some(cur) = cur_slot_mut(s) {
@@ -2825,46 +2728,103 @@ unsafe fn credit_for(s: &mut HttpState, conn_id: u16) -> Option<*mut SendCredit>
             return Some(&mut cur.credit);
         }
         if cur.backend_conn_id == needle {
-            return Some(&mut cur.backend_credit);
+            return None;
         }
     }
-    if let Some(idx) = find_slot_by_conn_id(s, conn_id) {
-        return Some(&mut (*s.server.slots.as_mut_ptr().add(idx)).credit);
+    let idx = find_slot_by_conn_id(s, conn_id)?;
+    Some(&mut (*s.server.slots.as_mut_ptr().add(idx)).credit)
+}
+
+/// Move `len` request bytes at `net_buf[at..]` into slot `idx`'s `recv_buf`. They
+/// have been read off the lane, and there was room for them before that
+/// ([`rx_room`]).
+unsafe fn rx_append(s: &mut HttpState, idx: usize, at: usize, len: usize) {
+    let now = s.server.now_ms;
+    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+    let n = len.min((slot.recv_cap - slot.recv_len) as usize);
+    if n == 0 {
+        return;
     }
-    if let Some(idx) = find_slot_by_backend_conn(s, conn_id) {
-        return Some(&mut (*s.server.slots.as_mut_ptr().add(idx)).backend_credit);
+    core::ptr::copy_nonoverlapping(
+        s.net_buf.as_ptr().add(at),
+        slot.recv_buf.add(slot.recv_len as usize),
+        n,
+    );
+    // The first byte after a served response is the start of the next head:
+    // the header clock begins here, the keepalive clock ends.
+    if slot.recv_len == 0 && slot.served != 0 {
+        slot.head_ms = now;
     }
-    None
+    slot.recv_len += n as u32;
+    slot.progress_ms = now;
+    slot.inbound_ms = now;
+    slot.rx_held_ms = 0;
+    s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(n as u32);
+}
+
+/// Take more of the data frame `rx_rest` counts, which leads `net_in_chan`
+/// without a header. False when its connection has no room and it stays there.
+///
+/// The connection cannot change owner under it: whatever tells of that is
+/// further back on the same channel.
+unsafe fn demux_rest(s: &mut HttpState) -> bool {
+    let sys = &*s.syscalls;
+    let chan = s.net_in_chan;
+    let now = s.server.now_ms;
+    let rest = s.server.rx_rest as usize;
+    if let Some(idx) = find_slot_by_conn_id(s, s.server.rx_rest_conn) {
+        let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+        if !slot.recv_buf.is_null() && slot.rx_discard == 0 {
+            let space = rx_room(slot);
+            if space != 0 {
+                let part = rest.min(space);
+                let n = (sys.channel_read)(chan, s.net_buf.as_mut_ptr(), part);
+                if n <= 0 {
+                    return false;
+                }
+                s.server.rx_rest -= n as u16;
+                s.server.lane.took(now, n as usize);
+                rx_append(s, idx, 0, n as usize);
+                return true;
+            }
+            if slot.rx_held_ms == 0 || slot.recv_len < slot.rx_held_len {
+                slot.rx_held_ms = now.max(1);
+                slot.rx_held_len = slot.recv_len;
+            }
+            if rx_ahead(s, idx) {
+                return true;
+            }
+            if !hold_or_shed(s, idx) {
+                return false;
+            }
+        }
+    }
+    // Nobody reads it any more.
+    (sys.channel_discard)(chan, rest);
+    s.server.rx_rest = 0;
+    s.server.lane.took(now, rest);
+    true
 }
 
 // ── Per-tick step machine ──────────────────────────────────────────────────
 
-/// Drain `net_in_chan` once per step and route each frame to the
-/// owning slot. Replaces the per-phase channel polls in `WaitAccept`
-/// / `RecvRequest` / `drain_background_messages` so that an idle
-/// peer on one slot can never starve another slot's data, and so
-/// that messages for any slot get routed regardless of which slot
-/// happens to be `cur_slot` this tick.
-///
-/// Gated on slot 0 being past the bind sequence — the binding
-/// state machine itself still consumes `MSG_BOUND` directly via
-/// the `WaitBound` handler.
+/// Read `net_in_chan`, once per step and ahead of every slot, and give each
+/// frame to the connection it names. Nothing else reads the channel, from the
+/// answer to the bind on, so no slot's phase can keep another's frames from it.
 unsafe fn demux_inbound(s: &mut HttpState) {
     if s.net_in_chan < 0 {
         return;
     }
-    // Don't demux until the listener is bound. Slot 0's binding
-    // flow (Init → Binding → WaitBound → WaitAccept) consumes
-    // CMD_BIND / MSG_BOUND directly. Once `bound=1` the demux runs
-    // every step, regardless of slot 0's current phase (slot 0
-    // cycles Init → assigned → Init → ... as later connections
-    // recycle it).
-    if s.server.bound == 0 {
-        return;
-    }
+    let (now, sys, out) = (s.server.now_ms, &*s.syscalls, s.net_out_chan);
+    s.server.lane.begin(now, || dev_channel_writable(sys, out));
+    demux_frames(s);
+    s.server.lane.end(now);
+}
 
+unsafe fn demux_frames(s: &mut HttpState) {
     let sys = &*s.syscalls;
     let chan = s.net_in_chan;
+    let now = s.server.now_ms;
     // Bound the loop so a stuck channel can't monopolise a tick;
     // anything left over rolls into the next demux call. The bound is the
     // kernel's per-step grant for `net_in`, in bytes, counted frame by frame
@@ -2877,24 +2837,31 @@ unsafe fn demux_inbound(s: &mut HttpState) {
     let mut moved = 0usize;
     for round in 0..CAP {
         if round >= FLOOR && moved >= grant {
-            // The grant bound: frames left on the channel are read next pass.
-            super::wake_next_pass(s);
-            return;
+            break;
         }
         let poll = (sys.channel_poll)(chan, POLL_IN);
-        if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
+        let empty = poll <= 0 || (poll as u32 & POLL_IN) == 0;
+        s.server.lane.seen(now, empty);
+        if empty {
             return;
         }
 
-        // Peek the frame header (and the conn_id byte for MSG_DATA)
-        // before consuming. If the target slot's recv_buf can't
-        // hold the payload, leave the frame on `net_in_chan` and
-        // return: the channel fills, the IP module's next
-        // `channel_write` for that conn fails (atomic-FIFO
-        // whole-frame reject), IP closes that conn's `rcv_wnd`,
-        // and the peer retransmits once we drain. Consuming
-        // unconditionally would let IP advance ACK and the peer
-        // would never retransmit the bytes we couldn't hold.
+        // The rest of a data frame taken in part comes before any other.
+        if s.server.rx_rest != 0 {
+            if !demux_rest(s) {
+                s.server.demux_stalls = s.server.demux_stalls.wrapping_add(1);
+                return;
+            }
+            continue;
+        }
+
+        // Peek the frame header (and the conn_id for MSG_DATA) before
+        // consuming. Of a frame longer than the room in its slot's
+        // `recv_buf`, take what fits and leave the rest on `net_in_chan`:
+        // the channel fills, the transport's next write is refused whole, it
+        // closes that connection's receive window, and the peer waits.
+        // Dropping what does not fit would lose bytes the transport has
+        // acknowledged.
         let mut hdr = [0u8; NET_FRAME_HDR + 2];
         let peeked = (sys.channel_peek)(chan, hdr.as_mut_ptr(), hdr.len());
         if peeked < NET_FRAME_HDR as i32 {
@@ -2912,50 +2879,37 @@ unsafe fn demux_inbound(s: &mut HttpState) {
             let data_len = peeked_payload_len - 2;
             if let Some(idx) = find_slot_by_conn_id(s, conn) {
                 let slot = &*s.server.slots.as_ptr().add(idx);
-                if !slot.recv_buf.is_null() {
-                    let space = slot.recv_cap as usize - slot.recv_len as usize;
-                    if data_len > space {
-                        // Target full. Leave the frame on the
-                        // channel and stop the demux loop — we
-                        // can't safely skip past one frame to
-                        // process later ones without peeking the
-                        // next header, so a slow consumer briefly
-                        // stalls siblings until it drains. IP's
-                        // TCP backpressure handles the producer
-                        // side correctly.
-                        //
-                        // Counted because "briefly" is an assumption, not a
-                        // guarantee: a peer that stops reading holds its
-                        // recv_buf full for as long as it stays silent, and
-                        // for that whole window this server is effectively
-                        // single-connection. A rising stall count is the
-                        // signature of head-of-line blocking and is not
-                        // visible in throughput until it is severe.
-                        s.server.demux_stalls = s.server.demux_stalls.wrapping_add(1);
+                let space = rx_room(slot);
+                if !slot.recv_buf.is_null() && slot.rx_discard == 0 && data_len > space {
+                    // Its beginning now, and what is left as `rx_rest`.
+                    let part = NET_FRAME_HDR + 2 + space;
+                    let buf = s.net_buf.as_mut_ptr();
+                    if (sys.channel_peek)(chan, buf, part) != part as i32
+                        || (sys.channel_discard)(chan, part) != part as i32
+                    {
                         return;
                     }
+                    s.server.lane.took(now, part);
+                    s.server.rx_rest = (data_len - space) as u16;
+                    s.server.rx_rest_conn = conn;
+                    rx_append(s, idx, NET_FRAME_HDR + 2, space);
+                    continue;
                 }
-                // recv_buf null (slot freed mid-stream): the data
-                // has nowhere to go, but we still have to consume
-                // to make room on the channel. Falls through to
-                // the consume-and-discard path below.
+                // With no `recv_buf` (slot freed mid-stream) or nothing more to
+                // be read, the data has nowhere to go, but it still has to be
+                // consumed to make room on the channel. Falls through to that.
             } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
-                // Backend→client bytes for a proxy relay. Stage them
-                // into the slot's `send_buf`, but only once the request
-                // has been forwarded (relay phase). Before that, or
-                // when `send_buf` is full, leave the frame on the
-                // channel so TCP backpressure applies to the backend.
+                // Backend→client bytes for a proxy relay. They are staged
+                // behind the slot's request once that has been forwarded
+                // (relay phase), and as far as there is room for them.
+                // Otherwise the frame stays on the channel, so TCP
+                // backpressure applies to the backend.
                 let slot = &*s.server.slots.as_ptr().add(idx);
-                if !is_proxy_relay_phase(slot.phase) {
+                let fits = is_proxy_relay_phase(slot.phase)
+                    && (relay_fits(slot, data_len) || relay_room(s, idx, data_len));
+                if !fits && keep_lane(s, idx) {
                     s.server.demux_stalls = s.server.demux_stalls.wrapping_add(1);
                     return;
-                }
-                if !slot.send_buf.is_null() {
-                    let space = slot.send_cap as usize - slot.send_len as usize;
-                    if data_len > space {
-                        s.server.demux_stalls = s.server.demux_stalls.wrapping_add(1);
-                        return;
-                    }
                 }
             }
             // Unknown conn (no matching slot): same consume-and-
@@ -2964,242 +2918,216 @@ unsafe fn demux_inbound(s: &mut HttpState) {
             // wedge the demux loop if it does.
         }
 
-        let buf = s.net_buf.as_mut_ptr();
-        let (msg_type, payload_len) = net_read_frame(sys, chan, buf, NET_BUF_SIZE);
-        match msg_type {
-            NET_MSG_ACCEPTED => {
-                let Some((conn, port, generation, granted)) = accepted_in_net_buf(s, payload_len)
-                else {
-                    continue;
-                };
-                // Multi-anchor demux: claim the accept only if its listener
-                // port is one of ours — a fanned net_out delivers every
-                // consumer's accepts to all of them. A non-matching accept is
-                // ignored (the owning anchor closes/claims it).
-                if is_listen_port(s, port) {
-                    if s.server.draining != 0 {
-                        // Admission stops at the drain, and it stops HERE
-                        // rather than at the top of `step`: inbound bytes for
-                        // connections admitted BEFORE the drain must keep
-                        // flowing or the work the drain exists to finish
-                        // never completes. Closing the new conn rather than
-                        // dropping it is what stops a continuous arrival
-                        // stream from holding quiescence open indefinitely.
-                        close_net_conn(s, conn);
-                    } else if let Some(idx) = alloc_free_slot(s, conn, generation) {
-                        let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                        slot.phase = Phase::RecvRequest;
-                        slot.credit = SendCredit::granted(granted);
-                    } else {
-                        // Slot table full — actively close the new conn
-                        // (never drop silently: the IP module would
-                        // otherwise leave the slot in `Established`
-                        // until per-conn timeout, exhausting MAX_TCP_CONNS).
-                        close_net_conn(s, conn);
-                    }
-                }
-            }
-            // A dynamic listener's mid-life bind completed. Post-
-            // `bound`, a MSG_BOUND is only ever a pooled-listener bind (the
-            // static bind is consumed pre-`bound` by slot 0's WaitBound).
-            NET_MSG_BOUND => {
-                let bound = net_proto::bound_parts(core::slice::from_raw_parts(
-                    s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                    payload_len,
-                ));
-                #[cfg(feature = "dyn_tables")]
-                if let Some((conn, port, _)) = bound {
-                    s.server.listeners.mark_bound(port, i32::from(conn));
-                }
-                #[cfg(not(feature = "dyn_tables"))]
-                let _ = bound;
-            }
-            NET_MSG_DATA if payload_len > 2 => {
-                let conn = net_proto::conn_id(core::slice::from_raw_parts(
-                    s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                    payload_len,
-                ));
-                let data_ptr = s.net_buf.as_ptr().add(NET_FRAME_HDR + 2);
-                let data_len = payload_len - 2;
-                if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    if slot.recv_buf.is_null() {
-                        // Slot freed mid-stream; drop the data.
-                        continue;
-                    }
-                    let space = slot.recv_cap as usize - slot.recv_len as usize;
-                    // Peek above guarantees `data_len <= space` for
-                    // a valid slot — this is just a defence-in-depth
-                    // bound, not a truncation point.
-                    let to_copy = data_len.min(space);
-                    if to_copy > 0 {
-                        let dst = slot.recv_buf.add(slot.recv_len as usize);
-                        core::ptr::copy_nonoverlapping(data_ptr, dst, to_copy);
-                        // The first byte after a served response is the start
-                        // of the next head: the header clock begins here, the
-                        // keepalive clock ends.
-                        if slot.recv_len == 0 && slot.served != 0 {
-                            slot.head_ms = s.server.now_ms;
-                        }
-                        slot.recv_len += to_copy as u16;
-                        slot.progress_ms = s.server.now_ms;
-                        slot.inbound_ms = s.server.now_ms;
-                        s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(to_copy as u32);
-                    }
-                } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
-                    // Proxy backend→client: stage into `send_buf` for
-                    // the relay step to flush. Gated on the relay phase
-                    // (the peek above already backpressured otherwise).
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    if !slot.send_buf.is_null() && is_proxy_relay_phase(slot.phase) {
-                        let space = slot.send_cap as usize - slot.send_len as usize;
-                        let to_copy = data_len.min(space);
-                        if to_copy > 0 {
-                            let dst = slot.send_buf.add(slot.send_len as usize);
-                            core::ptr::copy_nonoverlapping(data_ptr, dst, to_copy);
-                            slot.send_len += to_copy as u16;
-                            slot.progress_ms = s.server.now_ms;
-                            s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(to_copy as u32);
-                        }
-                    }
-                }
-                // Else: orphan — slot already closed; drop the data.
-            }
-            NET_MSG_CONNECTED => {
-                // Reply to a serialised proxy dial. `MSG_CONNECTED` carries
-                // `[conn_id u16][requester_tag u16]…`. The tag is our module
-                // index + 1 and is identical across slots, so it cannot say
-                // WHICH slot dialled — the pending `proxy_connect_owner` is
-                // that correlator — but it does say whether the connection is
-                // OURS at all. On a fanned `net_in` (TLS, an OTLP exporter, a
-                // co-wired client) another consumer's connect would otherwise
-                // be latched as this server's backend, binding one request's
-                // client to another module's socket.
-                let Some((conn, tag, granted)) = net_proto::connected_parts(
-                    core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), payload_len),
-                )
-                .map(|c| (c.conn_id, c.requester_tag, c.opening.flags_granted)) else {
-                    continue;
-                };
-                let me = dev_requester_tag(sys);
-                if tag == 0 || tag == me {
-                    let owner = s.server.proxy_connect_owner;
-                    if owner >= 0 && (owner as usize) < MAX_CONCURRENT_CONNS {
-                        let slot = &mut *s.server.slots.as_mut_ptr().add(owner as usize);
-                        slot.backend_conn_id = conn as i32;
-                        slot.proxy_connected = 1;
-                        slot.backend_credit = SendCredit::granted(granted);
-                    }
-                }
-            }
-            NET_MSG_ERROR => {
-                // An ERROR is one of two different events and they are told
-                // apart by which field identifies the owner.
-                //
-                // A CONNECT-PHASE failure is identified by `requester_tag`
-                // ALONE. The contract is explicit that a connect failure's
-                // `conn_id` is meaningless — it is 0 when the dial failed
-                // before a slot was allocated, which is indistinguishable
-                // from a valid id 0 — so the tag is the only usable
-                // discriminator, and it is what says the failure is ours
-                // rather than a co-wired consumer's on a fanned `net_in`.
-                //
-                // An ESTABLISHED-CONNECTION error carries the owning
-                // connection's conn_id, so it is routed by slot lookup like
-                // MSG_CLOSED — never to whichever slot happens to hold
-                // `proxy_connect_owner`, or a peer reset anywhere would abort
-                // an unrelated backend dial and charge a spurious failover
-                // against a healthy upstream.
-                let Some((conn, err, tag)) = net_proto::error_parts(core::slice::from_raw_parts(
-                    s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                    payload_len,
-                )) else {
-                    continue;
-                };
-                // A connect failure's answer, never 0 (which reads as none).
-                let connect_err = if err == 0 { -1 } else { err };
-                if tag != net_proto::REQUESTER_TAG_NONE {
-                    // TAGGED: a connect-phase failure, attributed to the
-                    // requester that dialled. Ours only if the tag is ours —
-                    // on a fanned `net_in` this is what stops a co-wired
-                    // consumer's failed dial from aborting our backend
-                    // connect. The conn_id is deliberately NOT consulted.
-                    if tag == dev_requester_tag(sys) {
-                        let owner = s.server.proxy_connect_owner;
-                        if owner >= 0 && (owner as usize) < MAX_CONCURRENT_CONNS {
-                            let slot = &mut *s.server.slots.as_mut_ptr().add(owner as usize);
-                            slot.proxy_connect_err = connect_err;
-                        }
-                    }
-                } else if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                    // UNTAGGED: the transport passes tag 0 for errors that are
-                    // not tied to an outbound connect, so this is an error on
-                    // an established connection and routes by conn_id exactly
-                    // as MSG_CLOSED does. Error on a client conn = peer gone.
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    slot.peer_closed = 1;
-                } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
-                    // Error on an established upstream: the relay flushes what
-                    // is staged, then tears down.
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    slot.backend_closed = 1;
-                } else if dyn_binding_refused(s) {
-                    // Untagged and owned by no connection: a refused bind,
-                    // which names no port. The reconciler keeps one mid-life
-                    // bind outstanding, so it is that one.
-                } else if dev_requester_tag(sys) == 0 {
-                    // Untagged, and owned by no slot of ours. This is only OUR
-                    // connect failure if we dialled untagged too — `proxy_dial`
-                    // stamps `dev_requester_tag`, so an untagged dial means the
-                    // module has no index to tag with. A tagged module reaching
-                    // here is looking at another consumer's error for a
-                    // connection it does not own, and must ignore it: claiming
-                    // it would abort a healthy dial on every peer reset
-                    // anywhere in the graph.
-                    let owner = s.server.proxy_connect_owner;
-                    if owner >= 0 && (owner as usize) < MAX_CONCURRENT_CONNS {
-                        let slot = &mut *s.server.slots.as_mut_ptr().add(owner as usize);
-                        slot.proxy_connect_err = connect_err;
-                    }
-                }
-            }
-            NET_MSG_CLOSED if payload_len >= 2 => {
-                let conn = net_proto::conn_id(core::slice::from_raw_parts(
-                    s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                    payload_len,
-                ));
-                if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    slot.peer_closed = 1;
-                } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
-                    // Upstream backend closed — the relay flushes any
-                    // staged bytes to the client, then tears down.
-                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                    slot.backend_closed = 1;
-                }
-                // Else: nothing to clean up.
-            }
-            stream_credit::MSG_SEND_CREDIT => apply_send_credit(s, payload_len),
-            _ => {}
-        }
+        let (msg_type, payload_len) =
+            net_read_frame(sys, chan, s.net_buf.as_mut_ptr(), NET_BUF_SIZE);
+        s.server.lane.took(now, NET_FRAME_HDR + payload_len);
+        on_frame(s, msg_type, payload_len);
     }
     // Every round taken: frames left on the channel are read next pass.
     super::wake_next_pass(s);
 }
 
-/// Outer step loop. Drains inbound messages once via the demux,
-/// then walks the ready-slot bitmap so per-tick cost is O(active)
-/// rather than O(MAX_CONCURRENT_CONNS).
+/// Whether the slot's `send_buf` takes `n` bytes more from its backend.
+fn relay_fits(slot: &ConnSlot, n: usize) -> bool {
+    slot.ahead.is_empty() && n <= usize::from(slot.send_cap - slot.send_len)
+}
+
+/// Act on the frame in `net_buf`.
 ///
-/// The bitmap holds one bit per slot. `alloc_free_slot` sets it on
-/// accept; `slot_release_buffers` clears it on close. Slot 0
-/// during the bind sequence is the one exception: bit 0 is set by
-/// `init()` and cleared when the WaitBound→WaitAccept transition
-/// completes (slot 0 then behaves like any other slot).
+/// # Safety
 ///
-/// Iteration starts at `step_cursor` and walks the bitmap forward
-/// (wrapping at the end). Each tick advances the cursor by one
-/// slot so no single conn can starve others on consecutive ticks.
+/// `net_buf` holds a frame whose payload is `payload_len` bytes long.
+unsafe fn on_frame(s: &mut HttpState, msg_type: u8, payload_len: usize) {
+    // Read before anything is written, a close being composed in `net_buf` too.
+    let payload = core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), payload_len);
+    match msg_type {
+        NET_MSG_ACCEPTED => {
+            let Some((conn, port, generation, granted)) = accepted_in_net_buf(s, payload_len)
+            else {
+                return;
+            };
+            retire_id(s, conn);
+            // Multi-anchor demux: claim the accept only if its listener
+            // port is one of ours — a fanned net_out delivers every
+            // consumer's accepts to all of them. A non-matching accept is
+            // ignored (the owning anchor closes/claims it).
+            if !is_listen_port(s, port) {
+                return;
+            }
+            // Admission stops at the drain, and it stops HERE rather than at the
+            // top of `step`: inbound bytes for connections admitted BEFORE the
+            // drain must keep flowing or the work the drain exists to finish
+            // never completes.
+            let seat = if s.server.draining == 0 {
+                alloc_free_slot(s, conn, generation)
+            } else {
+                None
+            };
+            let Some(idx) = seat else {
+                // Closed, never dropped silently: the IP module would otherwise
+                // leave the connection in `Established` until the per-conn
+                // timeout, exhausting MAX_TCP_CONNS, and a continuous arrival
+                // stream would hold quiescence open indefinitely.
+                peers::forget(s, i32::from(conn), None);
+                close_net_conn(s, conn);
+                return;
+            };
+            let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+            slot.phase = Phase::RecvRequest;
+            slot.credit = SendCredit::granted(granted);
+            peers::seat(s, conn, generation);
+        }
+        NET_MSG_BOUND => {
+            // The lane may bring the answers to other modules' binds too.
+            let tag = dev_requester_tag(&*s.syscalls);
+            let Some(b) = net_proto::bound_parts(payload).filter(|b| b.requester_tag == tag) else {
+                return;
+            };
+            if s.server.bound == 0 && b.local_port == s.server.port && awaits_bind(s) {
+                log(s, b"[http] bound, waiting for connections");
+                // Slot 0's part in the bind is over: from here it is a slot
+                // like any other, free and not stepped.
+                (*s.server.slots.as_mut_ptr()).phase = Phase::WaitAccept;
+                ready_clear(s, 0);
+                s.server.bound = 1;
+            } else {
+                // Any other port is a dynamic listener's.
+                #[cfg(feature = "dyn_tables")]
+                s.server
+                    .listeners
+                    .mark_bound(b.local_port, i32::from(b.conn_id));
+            }
+        }
+        NET_MSG_DATA if payload_len > 2 => {
+            let conn = net_proto::conn_id(payload);
+            let data_len = payload_len - 2;
+            if let Some(idx) = find_slot_by_conn_id(s, conn) {
+                let slot = &*s.server.slots.as_ptr().add(idx);
+                if slot.recv_buf.is_null() || slot.rx_discard != 0 {
+                    // Slot freed mid-stream, or the connection is ending
+                    // and reads no more requests; drop the data. It is not
+                    // progress: a peer that only sends still stalls.
+                    return;
+                }
+                // The peek saw room for all of it.
+                rx_append(s, idx, NET_FRAME_HDR + 2, data_len);
+            } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
+                // Proxy backend→client: stage into `send_buf`, or behind it,
+                // for the relay step to flush. The peek saw that there is
+                // room, or ended the slot and with it the relay phase.
+                let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+                if is_proxy_relay_phase(slot.phase) {
+                    let data = &payload[2..];
+                    if relay_fits(slot, data_len) {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            slot.send_buf.add(slot.send_len as usize),
+                            data_len,
+                        );
+                        slot.send_len += data_len as u16;
+                    } else {
+                        slot.ahead.push(data);
+                    }
+                    proxy::note_answer(slot, data);
+                    slot.progress_ms = s.server.now_ms;
+                    s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(data_len as u32);
+                }
+            }
+            // Else: orphan — slot already closed; drop the data.
+        }
+        NET_MSG_CONNECTED => {
+            let Some(c) = net_proto::connected_parts(payload) else {
+                return;
+            };
+            // Whoever dialled it, the id is a new connection's now.
+            retire_id(s, c.conn_id);
+            proxy::dial_answer(s, msg_type, payload);
+        }
+        NET_MSG_ERROR => match net_proto::error_parts(payload) {
+            // An error on a connection is its end.
+            Some((ErrorOf::Conn(conn), _)) => {
+                if let Some(idx) = find_slot_by_conn_id(s, conn) {
+                    (*s.server.slots.as_mut_ptr().add(idx)).peer_closed = PEER_GONE;
+                } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
+                    // The relay flushes what is staged, then tears down.
+                    backend_ended(s, idx, conn, true);
+                }
+            }
+            Some((ErrorOf::Dial(_), _)) => proxy::dial_answer(s, msg_type, payload),
+            Some((ErrorOf::Bind(tag), _)) if tag == dev_requester_tag(&*s.syscalls) => {
+                bind_refused(s);
+            }
+            _ => {}
+        },
+        NET_MSG_CLOSED => {
+            let Some((conn, kind)) = net_proto::closed_parts(payload) else {
+                return;
+            };
+            let gone = kind != net_proto::CLOSED_PEER_FIN;
+            if let Some(idx) = find_slot_by_conn_id(s, conn) {
+                let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+                if gone {
+                    slot.peer_closed = PEER_GONE;
+                } else if slot.peer_closed == 0 {
+                    slot.peer_closed = PEER_FIN;
+                }
+            } else if let Some(idx) = find_slot_by_backend_conn(s, conn) {
+                // Upstream backend closed — the relay flushes any
+                // staged bytes to the client, then tears down.
+                backend_ended(s, idx, conn, gone);
+            } else if gone {
+                // One this server had done with and still owed a close. The
+                // transport lets it go by itself now, so by the time there is
+                // room for the close the id may be another's.
+                s.server.closes.forget(conn);
+            }
+        }
+        stream_credit::MSG_SEND_CREDIT => apply_send_credit(s, payload_len),
+        // The client's address. A backend's own (`MSG_PEER` follows its
+        // `MSG_CONNECTED` too) names no slot by `conn_id` and is dropped.
+        NET_MSG_PEER => {
+            if let Some((conn, family, addr, _)) = net_proto::peer_parts(payload) {
+                if let Some(idx) = find_slot_by_conn_id(s, conn) {
+                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+                    slot.client_family = family;
+                    slot.client_addr = addr;
+                }
+            }
+        }
+        // Observability: the trace context of the stage below (IP, or TLS on top
+        // of it) for this connection. Each request without its own `traceparent`
+        // parents `http.server.request` under it.
+        NET_MSG_TRACE_CTX => {
+            if let Some((conn, trace_id, parent_id, flags)) = stream_trace::ctx_parts(payload) {
+                if let Some(idx) = find_slot_by_conn_id(s, conn) {
+                    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+                    slot.conn_trace_id = trace_id;
+                    slot.conn_parent_id = parent_id;
+                    slot.conn_flags = flags;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether slot 0 has asked for the server's port and not been answered.
+unsafe fn awaits_bind(s: &HttpState) -> bool {
+    (*s.server.slots.as_ptr()).phase == Phase::WaitBound
+}
+
+/// The transport refused this server's unanswered bind. The refusal names no
+/// port, so there is one bind at a time: the server's own, and then the dynamic
+/// listeners' in turn.
+unsafe fn bind_refused(s: &mut HttpState) {
+    if awaits_bind(s) {
+        (*s.server.slots.as_mut_ptr()).phase = Phase::Error;
+    } else {
+        #[cfg(feature = "dyn_tables")]
+        s.server.listeners.mark_binding_refused();
+    }
+}
+
 /// Pump the dynamic-route table consumer one step: run the subscribe /
 /// read / shadow-relist state machine against `routes_prefix`. No-op when
 /// the feature is off (`routes_prefix_len == 0`), keeping the server
@@ -3211,28 +3139,19 @@ pub(crate) unsafe fn pump_dyn_routes(s: &mut HttpState) {
     pump_dyn_routes_on(s);
 }
 
-/// Dynamic routes dropped for want of room (`http.routes.dropped`); 0
-/// without `dyn_tables`.
-pub(crate) fn dyn_routes_dropped(s: &HttpState) -> u32 {
+/// Rows and backends the dynamic tables refused, or had no room for
+/// (`http.routes.dropped`); 0 without `dyn_tables`.
+pub(crate) fn table_rows_dropped(s: &HttpState) -> u32 {
     #[cfg(feature = "dyn_tables")]
-    return s.server.dyn_routes.dropped;
+    return s
+        .server
+        .dyn_routes
+        .dropped
+        .wrapping_add(s.server.listeners.dropped);
     #[cfg(not(feature = "dyn_tables"))]
     {
         let _ = s;
         0
-    }
-}
-
-/// An untagged refusal owned by no connection is a refused mid-life bind
-/// (the reconciler keeps one outstanding): mark it. False without
-/// `dyn_tables`, which issues none.
-fn dyn_binding_refused(s: &mut HttpState) -> bool {
-    #[cfg(feature = "dyn_tables")]
-    return s.server.listeners.mark_binding_refused();
-    #[cfg(not(feature = "dyn_tables"))]
-    {
-        let _ = s;
-        false
     }
 }
 
@@ -3267,10 +3186,35 @@ pub(crate) fn aborts_delivered(s: &HttpState) -> bool {
     }
 }
 
+/// Outer step loop. Drains inbound messages once via the demux,
+/// then walks the ready-slot bitmap so per-tick cost is O(active)
+/// rather than O(MAX_CONCURRENT_CONNS).
+///
+/// The bitmap holds one bit per slot. `alloc_free_slot` sets it on
+/// accept; `slot_release_buffers` clears it on close. Slot 0
+/// during the bind sequence is the one exception: bit 0 is set by
+/// `init()` and cleared when the demux reads the answer to the bind
+/// (slot 0 then behaves like any other slot).
+///
+/// Iteration starts at `step_cursor` and walks the bitmap forward
+/// (wrapping at the end). Each tick advances the cursor by one
+/// slot so no single conn can starve others on consecutive ticks.
+///
+/// A function of its own: merged into `module_step` with the client's, the two
+/// come out kilobytes larger on a board.
+#[inline(never)]
 pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     // `now_ms` was sampled by `module_step` before dispatch — one clock read
     // per pass, shared by this path and the HTTP/3 mux path.
     demux_inbound(s);
+    if (*s.server.slots.as_ptr()).phase == Phase::Error {
+        // The transport refused the port. There is nothing to serve on, and the
+        // kernel's answer to a fault is to start the module again.
+        return StepReturn::error(-1);
+    }
+    // Closes owed from before, and to the backends the demux read the end of.
+    flush_closes(s);
+    peers::drain(s);
     // Application records are read once per step, before any connection
     // runs: `response_in` feeds every connection, so a per-connection read
     // would let whichever stepped first take a record addressed to another.
@@ -3279,6 +3223,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     app::drain_responses(s);
     pump_dyn_routes(s);
     pump_listeners(s);
+    ws::drain_admissions(s);
     // Re-offer lifecycle events a full `ws_event_out` refused earlier. Before
     // the drain check below, so a closure reported on the last connection is
     // handed over rather than stranded by the instance reporting itself done.
@@ -3288,22 +3233,33 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
     // same tick the slot is served.
     session::pump(s);
 
-    // Graceful-drain check, run before any per-slot work. Drain is
+    // Graceful-drain check, run before any per-slot work, and the only place
+    // that says the drain is done: a module that has said so is not stepped
+    // again. Drain is
     // complete once `module_drain` has set the flag, the listener
     // has bound, and no in-flight conns remain. This is
     // slot-agnostic on purpose — slot 0 is reused for connections
     // after bind, so it's not always the listener slot when drain
     // is requested.
     //
-    // Also once every lifecycle event has been delivered: an application whose
-    // last `closed` never arrived would track the connection indefinitely.
+    // Also once every close has been written, or the connection stays open at
+    // the transport, and every lifecycle event delivered: an application whose
+    // last `closed` never arrived would track the connection indefinitely. For
+    // the same reason an accept still on the lane has to be read and closed, and
+    // the answer to every dial waited for.
     if s.server.draining != 0
         && s.server.bound != 0
-        && active_slot_count(s) == 0
+        && s.server.slots_held == 0
+        && s.server.closes.count == 0
         && s.server.ws_event_len == 0
         && aborts_delivered(s)
+        && s.server.lane.is_empty()
     {
-        return StepReturn::Done;
+        if s.server.dials.out(s.server.now_ms) == 0 {
+            return StepReturn::Done;
+        }
+        let at = s.server.dials.lost_at();
+        super::wake_by(s, at);
     }
 
     let mut aggregated = StepReturn::Continue;
@@ -3352,6 +3308,7 @@ pub(crate) unsafe fn step(s: &mut HttpState) -> StepReturn {
                 if r.raw() > aggregated.raw() {
                     aggregated = r;
                 }
+                rx_ahead_end(s, idx);
             }
             word_idx += 1;
         }
@@ -3406,6 +3363,40 @@ pub unsafe fn test_shed_metrics(state: *mut u8) -> ShedMetrics {
         conns_evicted_idle: s.server.conns_evicted_idle,
         slots_high_water: s.server.slots_high_water as u32,
     }
+}
+
+/// Bytes held to read ahead with ([`ahead::RX_AHEAD_BUDGET`]), all connections
+/// together.
+///
+/// # Safety
+/// See [`routes::test_inject_dyn_route`].
+#[cfg(feature = "host-test")]
+pub unsafe fn test_read_ahead(state: *mut u8) -> u32 {
+    (*(state as *mut HttpState)).server.rx_ahead
+}
+
+/// Leave nothing to read ahead with, as on a board, or where other connections
+/// have taken all there is.
+///
+/// # Safety
+/// See [`routes::test_inject_dyn_route`].
+#[cfg(feature = "host-test")]
+pub unsafe fn test_spend_read_ahead(state: *mut u8) {
+    (*(state as *mut HttpState)).server.rx_ahead = RX_AHEAD_BUDGET;
+}
+
+/// How many slots hold a connection: as the server keeps count, and counted.
+///
+/// # Safety
+/// See [`routes::test_inject_dyn_route`].
+#[cfg(feature = "host-test")]
+pub unsafe fn test_slots_held(state: *mut u8) -> [usize; 2] {
+    let s = &*(state as *mut HttpState);
+    let slots = core::slice::from_raw_parts(s.server.slots.as_ptr(), MAX_CONCURRENT_CONNS);
+    [
+        usize::from(s.server.slots_held),
+        slots.iter().filter(|c| c.conn_id >= 0).count(),
+    ]
 }
 
 /// [`SendCredit::room`] for a connection `sent` bytes in against `limit`,

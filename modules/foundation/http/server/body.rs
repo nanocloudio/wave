@@ -17,9 +17,9 @@
 //! `(bytes_written, more_pending)`. They keep their position state in
 //! `ServerState` (`tmpl_pos` / `index_pos` / `file_chan`) so that successive
 //! calls advance through the body. h1's `step_send_*` helpers and h2's
-//! `Sub::SendingBody` substate share these renderers — h1 writes to
-//! `send_buf` at offset 0; h2 writes at offset `FRAME_HEADER_LEN` so it can
-//! backfill an h2 DATA frame header.
+//! `send_body_frame` share these renderers — h1 writes to `send_buf` at
+//! offset 0; h2 writes at offset `FRAME_HEADER_LEN` so it can backfill an h2
+//! DATA frame header.
 
 use super::cache::lookup_var;
 use super::response::{build_error, build_header};
@@ -446,6 +446,7 @@ pub(crate) unsafe fn finish_response(s: &mut HttpState) {
     // Observability: a response is fully drained here (keepalive reuse or
     // close), so this is the single span-end chokepoint for the request.
     emit_request_span(s);
+    super::cache::release_body_source(s);
     let (keepalive, header_end_off, recv_len) = match cur_slot(s) {
         Some(c) => (
             c.keepalive != 0,
@@ -475,8 +476,9 @@ pub(crate) unsafe fn finish_response(s: &mut HttpState) {
     }
     let now = s.server.now_ms;
     if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = leftover as u16;
+        cur.recv_len = leftover as u32;
         cur.recv_parsed = 0;
+        cur.head_looked = 0;
         cur.req_path_len = 0;
         // The keepalive clock starts here: the connection has served, and
         // from this instant an empty request buffer is idleness rather than

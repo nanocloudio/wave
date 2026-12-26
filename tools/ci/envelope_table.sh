@@ -7,7 +7,7 @@
 # instance in front of it seats one session unless its graph asks for two.
 # This script reads each constant from the synced SDK profile (every
 # transport ceiling, TLS sessions and QUIC connections included), the tls
-# manifest's per-instance seat defaults and Wave's own sources, renders
+# manifest's seats per instance and bytes per seat, and Wave's own sources, renders
 # `docs/reference/envelope.md`, and in check mode fails when the committed
 # document disagrees — so the table a reader consults cannot drift from the
 # constant the module compiled.
@@ -31,17 +31,21 @@ if [[ ! -f "$TLS_MANIFEST" ]]; then
   exit 1
 fi
 
-# The tls `sessions` parameter's default seats (tag 30 of heap_per_param):
-# `default = { default = N, aarch64 = M }`. `key` is "default" or "aarch64".
-tls_seats() { # key
-  awk -v k="$1" '
-    /tag = 30,/ {
-      s = $0; sub(/.*default = \{ */, "", s); sub(/ *\}.*/, "", s)
+# The tls `sessions` parameter: tag 30 of the module's own heap_per_param, not of
+# a variant's. `default = { default = N, aarch64 = M }` is how many sessions an
+# instance seats, `bytes_each = { … }` what each costs.
+tls_sessions() { # default|bytes_each default|aarch64
+  awk -v f="$1" -v k="$2" '
+    /^\[/ { own = ($0 == "[capacities]") }
+    own && /tag = 30,/ {
+      s = $0; sub(".*[ ,]" f " = [{] *", "", s); sub(/ *\}.*/, "", s)
       n = split(s, kv, / *, */)
       for (i = 1; i <= n; i++) { split(kv[i], p, / *= */); if (p[1] == k) { print p[2]; exit } }
     }
   ' "$TLS_MANIFEST"
 }
+tls_seats() { tls_sessions default "$1"; }
+tls_seat_kib() { echo $((($(tls_sessions bytes_each "$1") + 512) / 1024)); }
 
 # const NAME: usize = N; inside the `mod profile_X { ... }` block of the SDK.
 sdk_const() { # profile module name
@@ -89,12 +93,11 @@ The effective envelope is the SMALLEST ceiling on the path, which is rarely
 the layer being asked about. The TLS row is the ceiling on the tls module's
 \`sessions\` parameter, not what an instance seats: an instance seats
 $(tls_seats aarch64) sessions on aarch64 and $(tls_seats default) on rp2350 unless its graph sets
-\`sessions\`, and each seat is module heap the graph pays for. So by default
-the tls instance bounds HTTPS concurrency on both targets, at $(tls_seats aarch64) on aarch64
-and $(tls_seats default) on rp2350, while the HTTP tables there hold
-$(sdk_const profile_host MAX_CONCURRENT_CONNS) and $(sdk_const profile_embedded MAX_CONCURRENT_CONNS). A plaintext rp2350 listener serves
-$(sdk_const profile_embedded MAX_CONCURRENT_CONNS) connections; an HTTPS one serves $(tls_seats default) at a time, or
-$(sdk_const profile_embedded MAX_SESSIONS) with \`sessions: $(sdk_const profile_embedded MAX_SESSIONS)\` (about 39 KiB of heap per seat).
+\`sessions\`, and each seat is module heap the graph pays for: about $(tls_seat_kib aarch64) KiB on
+aarch64 and $(tls_seat_kib default) KiB on rp2350. So by default the tls instance bounds HTTPS
+concurrency on both targets, at $(tls_seats aarch64) on aarch64 and $(tls_seats default) on rp2350, while the HTTP
+tables there hold $(sdk_const profile_host MAX_CONCURRENT_CONNS) and $(sdk_const profile_embedded MAX_CONCURRENT_CONNS). A plaintext rp2350 listener serves
+$(sdk_const profile_embedded MAX_CONCURRENT_CONNS) connections; an HTTPS one serves $(tls_seats default) at a time, or $(sdk_const profile_embedded MAX_SESSIONS) with \`sessions: $(sdk_const profile_embedded MAX_SESSIONS)\`.
 
 ## Per target
 
@@ -102,7 +105,7 @@ $(sdk_const profile_embedded MAX_SESSIONS) with \`sessions: $(sdk_const profile_
 |---|---|---|---|---|---|
 | TCP connections | \`ip::MAX_TCP_CONNS\` | $(sdk_const profile_host MAX_TCP_CONNS) | $(sdk_const profile_embedded MAX_TCP_CONNS) | Fluxor profile constant | SYN unanswered |
 | TLS sessions | \`tls::MAX_SESSIONS\` | $(sdk_const profile_host MAX_SESSIONS) | $(sdk_const profile_embedded MAX_SESSIONS) | Fluxor profile constant | accepted conn closed, \`[tls] no session slot\` |
-| HTTP slots | \`http::MAX_CONCURRENT_CONNS\` | $(sdk_const profile_host MAX_CONCURRENT_CONNS) | $(sdk_const profile_embedded MAX_CONCURRENT_CONNS) | Wave, from the Fluxor profile (floor 2: rp2040 holds 2) | idle keepalive evicted, else accept closed (\`conns_refused_slots\`) |
+| HTTP slots | \`http::MAX_CONCURRENT_CONNS\` | $(sdk_const profile_host MAX_CONCURRENT_CONNS) | $(sdk_const profile_embedded MAX_CONCURRENT_CONNS) | Wave, from the Fluxor profile (floor 2: rp2040 holds 2) | the connection idle for longest evicted, else accept closed (\`conns_refused_slots\`) |
 | HTTP arena working set | \`http::ARENA_WORKING_SET_CONNS\` | $(sdk_const profile_host ARENA_WORKING_SET_CONNS) | $(sdk_const profile_embedded ARENA_WORKING_SET_CONNS) | Wave, from the Fluxor profile (with the slots on an MCU) | accept closed (\`conns_refused_arena\`) |
 | HTTP receive buffer / conn | \`http::RECV_BUF_SIZE\` | $(sdk_const profile_host RECV_BUF_SIZE) | $(sdk_const profile_embedded RECV_BUF_SIZE) | Fluxor profile constant | demux stalls (\`demux_stalls\`) |
 | h2 streams / connection | \`h2::MAX_STREAMS\` | $(wave_const "$H2" MAX_STREAMS aarch64) | $(wave_const "$H2" MAX_STREAMS other) | Wave | REFUSED_STREAM (\`h2_streams_refused\`) |

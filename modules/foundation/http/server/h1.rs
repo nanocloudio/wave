@@ -6,18 +6,16 @@
 //! that cannot make progress yields and is re-entered next tick rather than
 //! looping.
 //!
-//! # Why the bind and accept phases live here
+//! # Why the bind phases live here
 //!
-//! `Init` → `Binding` → `WaitBound` → `WaitAccept` are not HTTP/1-specific in
-//! their bytes, but they are HTTP/1-specific in their MODEL: one connection,
-//! served to completion, then reused or closed. That model is what `ConnSlot`
-//! implements, and h2 and h3 both reach their own front ends *through* it —
-//! `Phase::H2Active` hands off to `super::h2::step` after the upgrade or the
-//! ALPN preface is seen, and an h3 stream is dispatched against a slot this
-//! machine allocated. So the accept path is h1's, and the other generations
-//! borrow it; inverting that — a generation-neutral "accept" file with h1's
-//! phases elsewhere — would split one state machine across two files for the
-//! sake of a boundary that does not exist in the code.
+//! `Init`, `WaitBound` and `WaitAccept` are not HTTP/1-specific in their bytes,
+//! but they are in their MODEL: one connection, served to completion, then
+//! reused or closed. That model is what `ConnSlot` implements, and h2 and h3
+//! both reach their own front ends *through* it: `Phase::H2Active` hands off to
+//! `super::h2::step` after the upgrade or the ALPN preface is seen, and an h3
+//! stream is dispatched against a slot of the same table. This machine only asks
+//! for the port. The answer, and every connection after it, comes in through
+//! `super::demux_inbound`, which gives a free slot its connection.
 //!
 //! Everything a phase needs beyond the slot itself comes from a subsystem:
 //! `super::routes` to match, `super::cache` to fill, `super::body` to render and
@@ -25,41 +23,33 @@
 //! `super::proxy` to relay. This file owns the ORDER, not the work.
 
 use super::super::abi::contracts::storage::fs;
-use super::super::connection::{
-    net_proto, stream_credit, stream_trace, NET_BUF_SIZE, NET_CMD_BIND, NET_MSG_ACCEPTED,
-    NET_MSG_BOUND, NET_MSG_CLOSED, NET_MSG_DATA, NET_MSG_ERROR, NET_MSG_TRACE_CTX,
-};
+use super::super::connection::{NET_BUF_SIZE, NET_CMD_BIND};
 use super::super::wire;
+use super::super::wire::h1::hex_digit;
 use super::body::{
     finish_response, parse_file_index, step_send_file, step_send_fs_file, step_send_index,
     step_send_static, step_send_template, step_unrouted_file_dispatch,
 };
 use super::cache::{
-    cache_alloc, cache_lookup, cache_refuse_oversize, cache_refuse_unread, cache_release_for_route,
-    drain_variables, CACHE_COMPLETE,
+    cache_fetch_step, cache_try_or_fetch, drain_variables, release_body_source, CacheLookup,
+    CacheStepResult,
 };
 use super::listeners::bind_payload;
-use super::proxy::{
-    begin_proxy, proxy_build_forward_head, proxy_connect_failed, proxy_dial, proxy_dial_retry,
-    proxy_relay_step, try_begin_dyn_proxy,
-};
+use super::proxy::{self, bad_gateway, begin_proxy, proxy_relay_step, try_begin_dyn_proxy};
 use super::response::{
     build_error, build_error_416, build_header, build_header_fs_full, build_header_fs_partial,
     build_header_with_len, put_bytes, put_ipv4_decimal, put_u32_decimal,
 };
 use super::routes::{
-    content_type_from_path, match_route_path, Route, HANDLER_APP, HANDLER_FILE, HANDLER_FS_FILE,
-    HANDLER_FS_LIST, HANDLER_PROXY, HANDLER_STATIC, HANDLER_STREAM, HANDLER_TEMPLATE,
-    HANDLER_WEBSOCKET, HANDLER_WEBSOCKET_ADMIT, HANDLER_WEBSOCKET_FANOUT,
+    content_type_from_path, match_route_path, page_type, path_before_query, Route, HANDLER_APP,
+    HANDLER_FILE, HANDLER_FS_FILE, HANDLER_FS_LIST, HANDLER_PROXY, HANDLER_STATIC, HANDLER_STREAM,
+    HANDLER_TEMPLATE, HANDLER_WEBSOCKET, HANDLER_WEBSOCKET_ADMIT, HANDLER_WEBSOCKET_FANOUT,
     HANDLER_WEBSOCKET_SESSION,
 };
 use super::ws::{
-    begin_ws_upgrade, ws_begin_close, ws_compose_accept, ws_drain_fanout_input, ws_offer_admission,
-    ws_poll_admission, ws_report_event, ws_validate_upgrade, AdmitPoll, WS_ADMIT_TIMEOUT_MS,
-};
-use super::ws::{
-    http_status_line, ws_process_inbound, ws_queue_envelope_on_active, RETAINED_ENVELOPE_HDR,
-    WS_EV_OPENED, WS_ORIGIN_LOCAL,
+    begin_ws_upgrade, ws_begin_close, ws_decided, ws_drain_fanout_input, ws_may_process,
+    ws_offer_admission, ws_process_inbound, ws_queue_envelope_on_active, ws_report_event,
+    ws_validate_upgrade, RETAINED_ENVELOPE_HDR, WS_ADMIT_TIMEOUT_MS, WS_EV_OPENED, WS_ORIGIN_LOCAL,
 };
 use fluxor_rt::StepReturn;
 // The h2 helpers are gated with the state they touch: `http-web` links no
@@ -69,13 +59,13 @@ use fluxor_rt::StepReturn;
 use super::app;
 use super::reqbody;
 use super::{
-    alloc_free_slot, close_net_conn, cur_conn_id, cur_fs_file, cur_matched_route, cur_phase,
+    abandon_connection, cur_conn_id, cur_fs_file, cur_matched_route, cur_phase,
     cur_recv_buf_mut_ptr, cur_recv_buf_ptr, cur_recv_len, cur_send_buf_mut_ptr, cur_send_buf_ptr,
     cur_send_len, cur_send_offset, cur_slot, cur_slot_mut, cur_ws_fan_out, current_slot_index,
-    dev_micros, dev_millis, dev_telemetry_enabled, file_select, find_slot_by_conn_id, hex_val, log,
-    net_read_frame, net_send, net_send_conn, net_write_frame, ready_clear, release_file_chan,
-    reset_connection, source_state, try_acquire_file_chan, HttpState, Phase, SourceState,
-    MAX_CONTENT_TYPE, MAX_FS_PATH, MAX_PATH, NET_FRAME_HDR, POLL_IN, RECV_BUF_SIZE, SEND_BUF_SIZE,
+    dev_micros, dev_telemetry_enabled, file_select, log, net_send, net_send_conn, net_write_frame,
+    release_file_chan, reset_connection, source_state, try_acquire_file_chan, HttpState, Phase,
+    SourceState, MAX_CONTENT_TYPE, MAX_FS_PATH, MAX_PATH, PEER_GONE, POLL_IN, RECV_BUF_SIZE,
+    SEND_BUF_SIZE,
 };
 #[cfg(feature = "h2")]
 use super::{cur_h2_mut, ensure_h2_state};
@@ -105,6 +95,27 @@ unsafe fn source_failed(s: &mut HttpState) {
     );
     if let Some(cur) = cur_slot_mut(s) {
         cur.phase = Phase::DrainSend;
+    }
+}
+
+/// Begin the answer whose body is route `ri`'s in the pool: inline, or `cached`
+/// and this slot counted as its reader until its response ends.
+unsafe fn begin_pool_body(s: &mut HttpState, ri: i8, cached: bool) {
+    let r = &*s.server.routes.as_ptr().add(ri as usize);
+    let (handler, body_len) = (r.handler, r.body_len);
+    let (named, len) = (r.content_type, r.content_type_len);
+    let ct = page_type(&named, len);
+    // A static body's length is known, which keeps the connection for the next
+    // request. A template renders to a length that is not, and ends with it.
+    if handler == HANDLER_STATIC {
+        build_header_with_len(s, b"200 OK", ct, body_len);
+    } else {
+        build_header(s, b"200 OK", ct);
+    }
+    if let Some(cur) = cur_slot_mut(s) {
+        cur.tmpl_pos = 0;
+        cur.cache_retained = u8::from(cached);
+        cur.phase = Phase::SendHeaders;
     }
 }
 
@@ -179,7 +190,7 @@ pub(crate) unsafe fn compose_fs_path(
     while k < suffix_len {
         let mut b = *suffix.add(k);
         if b == b'%' && k + 3 <= suffix_len {
-            match (hex_val(*suffix.add(k + 1)), hex_val(*suffix.add(k + 2))) {
+            match (hex_digit(*suffix.add(k + 1)), hex_digit(*suffix.add(k + 2))) {
                 (Some(h), Some(l)) => {
                     b = (h << 4) | l;
                     k += 3;
@@ -246,10 +257,7 @@ unsafe fn begin_fs_root(s: &mut HttpState) -> StepReturn {
     if target_len > MAX_PATH {
         return fs_path_refused(s, FsPathError::TooLong);
     }
-    let mut plen = 0usize;
-    while plen < req_len && *req_ptr.add(plen) != b'?' {
-        plen += 1;
-    }
+    let plen = path_before_query(req_ptr, req_len);
     let mut base = [0u8; MAX_FS_PATH];
     let mut base_len = s.server.fs_root_len as usize;
     base[..base_len].copy_from_slice(&s.server.fs_root[..base_len]);
@@ -685,37 +693,42 @@ unsafe fn host_refused(s: &HttpState) -> bool {
     super::super::route_key::h1_host(core::slice::from_raw_parts(recv_ptr, heo)).is_err()
 }
 
+/// Where `end` first begins in the `len` bytes the current slot has buffered:
+/// the end of a line, and once that is found the end of the head.
+///
+/// What was searched before is not searched again. A client that sends most of
+/// a head and then waits would otherwise cost every step all of what it sent,
+/// and one that sends it a byte at a time the square of it.
+unsafe fn find_end(s: &mut HttpState, end: &[u8], len: usize) -> Option<usize> {
+    let cur = cur_slot_mut(s)?;
+    let mut at = usize::from(cur.head_looked);
+    while at + end.len() <= len {
+        let mut same = 0;
+        while same < end.len() && *cur.recv_buf.add(at + same) == end[same] {
+            same += 1;
+        }
+        if same == end.len() {
+            return Some(at);
+        }
+        at += 1;
+    }
+    cur.head_looked = at as u16;
+    None
+}
+
 pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
     drain_variables(s);
 
-    // Background-drain inbound network messages during phases that
-    // don't already poll `net_in_chan` themselves. Without this the
-    // channel buffer fills up while the server is mid-response and
-    // the upstream network module stops `accept()`ing new TCP
-    // connections — TCP wedges from the outside even though the
-    // scheduler keeps ticking. WaitBound / WaitAccept / RecvRequest /
-    // WsActive are excluded because their per-phase handlers consume
-    // the same channel directly with phase-specific semantics.
-    // Inbound channel drain happens once per `step()` call via
-    // `demux_inbound` (sibling of this function), which routes
-    // every frame to the right slot. Per-slot ticks do not poll
-    // the channel themselves.
-
-    // If MSG_CLOSED has fired for the current conn, any outbound-write
-    // phase will spin against a closed slot — IP accepts CMD_SEND on
-    // CloseWait but the bytes never reach the wire, so `send_offset`
-    // never advances. Short-circuit to CloseConn so WaitAccept gets
-    // ticks again.
+    // A client that has finished sending, or has gone. A phase that only waits
+    // on it, or only writes to it, is over: `RecvRequest` with nothing buffered
+    // would wait forever for a request, a send is taken by the transport and
+    // reaches nobody, and `h2::step` does not see the close and would wait for
+    // frames that never come. With a client that has gone, so is a phase that
+    // still does something for it.
     //
-    // RecvRequest / H2Active included so a connect-then-close client
-    // (peer_closed=1 with recv_len=0) doesn't leak the slot:
-    //   - RecvRequest at the bottom of this match returns 0 when
-    //     `recv_len == 0`, with no peer_closed check; without this
-    //     preemption the slot stays in RecvRequest forever.
-    //   - H2Active hands off to `h2::step`, which doesn't see the
-    //     close (demux consumed it) so it can stall on stream-init
-    //     waits the peer will never satisfy.
-    if cur_slot(s).map(|c| c.peer_closed).unwrap_or(0) != 0 {
+    // `WsActive` sees to it itself: it has a closure to report.
+    let peer_closed = cur_slot(s).map_or(0, |c| c.peer_closed);
+    if peer_closed != 0 {
         let phase = cur_phase(s);
         #[cfg(feature = "h2")]
         let h2_active = phase == Phase::H2Active;
@@ -739,21 +752,16 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     | Phase::ProxyWaitConnect
                     | Phase::ProxySendRequest
                     | Phase::ProxyRelayBody
-            );
-        if closes {
-            if cur_fs_file(s) >= 0 {
-                ((*s.syscalls).provider_call)(
-                    cur_fs_file(s),
-                    super::super::abi::registry::fs::CLOSE, // FS_CLOSE
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
+            )
+            || peer_closed == PEER_GONE
+                && matches!(
+                    phase,
+                    Phase::DispatchRoute
+                        | Phase::RecvBody
+                        | Phase::AppExchange
+                        | Phase::WsAwaitAdmit
                 );
-                if let Some(cur) = cur_slot_mut(s) {
-                    cur.fs_file = -1;
-                }
-            }
+        if closes {
             if let Some(cur) = cur_slot_mut(s) {
                 cur.phase = Phase::CloseConn;
             }
@@ -775,7 +783,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             let sys = &*s.syscalls;
             let chan = s.net_out_chan;
             let buf = s.net_buf.as_mut_ptr();
-            let payload = bind_payload(s.server.port);
+            let payload = bind_payload(s, s.server.port);
             let wrote = net_write_frame(
                 sys,
                 chan,
@@ -795,136 +803,8 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
         }
 
         Phase::WaitBound => {
-            if s.net_in_chan < 0 {
-                return StepReturn::Continue;
-            }
-            let sys = &*s.syscalls;
-            let chan = s.net_in_chan;
-            let poll = (sys.channel_poll)(chan, POLL_IN);
-            if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-                return StepReturn::Continue;
-            }
-
-            let buf = s.net_buf.as_mut_ptr();
-            let (msg_type, payload_len) = net_read_frame(sys, chan, buf, NET_BUF_SIZE);
-            match msg_type {
-                // Multi-anchor demux: on a shared `net_in` fan IP emits one
-                // MSG_BOUND per anchor's CMD_BIND. Treat only the bound for
-                // OUR listener port as ours. Ignoring a neighbour's bound
-                // here prevents this server from flipping to WaitAccept /
-                // `bound` on someone else's listen completing first.
-                NET_MSG_BOUND
-                    if net_proto::bound_parts(core::slice::from_raw_parts(
-                        s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                        payload_len,
-                    ))
-                    .is_some_and(|(_, port, _)| port == s.server.port) =>
-                {
-                    log(s, b"[http] bound, waiting for connections");
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.phase = Phase::WaitAccept;
-                    }
-                    // Slot 0's bind-sequence work is done; demux now
-                    // owns its lifecycle like any other slot. Drop
-                    // it from the ready bitmap so idle ticks are
-                    // free, and flip the global bound flag so the
-                    // demux can run from now on.
-                    if let Some(idx) = current_slot_index(s) {
-                        ready_clear(s, idx);
-                    }
-                    s.server.bound = 1;
-                    return StepReturn::Burst;
-                }
-                NET_MSG_ERROR => {
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.phase = Phase::Error;
-                    }
-                    return StepReturn::error(-1);
-                }
-                NET_MSG_ACCEPTED => {
-                    // A connection accepted by linux_net while we were
-                    // still binding. Allocate a slot directly — the
-                    // slot table is the queue. Multi-anchor demux: claim
-                    // only accepts on our bound port (see the demux path).
-                    let Some((conn, port, generation, granted)) =
-                        super::accepted_in_net_buf(s, payload_len)
-                    else {
-                        return StepReturn::Burst;
-                    };
-                    if port == s.server.port {
-                        if let Some(idx) = alloc_free_slot(s, conn, generation) {
-                            let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                            slot.phase = Phase::RecvRequest;
-                            slot.credit = super::SendCredit::granted(granted);
-                        } else {
-                            close_net_conn(s, conn);
-                        }
-                    }
-                    return StepReturn::Burst;
-                }
-                NET_MSG_DATA if payload_len > 2 => {
-                    // Append directly to the owning slot's `recv_buf`.
-                    let conn = net_proto::conn_id(core::slice::from_raw_parts(
-                        s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                        payload_len,
-                    ));
-                    let data_ptr = s.net_buf.as_ptr().add(NET_FRAME_HDR + 2);
-                    let data_len = payload_len - 2;
-                    if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                        let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                        if slot.recv_buf.is_null() {
-                            // Slot freed mid-stream; drop the data.
-                            return StepReturn::Burst;
-                        }
-                        let space = slot.recv_cap as usize - slot.recv_len as usize;
-                        let to_copy = data_len.min(space);
-                        if to_copy > 0 {
-                            let dst = slot.recv_buf.add(slot.recv_len as usize);
-                            core::ptr::copy_nonoverlapping(data_ptr, dst, to_copy);
-                            slot.recv_len += to_copy as u16;
-                        }
-                    }
-                    // Else: orphan — drop.
-                    return StepReturn::Burst;
-                }
-                NET_MSG_CLOSED if payload_len >= 2 => {
-                    let conn = net_proto::conn_id(core::slice::from_raw_parts(
-                        s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                        payload_len,
-                    ));
-                    if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                        let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                        slot.peer_closed = 1;
-                    }
-                    return StepReturn::Burst;
-                }
-                stream_credit::MSG_SEND_CREDIT => {
-                    super::apply_send_credit(s, payload_len);
-                    return StepReturn::Burst;
-                }
-                NET_MSG_TRACE_CTX => {
-                    // Observability: the upstream (IP via TLS) trace context for
-                    // this connection — `[conn_id][trace_id 16][tls_span_id 8]`.
-                    // Store as the connection default; each request without its
-                    // own `traceparent` parents `http.server.request` under it.
-                    if dev_telemetry_enabled(&*s.syscalls) {
-                        let ctx = stream_trace::ctx_parts(core::slice::from_raw_parts(
-                            s.net_buf.as_ptr().add(NET_FRAME_HDR),
-                            payload_len,
-                        ));
-                        if let Some((conn, trace_id, parent_id, flags)) = ctx {
-                            if let Some(idx) = find_slot_by_conn_id(s, conn) {
-                                let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
-                                slot.conn_trace_id = trace_id;
-                                slot.conn_parent_id = parent_id;
-                                slot.conn_flags = flags;
-                            }
-                        }
-                    }
-                    return StepReturn::Burst;
-                }
-                _ => return StepReturn::Burst,
-            }
+            // No-op — the demux reads the answer to the bind, as it reads
+            // everything else on the lane.
         }
 
         Phase::WaitAccept => {
@@ -992,7 +872,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         j += 1;
                     }
                     if let Some(cur) = cur_slot_mut(s) {
-                        cur.recv_len = leftover as u16;
+                        cur.recv_len = leftover as u32;
                     }
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.recv_parsed = 0;
@@ -1012,24 +892,15 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 // Not the preface; fall through to h1 parsing.
             }
 
+            // A head ends within `RECV_BUF_SIZE` however much is buffered.
+            let len = len.min(RECV_BUF_SIZE);
             if recv_parsed == 0 {
-                let ptr = cur_recv_buf_ptr(s);
-                let mut has_line = false;
-                let mut i = 0;
-                while i + 1 < len {
-                    if *ptr.add(i) == b'\r' && *ptr.add(i + 1) == b'\n' {
-                        has_line = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if has_line {
+                if find_end(s, b"\r\n", len).is_some() {
                     let recv_buf_ptr = cur_recv_buf_ptr(s);
                     let plen = if let Some(cur) = cur_slot_mut(s) {
-                        let recv_len = cur.recv_len as usize;
                         wire::h1::parse_request_line(
                             recv_buf_ptr,
-                            recv_len,
+                            len,
                             cur.req_path.as_mut_ptr(),
                             MAX_PATH,
                         )
@@ -1066,7 +937,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                             return StepReturn::Continue;
                         }
                     }
-                } else if cur_recv_len(s) as usize >= RECV_BUF_SIZE {
+                } else if len == RECV_BUF_SIZE {
                     build_error(s, b"400 Bad Request", b"Bad Request\n");
                     if let Some(cur) = cur_slot_mut(s) {
                         cur.phase = Phase::DrainSend;
@@ -1078,24 +949,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             let recv_parsed = cur_slot(s).map(|c| c.recv_parsed).unwrap_or(0);
             if recv_parsed == 1 {
                 let ptr = cur_recv_buf_ptr(s);
-                let scan_len = cur_recv_len(s) as usize;
-                let mut found_at: Option<usize> = None;
-                if scan_len >= 4 {
-                    let mut i = 0;
-                    while i + 3 < scan_len {
-                        if *ptr.add(i) == b'\r'
-                            && *ptr.add(i + 1) == b'\n'
-                            && *ptr.add(i + 2) == b'\r'
-                            && *ptr.add(i + 3) == b'\n'
-                        {
-                            found_at = Some(i);
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-
-                if let Some(crlf_pos) = found_at {
+                if let Some(crlf_pos) = find_end(s, b"\r\n\r\n", len) {
                     // Pin keep-alive disposition before DispatchRoute
                     // so every write_status_line sees the right flag.
                     let head_len = crlf_pos + 4;
@@ -1206,17 +1060,19 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         cur.span_start_us = span_now;
                     }
                     return StepReturn::Burst;
-                } else if cur_recv_len(s) as usize >= RECV_BUF_SIZE {
-                    let l = cur_recv_len(s) as usize;
-                    if l >= 3 {
-                        let p = cur_recv_buf_mut_ptr(s);
-                        *p = *p.add(l - 3);
-                        *p.add(1) = *p.add(l - 2);
-                        *p.add(2) = *p.add(l - 1);
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.recv_len = 3;
-                        }
+                } else if len == RECV_BUF_SIZE {
+                    // A head longer than this server reads. Refused whole:
+                    // whatever part of it were kept would be read as a request
+                    // its sender did not write.
+                    build_error(
+                        s,
+                        b"431 Request Header Fields Too Large",
+                        b"Request Header Fields Too Large\n",
+                    );
+                    if let Some(cur) = cur_slot_mut(s) {
+                        cur.phase = Phase::DrainSend;
                     }
+                    return StepReturn::Burst;
                 }
             }
         }
@@ -1232,10 +1088,11 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         cur_send_buf_ptr(s).add(cur_send_offset(s) as usize),
                         remaining,
                     );
-                    if sent > 0 {
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.send_offset += sent as u16;
-                        }
+                    if sent <= 0 {
+                        return StepReturn::Continue;
+                    }
+                    if let Some(cur) = cur_slot_mut(s) {
+                        cur.send_offset += sent as u16;
                     }
                     return StepReturn::Burst;
                 }
@@ -1356,8 +1213,10 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             if ri < 0 {
                 // No static route — consult the dynamic-route proxy
                 // table, consulted after the static arena. An empty table
-                // falls through to the fixed 404 surface.
-                if try_begin_dyn_proxy(s) {
+                // falls through to the fixed 404 surface. A request whose body
+                // has been dropped was in no table when it came, and has
+                // nothing left to relay to a route written since.
+                if (body_pending || body_declared == 0) && try_begin_dyn_proxy(s) {
                     return StepReturn::Burst;
                 }
                 if body_pending {
@@ -1378,7 +1237,6 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             }
             let route = &*s.server.routes.as_ptr().add(ri as usize);
             let handler = route.handler;
-            let src_idx = route.source_index;
             // An application takes the request as an exchange and a proxy
             // relays the body as framed; every other handler answers without
             // it, so it is read and dropped first.
@@ -1398,98 +1256,17 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
 
             match handler {
                 HANDLER_STATIC | HANDLER_TEMPLATE => {
-                    if src_idx >= 0 && s.server.file_chan >= 0 {
-                        let ci = cache_lookup(s, ri as u8);
-                        if ci >= 0 {
-                            let ce = &mut *s.server.cache_entries.as_mut_ptr().add(ci as usize);
-                            s.server.cache_tick = s.server.cache_tick.wrapping_add(1);
-                            ce.lru_tick = s.server.cache_tick;
-                            // Retain the entry while emission is in
-                            // flight. Released at SendBody → DrainSend.
-                            ce.retain = ce.retain.saturating_add(1);
-                            let r = &mut *s.server.routes.as_mut_ptr().add(ri as usize);
-                            r.body_offset = ce.arena_offset;
-                            r.body_len = ce.length;
-                            // Borrow the route's content_type before
-                            // calling build_header (which takes &mut s).
-                            let mut ct = [0u8; MAX_CONTENT_TYPE];
-                            let ct_len = r.content_type_len as usize;
-                            if ct_len > 0 && ct_len <= MAX_CONTENT_TYPE {
-                                ct[..ct_len].copy_from_slice(&r.content_type[..ct_len]);
-                            }
-                            let ct_slice: &[u8] = if ct_len == 0 {
-                                b"text/html"
-                            } else {
-                                &ct[..ct_len]
-                            };
-                            // Static → Content-Length + keep-alive.
-                            // Template → close-delimited.
-                            let body_len = r.body_len;
-                            if handler == HANDLER_STATIC {
-                                build_header_with_len(s, b"200 OK", ct_slice, body_len);
-                            } else {
-                                build_header(s, b"200 OK", ct_slice);
-                            }
-                            if let Some(cur) = cur_slot_mut(s) {
-                                cur.tmpl_pos = 0;
-                                cur.cache_retained = 1;
-                            }
-                            if let Some(cur) = cur_slot_mut(s) {
-                                cur.phase = Phase::SendHeaders;
-                            }
-                        } else {
-                            // Cache miss → file_chan fetch. Serialise
-                            // across slots so concurrent template
-                            // misses don't trample each other's
-                            // FLUSH/SELECT.
-                            if !try_acquire_file_chan(s) {
-                                // Another slot owns the channel —
-                                // stay in DispatchRoute, retry next
-                                // tick. The active route is already
-                                // matched on this slot.
-                                return StepReturn::Continue;
-                            }
-                            // cache_alloc refuses if another reader
-                            // is retaining the existing entry —
-                            // defer (release lock, retry next tick).
-                            if cache_alloc(s, ri as u8) < 0 {
-                                release_file_chan(s);
-                                return StepReturn::Continue;
-                            }
-                            if file_select(s, src_idx as u32) < 0 {
-                                cache_refuse_unread(s);
-                                source_failed(s);
-                                return StepReturn::Continue;
-                            }
+                    match cache_try_or_fetch(s, ri) {
+                        CacheLookup::Hit => begin_pool_body(s, ri, true),
+                        CacheLookup::NoSource => begin_pool_body(s, ri, false),
+                        // The route is matched; it is looked up again here
+                        // next tick.
+                        CacheLookup::Busy => {}
+                        CacheLookup::Failed => source_failed(s),
+                        CacheLookup::Pending => {
                             if let Some(cur) = cur_slot_mut(s) {
                                 cur.phase = Phase::FetchContent;
                             }
-                        }
-                    } else {
-                        let mut ct = [0u8; MAX_CONTENT_TYPE];
-                        let ct_len = route.content_type_len as usize;
-                        if ct_len > 0 && ct_len <= MAX_CONTENT_TYPE {
-                            ct[..ct_len].copy_from_slice(&route.content_type[..ct_len]);
-                        }
-                        let ct_slice: &[u8] = if ct_len == 0 {
-                            b"text/html"
-                        } else {
-                            &ct[..ct_len]
-                        };
-                        // Static → fixed body_len, emit Content-Length
-                        // (enables keep-alive). Template → unknown
-                        // total, close-delimited.
-                        let body_len = route.body_len;
-                        if handler == HANDLER_STATIC {
-                            build_header_with_len(s, b"200 OK", ct_slice, body_len);
-                        } else {
-                            build_header(s, b"200 OK", ct_slice);
-                        }
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.tmpl_pos = 0;
-                        }
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.phase = Phase::SendHeaders;
                         }
                     }
                 }
@@ -1756,21 +1533,35 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     let route = &*s.server.routes.as_ptr().add(cur_matched_route(s) as usize);
                     let route_path_len = route.path_len as usize;
                     let (req_path_ptr_local, req_path_len) = match cur_slot(s) {
-                        Some(c) => (c.req_path.as_ptr(), c.req_path_len as usize),
+                        Some(c) => (
+                            c.req_path.as_ptr(),
+                            path_before_query(c.req_path.as_ptr(), c.req_path_len as usize),
+                        ),
                         None => (core::ptr::null(), 0usize),
                     };
-                    let is_file_request = req_path_len > route_path_len + 1;
+                    // Where the '/' in front of the file's name stands: at
+                    // the end of the route path, or right after it.
+                    let slash = if route_path_len > 0 && route.path[route_path_len - 1] == b'/' {
+                        route_path_len - 1
+                    } else {
+                        route_path_len
+                    };
+                    let is_file_request = req_path_len > slash + 1;
 
                     if is_file_request {
-                        // Compose `<fs_path><suffix>`. The suffix already
-                        // includes its leading '/' (the separator between
-                        // route path and filename).
+                        // Compose `<fs_path>/<filename>` with that '/' and
+                        // no other. Without one, a route on `/data/public`
+                        // opened `/data/public-old/x` for the name `-old/x`.
                         let mut composed = [0u8; MAX_FS_PATH];
                         let dir_len = route.fs_path_len as usize;
+                        let mut base_len = dir_len;
+                        while base_len > 0 && route.fs_path[base_len - 1] == b'/' {
+                            base_len -= 1;
+                        }
                         let total = match compose_fs_path(
-                            &route.fs_path[..dir_len],
-                            req_path_ptr_local.add(route_path_len),
-                            req_path_len - route_path_len,
+                            &route.fs_path[..base_len],
+                            req_path_ptr_local.add(slash),
+                            req_path_len - slash,
                             &mut composed,
                         ) {
                             Ok(n) if dir_len > 0 => n,
@@ -1898,11 +1689,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         (r.proxy_ip, r.proxy_port)
                     };
                     if ip == 0 || port == 0 {
-                        s.server.proxy_5xx = s.server.proxy_5xx.wrapping_add(1);
-                        build_error(s, b"502 Bad Gateway", b"No proxy backend\n");
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.phase = Phase::DrainSend;
-                        }
+                        bad_gateway(s);
                     } else {
                         // The relay dials an authority; a static backend is
                         // spelled as the literal it was configured as.
@@ -1910,7 +1697,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                         let mut n = put_ipv4_decimal(authority.as_mut_ptr(), 21, 0, ip);
                         n = put_bytes(authority.as_mut_ptr(), 21, n, b":");
                         n = put_u32_decimal(authority.as_mut_ptr(), 21, n, port as u32);
-                        begin_proxy(s, &authority[..n], -1);
+                        begin_proxy(s, &authority[..n], None);
                     }
                 }
                 HANDLER_WEBSOCKET_ADMIT => {
@@ -1919,7 +1706,6 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     if let Some(accept) = ws_validate_upgrade(s) {
                         if let Some(cur) = cur_slot_mut(s) {
                             cur.ws_accept = accept;
-                            cur.ws_admit_pending = 1;
                             cur.ws_admit_sent = 0;
                             cur.ws_admit_since_ms = 0;
                             cur.ws_fan_out = 1;
@@ -1971,67 +1757,28 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
         }
 
         Phase::WsAwaitAdmit => {
-            // Offer the request until the channel takes it. A request dropped
-            // because the channel was briefly full would leave the peer
-            // waiting on a decision nobody was ever asked for.
-            let sent = cur_slot(s).is_some_and(|c| c.ws_admit_sent != 0);
-            if !sent {
-                if ws_offer_admission(s) {
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.ws_admit_sent = 1;
+            // `ws::drain_admissions` reads the decision. Here the request for
+            // one is offered until the channel takes it, since otherwise the
+            // peer would wait for what nobody was asked for, and the wait is
+            // held to its limit.
+            let now = s.server.now_ms;
+            let (since, sent) = match cur_slot_mut(s) {
+                Some(cur) => {
+                    if cur.ws_admit_since_ms == 0 {
+                        cur.ws_admit_since_ms = now.max(1);
                     }
+                    (cur.ws_admit_since_ms, cur.ws_admit_sent != 0)
                 }
-                return StepReturn::Continue;
+                None => return StepReturn::Continue,
+            };
+            if now.saturating_sub(since) >= WS_ADMIT_TIMEOUT_MS {
+                ws_decided(s, None);
+                return StepReturn::Burst;
             }
-
-            let conn = u32::from(cur_conn_id(s));
-            match ws_poll_admission(s, conn) {
-                AdmitPoll::Accept(protocol, plen) => {
-                    let accept = cur_slot(s).map_or([0u8; 28], |c| c.ws_accept);
-                    ws_compose_accept(s, &accept, &protocol[..plen]);
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.ws_admit_pending = 0;
-                        cur.phase = Phase::WsHandshake;
-                    }
-                }
-                AdmitPoll::Reject(status, reason, rlen) => {
-                    // A refusal is an HTTP status the browser reports as a
-                    // failed connection, not a socket that opens and goes
-                    // quiet.
-                    let mut line = [0u8; 32];
-                    let n = http_status_line(status, &mut line);
-                    build_error(s, &line[..n], &reason[..rlen]);
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.ws_admit_pending = 0;
-                        cur.ws_fan_out = 0;
-                        cur.phase = Phase::DrainSend;
-                    }
-                }
-                AdmitPoll::Waiting => {
-                    let now = s.server.now_ms;
-                    let since = match cur_slot_mut(s) {
-                        Some(cur) => {
-                            if cur.ws_admit_since_ms == 0 {
-                                cur.ws_admit_since_ms = now.max(1);
-                            }
-                            cur.ws_admit_since_ms
-                        }
-                        None => now,
-                    };
-                    let expired = now.saturating_sub(since) >= WS_ADMIT_TIMEOUT_MS;
-                    if !expired {
-                        super::super::wake_after(s, since, WS_ADMIT_TIMEOUT_MS);
-                    }
-                    if expired {
-                        // The refusal is this module's, and it says so rather
-                        // than leaving the peer holding an upgrade forever.
-                        build_error(s, b"503 Service Unavailable", b"No admission decision\n");
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.ws_admit_pending = 0;
-                            cur.ws_fan_out = 0;
-                            cur.phase = Phase::DrainSend;
-                        }
-                    }
+            super::super::wake_after(s, since, WS_ADMIT_TIMEOUT_MS);
+            if !sent && ws_offer_admission(s) {
+                if let Some(cur) = cur_slot_mut(s) {
+                    cur.ws_admit_sent = 1;
                 }
             }
         }
@@ -2096,17 +1843,9 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     Some(c) => (c.req_path.as_ptr(), c.req_path_len as usize),
                     None => (core::ptr::null(), 0usize),
                 };
-                // The extension is the path's, not the query's: `fs_root`
-                // serves a path whatever query the page put on it.
-                #[cfg(feature = "fs_root")]
-                let req_l = {
-                    let mut q = 0usize;
-                    while q < req_l && *req_p.add(q) != b'?' {
-                        q += 1;
-                    }
-                    q
-                };
-                content_type_from_path(req_p, req_l)
+                // The extension is the path's, not the query's: a file is
+                // served whatever query the page put on it.
+                content_type_from_path(req_p, path_before_query(req_p, req_l))
             } else {
                 &[][..]
             };
@@ -2151,28 +1890,21 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 // bytes from the next request; cap the Range scan at
                 // the current request's head so a follow-up `Range:`
                 // can't bleed into this request's framing decision.
-                let (recv_ptr, scan_len) = match cur_slot(s) {
-                    Some(c) => (
-                        c.recv_buf as *const u8,
+                let head = match cur_slot(s) {
+                    Some(c) if !c.recv_buf.is_null() => core::slice::from_raw_parts(
+                        c.recv_buf,
                         if c.header_end_off > 0 {
                             (c.header_end_off as usize).min(c.recv_len as usize)
                         } else {
                             c.recv_len as usize
                         },
                     ),
-                    None => (core::ptr::null::<u8>(), 0usize),
+                    _ => &[],
                 };
-                let range = if recv_ptr.is_null() || scan_len == 0 {
-                    wire::h1::RangeParse::None
-                } else {
-                    match wire::ws::find_header_value(recv_ptr, scan_len, b"Range") {
-                        Some((off, n)) => wire::h1::parse_range_header(
-                            core::slice::from_raw_parts(recv_ptr.add(off), n),
-                            size,
-                        ),
-                        None => wire::h1::RangeParse::None,
-                    }
-                };
+                let range = wire::h1::find_header(head, b"range")
+                    .map_or(wire::h1::RangeParse::None, |value| {
+                        wire::h1::parse_range_header(value, size)
+                    });
 
                 match range {
                     wire::h1::RangeParse::Satisfiable { start, end } => {
@@ -2451,27 +2183,8 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
         }
 
         Phase::DrainSend => {
-            // The body / fetch is done with file_chan; release
-            // ownership so any sibling slot blocked in DispatchRoute
-            // can claim it. `release_file_chan` is idempotent (only
-            // frees if we're still the owner), so calling it on
-            // every DrainSend tick during the chunked drain is
-            // safe.
-            release_file_chan(s);
-            // Release the body-cache retain count if this slot was
-            // rendering from a cache entry. `cache_retained` is the
-            // gate that keeps this exactly-once across the chunked
-            // drain.
-            let (was_cached, route_idx) = match cur_slot(s) {
-                Some(c) => (c.cache_retained != 0, c.matched_route),
-                None => (false, -1),
-            };
-            if was_cached && route_idx >= 0 {
-                cache_release_for_route(s, route_idx as u8);
-                if let Some(cur) = cur_slot_mut(s) {
-                    cur.cache_retained = 0;
-                }
-            }
+            // What is left of the body is in `send_buf`.
+            release_body_source(s);
             let remaining = (cur_send_len(s) - cur_send_offset(s)) as usize;
             if remaining == 0 {
                 finish_response(s);
@@ -2520,180 +2233,40 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             }
         },
 
-        Phase::CacheStream => {
-            if s.server.cache_count == 0 || s.server.file_chan < 0 {
-                if let Some(cur) = cur_slot_mut(s) {
-                    cur.phase = Phase::CloseConn;
-                }
-                return StepReturn::Continue;
-            }
-            let ce_idx = 0usize;
-            let ce = &mut *s.server.cache_entries.as_mut_ptr().add(ce_idx);
-            let arena_off = ce.arena_offset as usize;
-            let cur_len = ce.length as usize;
-            let pool_cap = s.server.body_pool_cap as usize;
-
-            let space = pool_cap.saturating_sub(arena_off + cur_len);
-            if space > 0 && !s.server.body_pool.is_null() {
-                let dst = s.server.body_pool.add(arena_off + cur_len);
-                let to_read = space.min(SEND_BUF_SIZE);
-                let n = ((*s.syscalls).channel_read)(s.server.file_chan, dst, to_read);
-                if n > 0 {
-                    ce.length += n as u32;
-                }
-            }
-
-            let state = source_state(s);
-            if state == SourceState::Failed {
-                cache_refuse_unread(s);
-                source_failed(s);
-                return StepReturn::Continue;
-            }
-            let eof = state == SourceState::Whole;
-            let more = state == SourceState::Data;
-            let full = (arena_off + ce.length as usize) >= pool_cap;
-
-            if full && !eof {
-                if more {
-                    // The file is larger than the cache region: refused,
-                    // never served cut short as if it were whole.
-                    cache_refuse_oversize(s);
-                    build_error(
-                        s,
-                        b"500 Internal Server Error",
-                        b"Source larger than the cache region\n",
-                    );
-                    if let Some(cur) = cur_slot_mut(s) {
-                        cur.phase = Phase::DrainSend;
-                    }
-                    return StepReturn::Continue;
-                }
-                // Exactly full; wait for the source to end (or say more).
+        Phase::CacheStream => match cache_fetch_step(s) {
+            CacheStepResult::Waiting => {}
+            CacheStepResult::Reading => return StepReturn::Burst,
+            CacheStepResult::Ready => {
+                begin_pool_body(s, cur_matched_route(s), true);
                 return StepReturn::Burst;
             }
-            if eof {
-                ce.flags |= CACHE_COMPLETE;
-                // Retain the entry on behalf of the imminent reader
-                // (this slot, transitioning to SendHeaders →
-                // SendBody → DrainSend). DrainSend's release path
-                // calls cache_release_for_route to balance.
-                ce.retain = ce.retain.saturating_add(1);
-                let ri = cur_matched_route(s) as usize;
-                let r = &mut *s.server.routes.as_mut_ptr().add(ri);
-                r.body_offset = ce.arena_offset;
-                r.body_len = ce.length;
-                let handler = r.handler;
-                let body_len = r.body_len;
-                let mut ct = [0u8; MAX_CONTENT_TYPE];
-                let ct_len = r.content_type_len as usize;
-                if ct_len > 0 && ct_len <= MAX_CONTENT_TYPE {
-                    ct[..ct_len].copy_from_slice(&r.content_type[..ct_len]);
-                }
-                let ct_slice: &[u8] = if ct_len == 0 {
-                    b"text/html"
-                } else {
-                    &ct[..ct_len]
-                };
-                // Static bodies: Content-Length is known, so emit it
-                // and keep-alive is preserved. Templates render
-                // chunk-by-chunk with unknown total → close-delimited.
-                if handler == HANDLER_STATIC {
-                    build_header_with_len(s, b"200 OK", ct_slice, body_len);
-                } else {
-                    build_header(s, b"200 OK", ct_slice);
-                }
+            CacheStepResult::Again => {
                 if let Some(cur) = cur_slot_mut(s) {
-                    cur.tmpl_pos = 0;
-                    cur.cache_retained = 1;
-                    cur.phase = Phase::SendHeaders;
+                    cur.phase = Phase::DispatchRoute;
                 }
                 return StepReturn::Burst;
             }
-
-            return StepReturn::Burst;
-        }
+            CacheStepResult::Failed => source_failed(s),
+            CacheStepResult::TooLarge => {
+                // Refused, never served cut short as if it were whole.
+                build_error(
+                    s,
+                    b"500 Internal Server Error",
+                    b"Source larger than the cache region\n",
+                );
+                if let Some(cur) = cur_slot_mut(s) {
+                    cur.phase = Phase::DrainSend;
+                }
+            }
+        },
 
         Phase::CloseConn => {
             reset_connection(s);
-            if s.server.draining != 0 {
-                return StepReturn::Done;
-            }
         }
 
-        Phase::ProxyConnect => {
-            // Serialise the CONNECT→CONNECTED handshake so demux can
-            // correlate the reply (it carries only conn + module tag).
-            let me = match current_slot_index(s) {
-                Some(i) => i as i16,
-                None => return StepReturn::Continue,
-            };
-            // A redial waits out its back-off, holding no dial ownership.
-            let now_ms = dev_millis(&*s.syscalls);
-            let now = now_ms as u32;
-            let backoff = cur_slot(s)
-                .filter(|c| c.proxy_dial_retries != 0)
-                .map(|c| c.proxy_dial_due_ms.wrapping_sub(now) as i32)
-                .filter(|left| *left > 0);
-            if let Some(left) = backoff {
-                super::super::wake_by(s, now_ms.saturating_add(left as u64));
-                return StepReturn::Continue;
-            }
-            if s.server.proxy_connect_owner >= 0 && s.server.proxy_connect_owner != me {
-                return StepReturn::Continue; // another slot mid-connect — retry next tick
-            }
-            s.server.proxy_connect_owner = me;
-            if !proxy_dial(s) {
-                return StepReturn::Continue; // net_out full — retry next tick, keep ownership
-            }
-            if let Some(cur) = cur_slot_mut(s) {
-                // The connect timeout runs from the first attempt: redials
-                // of a busy transport do not stretch it.
-                if cur.proxy_dial_retries == 0 {
-                    cur.proxy_connect_start_ms = now;
-                }
-                cur.phase = Phase::ProxyWaitConnect;
-            }
-            return StepReturn::Burst;
-        }
+        Phase::ProxyConnect => return proxy::step_connect(s),
 
-        Phase::ProxyWaitConnect => {
-            let (connected, err, start) = match cur_slot(s) {
-                Some(c) => (
-                    c.proxy_connected != 0,
-                    c.proxy_connect_err,
-                    c.proxy_connect_start_ms,
-                ),
-                None => return StepReturn::Continue,
-            };
-            if err != 0 {
-                let now = dev_millis(&*s.syscalls) as u32;
-                if !proxy_dial_retry(s, err, start, now) {
-                    proxy_connect_failed(s);
-                }
-                return StepReturn::Burst;
-            }
-            if connected {
-                if let Some(idx) = current_slot_index(s) {
-                    if s.server.proxy_connect_owner == idx as i16 {
-                        s.server.proxy_connect_owner = -1;
-                    }
-                }
-                proxy_build_forward_head(s);
-                if let Some(cur) = cur_slot_mut(s) {
-                    cur.phase = Phase::ProxySendRequest;
-                }
-                return StepReturn::Burst;
-            }
-            let now_ms = dev_millis(&*s.syscalls);
-            let elapsed = (now_ms as u32).wrapping_sub(start);
-            let timeout = super::super::connect_timeout_ms(s);
-            if elapsed >= timeout {
-                proxy_connect_failed(s);
-                return StepReturn::Burst;
-            }
-            super::super::wake_by(s, now_ms.saturating_add(u64::from(timeout - elapsed)));
-            return StepReturn::Continue;
-        }
+        Phase::ProxyWaitConnect => return proxy::step_wait_connect(s),
 
         Phase::ProxySendRequest => {
             let backend = match cur_slot(s) {
@@ -2701,7 +2274,9 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 None => return StepReturn::Continue,
             };
             if backend < 0 {
-                proxy_connect_failed(s);
+                // It closed before the request was out. The head that was
+                // composed from is gone, so there is none to ask another with.
+                bad_gateway(s);
                 return StepReturn::Burst;
             }
             let remaining = (cur_send_len(s) - cur_send_offset(s)) as usize;
@@ -2834,71 +2409,14 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 return r;
             }
 
-            // Last-connection-wins self-check: if a newer fan-out
-            // upgrade has stamped `latest_fanout_slot` to a different
-            // slot, this slot has been displaced. Queue a graceful
-            // CLOSE 1001 the moment `send_buf` is clear and no
-            // fragmentation is in flight; otherwise let the in-flight
-            // flush complete and re-check on the next tick. Skipping
-            // retention replay + ws_in drain here is intentional —
-            // we don't want a being-displaced slot to consume more
-            // envelopes that the new slot should be receiving.
-            let me_idx = s.server.cur_slot;
-            let displaced = s.server.ws_multi_client == 0
-                && cur_ws_fan_out(s) != 0
-                && s.server.latest_fanout_slot >= 0
-                && s.server.latest_fanout_slot != me_idx;
-            if displaced {
-                let send_empty = cur_send_len(s) == 0;
-                let no_frag = cur_slot(s).map(|c| c.ws_frag_buf.is_null()).unwrap_or(true);
-                if send_empty && no_frag {
-                    ws_begin_close(s, wire::ws::CLOSE_GOING_AWAY);
-                    return StepReturn::Burst;
-                }
-                // Mid-flush: drain remaining bytes then re-check.
-                if cur_send_len(s) > 0 && cur_send_offset(s) < cur_send_len(s) {
-                    let remaining = (cur_send_len(s) - cur_send_offset(s)) as usize;
-                    let sent = net_send(
-                        s,
-                        cur_send_buf_ptr(s).add(cur_send_offset(s) as usize),
-                        remaining,
-                    );
-                    if sent > 0 {
-                        if let Some(cur) = cur_slot_mut(s) {
-                            cur.send_offset += sent as u16;
-                        }
-                        if cur_send_offset(s) >= cur_send_len(s) {
-                            if let Some(cur) = cur_slot_mut(s) {
-                                cur.send_offset = 0;
-                                cur.send_len = 0;
-                            }
-                        }
-                    }
-                }
-                return StepReturn::Continue;
-            }
-
-            // A session no worker will serve: the worker refused the attach,
-            // or would not take the session back after a refused swap. The
-            // connection is closed 1011 rather than left open and silent.
-            if super::session::cur_failed(s) {
-                let send_empty = cur_send_len(s) == 0;
-                let no_frag = cur_slot(s).map(|c| c.ws_frag_buf.is_null()).unwrap_or(true);
-                if send_empty && no_frag {
-                    ws_begin_close(s, super::session::WS_CLOSE_SESSION_FAILED);
-                    return StepReturn::Burst;
-                }
-            }
-
-            // Draining: a tunnel is long-lived by construction, so waiting for
-            // the peer to close it is waiting forever. A CLOSE 1001 tells the
-            // peer the endpoint is going away — which is the difference between
-            // a client that reconnects and one that reports a broken socket.
-            if s.server.draining != 0 {
-                let send_empty = cur_send_len(s) == 0;
-                let no_frag = cur_slot(s).map(|c| c.ws_frag_buf.is_null()).unwrap_or(true);
-                if send_empty && no_frag {
-                    ws_begin_close(s, wire::ws::CLOSE_GOING_AWAY);
+            // It has to end: with a CLOSE the moment `send_buf` is clear and
+            // no message is part-way, so that is finished below first. What
+            // workers have for others is left to those.
+            let ending = super::ws::ws_must_close(s);
+            if let Some(code) = ending {
+                let no_frag = cur_slot(s).is_some_and(|c| c.ws_frag_buf.is_null());
+                if cur_send_len(s) == 0 && no_frag {
+                    ws_begin_close(s, code);
                     return StepReturn::Burst;
                 }
             }
@@ -2915,6 +2433,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             let needs_replay = cur_slot(s)
                 .map(|c| {
                     s.server.ws_multi_client == 0
+                        && ending.is_none()
                         && c.ws_fan_out != 0
                         && c.retained_replay_done == 0
                         && c.ws_frag_buf.is_null()
@@ -3002,6 +2521,8 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
             const WS_BATCH_PER_TICK: usize = 32;
             for _ in 0..WS_BATCH_PER_TICK {
                 let mut progress = false;
+                let answering =
+                    cur_send_len(s) > 0 && *cur_send_buf_ptr(s) & 0x0F == wire::ws::OP_PONG;
 
                 // Flush as much of send_buf as net_out will accept.
                 if cur_send_len(s) > 0 && cur_send_offset(s) < cur_send_len(s) {
@@ -3027,24 +2548,39 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                 }
 
-                // Drain a WsFrame from ws_in if send_buf is now empty.
+                let part_sent = cur_slot(s).is_some_and(|c| !c.ws_frag_buf.is_null());
+                if ending.is_some() && cur_send_len(s) == 0 && !part_sent {
+                    // Nothing is part-way: the next step says CLOSE.
+                    did_any = true;
+                    break;
+                }
+
+                // What the client said has its turn before the worker's next
+                // frame: a worker that always has one would keep it from ever
+                // being heard. After an answer to a PING it is the worker's, so
+                // that a client which only sends those does not do the same.
+                let heard = cur_ws_fan_out(s) != 0 && !answering;
+                if heard && ws_may_process(s) && ws_process_inbound(s) {
+                    progress = true;
+                    if !matches!(cur_phase(s), Phase::WsActive) {
+                        did_any = true;
+                        break;
+                    }
+                }
+
+                // Drain a WsFrame from ws_in if send_buf is now empty, or go on
+                // with the one that is being sent in fragments (an echo may be).
                 // ws_drain_fanout_input writes one WsFrame's worth into
                 // send_buf and returns true on success.
-                if cur_send_len(s) == 0 && cur_ws_fan_out(s) != 0 && ws_drain_fanout_input(s) {
+                if cur_send_len(s) == 0
+                    && (cur_ws_fan_out(s) != 0 && ending.is_none() || part_sent)
+                    && ws_drain_fanout_input(s)
+                {
                     progress = true;
                 }
 
-                // Process any pre-buffered inbound frame. In echo mode
-                // this writes to send_buf (skip if non-empty); in
-                // fan-out mode it writes to ws_out and is always safe.
-                // A peer CLOSE frame is parsed even with send_buf
-                // occupied: we're transitioning to WsClose anyway, and
-                // a saturated ws_in feed (e.g. 50 fps fan-out) would
-                // otherwise keep send_buf permanently refilled and
-                // the CLOSE would never get parsed.
-                let peer_close_pending = cur_recv_len(s) > 0 && *cur_recv_buf_ptr(s) == 0x88;
-                let can_process = cur_send_len(s) == 0 || peer_close_pending;
-                if can_process && ws_process_inbound(s) {
+                // Its turn after the worker's, and an echo's.
+                if !heard && ws_may_process(s) && ws_process_inbound(s) {
                     progress = true;
                 }
 
@@ -3096,6 +2632,9 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                 cur_send_buf_ptr(s).add(cur_send_offset(s) as usize),
                 remaining,
             );
+            // Refused, it waits: the port to the transport may be full of
+            // others' bytes, and a client that takes nothing has the limit this
+            // phase has (`slot_deadline_limit`).
             if sent > 0 {
                 if let Some(cur) = cur_slot_mut(s) {
                     cur.send_offset += sent as u16;
@@ -3106,15 +2645,6 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
                     }
                     return StepReturn::Continue;
                 }
-            } else {
-                // CLOSE-echo is best-effort: the peer initiated the
-                // close, so they aren't waiting on our reply. If
-                // `net_send` rejects (TCP send buffer full, slot gone,
-                // zero peer window) free the slot rather than spin.
-                if let Some(cur) = cur_slot_mut(s) {
-                    cur.phase = Phase::CloseConn;
-                }
-                return StepReturn::Continue;
             }
         }
 
@@ -3138,7 +2668,7 @@ pub(crate) unsafe fn step_active_slot(s: &mut HttpState) -> StepReturn {
         }
 
         Phase::Error => {
-            return StepReturn::Done;
+            // The bind was refused. `step` faults before any slot runs.
         }
     }
 

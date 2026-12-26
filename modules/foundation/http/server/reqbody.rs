@@ -30,6 +30,7 @@
 
 use super::super::wire::h1::{self, BodyDecoder, BodyFraming};
 use super::super::wire::method;
+use super::ahead::rx_room;
 use super::{cur_recv_buf_mut_ptr, cur_recv_len, cur_slot, cur_slot_mut, HttpState};
 
 /// The body ceiling of a route that declares none: 64 KiB.
@@ -57,7 +58,8 @@ pub(crate) enum BodyPlan {
         declared: Option<u64>,
         continue_first: bool,
     },
-    /// Framing headers contradict each other or do not parse. 400, close.
+    /// A line that is no field, or framing headers that contradict each other
+    /// or do not parse. 400, close.
     Invalid,
     /// A method that must carry a body did not say how long it is. 411.
     LengthRequired,
@@ -68,6 +70,9 @@ pub(crate) enum BodyPlan {
 ///
 /// `head` is the request head through its terminating blank line.
 pub(crate) unsafe fn plan_body(s: &HttpState, head: &[u8]) -> BodyPlan {
+    if !h1::is_plain_head(head) {
+        return BodyPlan::Invalid;
+    }
     let framing = h1::body_framing(head);
     let verb = cur_slot(s).map(|c| c.req_method).unwrap_or(0);
     match framing {
@@ -148,16 +153,14 @@ unsafe fn consume(s: &mut HttpState, n: usize) {
         core::ptr::copy(buf.add(base + n), buf.add(base), left);
     }
     if let Some(cur) = cur_slot_mut(s) {
-        cur.recv_len = (base + left) as u16;
+        cur.recv_len = (base + left) as u32;
     }
 }
 
 /// Whether `recv_buf` is full with no complete framing line in it — the case a
 /// decoder can never make progress from.
 unsafe fn wedged(s: &HttpState) -> bool {
-    cur_slot(s)
-        .map(|c| c.recv_len as usize >= c.recv_cap as usize)
-        .unwrap_or(false)
+    cur_slot(s).is_some_and(|c| rx_room(c) == 0)
 }
 
 /// Body bytes decoded but not yet committed: the decoder as it would stand,

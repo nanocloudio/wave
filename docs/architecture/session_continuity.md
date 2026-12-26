@@ -148,15 +148,12 @@ one with a retention-replay route, and one whose `anchor_id` is not
 sixteen hex characters. A refused frame's mask is put back before it is
 offered again.
 
-The tunnels do hold a second buffer, and it is what bounds a hold there.
-On HTTP/2 a
-DATA frame that will not fit the 512-byte accumulator is left in the
-receive buffer and offered again, rather than answered `1009`; the
-exception is a single frame too large for an empty accumulator, which no
-amount of waiting would make deliverable and which closes `1009` as it
-would on an unheld tunnel. On HTTP/3 the tunnel's 1 KiB accumulator is
-the whole of what a held tunnel can absorb, and past it the tunnel
-closes `1009`. Both are bounded by the window.
+A tunnel over HTTP/2 or HTTP/3 has a buffer of its own, and its stream's window
+bounds what a hold puts there. The bytes are not given back as credit until the
+worker has taken them, so the client stops by itself and the connection's other
+streams go on. Only a frame longer than the buffer, which no amount of waiting
+would make deliverable, closes with `1009`, as it would on a tunnel that is not
+held.
 
 ## HTTP/2 and HTTP/3 tunnels
 
@@ -169,8 +166,10 @@ session while the connection carries on.
 
 An RFC 9220 tunnel over HTTP/3 has no connection slot of its own —
 `h3` runs on Fluxor's mux surface — so a fan-out tunnel is *seated*: a
-connection-table slot (`Phase::H3Tunnel`) whose `conn_id` is the
-tunnel's stream slot index, the identity `WsFrame` envelopes name.
+connection-table slot (`Phase::H3Tunnel`) whose `conn_id` is a number
+of the tunnel's own, the identity `WsFrame` envelopes name. The
+numbers count up, so what a worker still has to say to a client that
+has gone does not reach the next one.
 Inbound frames cross the seam from the mux step, where the module
 state is held mutably; outbound envelopes are wrapped in h3 DATA
 frames on the tunnel's stream. Ending the tunnel frees the seat and
@@ -220,6 +219,18 @@ it as a plain literal and then refuses the index the peer believes it
 created. QPACK carries the same rule on the other side of the block: the
 prefix this module emits pins Required Insert Count at zero, and its
 decoder refuses a field line that names the dynamic table.
+
+An HTTP/2 connection has one exception, its first round trip. Until the
+client has the server's SETTINGS it may use the 4,096-byte table that every
+connection starts with, and a client that sends several requests while it
+connects does: `curl`, browsers, gRPC. The server keeps that table until the
+client acknowledges the SETTINGS, and gives its memory back then. Up to that
+moment the connection cannot move to another host. After it there is no table,
+and a request that names one ends the connection with `COMPRESSION_ERROR`.
+
+A server that has no such table, a board or one whose heap is full, refuses
+the requests it cannot read with `REFUSED_STREAM` and goes on with the others.
+A client may send those again, and some do so only on a new connection.
 
 ## Evidence
 

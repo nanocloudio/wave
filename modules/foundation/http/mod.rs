@@ -203,13 +203,17 @@ pub mod route_key {
     include!("../../common/http_route_key.rs");
 }
 
-// RFC 7541 Appendix B Huffman table + decoder, the shared core HPACK and QPACK
+// Which dial an answer is for, and how many are out, for the proxy and the
+// client alike. Mounted public at the root, as every shared core is.
+pub mod dials {
+    include!("../../common/dials.rs");
+}
+
+// RFC 7541 Appendix B Huffman code + decoder, the shared core HPACK and QPACK
 // both decode with. Gated on h2 OR h3, NOT h2 alone: RFC 9204 §4.1.2 has QPACK
-// reuse this exact table, so an h3-without-h2 variant still needs it. Living
+// reuse this exact code, so an h3-without-h2 variant still needs it. Living
 // inside `hpack` made h3 depend on h2, which defeats the point of the variant
-// split. Mounted public at the root, as every shared core is: the table's
-// self-check is the host vectors' half, kept live for the lint and left out of
-// the image by the link.
+// split. Mounted public at the root, as every shared core is.
 #[cfg(any(feature = "h2", feature = "h3"))]
 pub mod huffman {
     include!("../../common/huffman_core.rs");
@@ -223,6 +227,13 @@ pub mod huffman {
 #[cfg(feature = "h3")]
 #[path = "../../common/h3_datagram.rs"]
 pub mod h3_datagram;
+
+// What HTTP/3 owes its transport beside stream data, for the server and the
+// client alike.
+#[cfg(all(feature = "h3", not(feature = "host-test")))]
+mod h3_transport;
+#[cfg(all(feature = "h3", feature = "host-test"))]
+pub mod h3_transport;
 
 // The WebSocket admission record layouts, shared with `ws_net`, which is the
 // application side of the same ports. Mounted public at the root, as every
@@ -786,12 +797,21 @@ const APP_BUFFER_BUDGET: u32 = server::app::QUEUE_LIMIT;
 #[cfg(not(feature = "app"))]
 const APP_BUFFER_BUDGET: u32 = 0;
 
-/// One connection's h2 state, as an `h2` build allocates it on the h2c
-/// preface; [`arena_size`] counts it only when `h2` is on.
+/// What an `h2` build allocates for one connection on the h2c preface: its h2
+/// state, and the header table it starts with where one is kept, with that
+/// allocation's own overhead. [`arena_size`] counts it only when `h2` is on.
 #[cfg(feature = "h2")]
-const H2_STATE_SIZE: u32 = core::mem::size_of::<server::h2::H2State>() as u32;
+const H2_CONN_BYTES: u32 = {
+    let table = wire::hpack::FIRST_TABLE_BYTES as u32;
+    let overhead = if table > 0 { ALLOC_OVERHEAD } else { 0 };
+    core::mem::size_of::<server::h2::H2State>() as u32 + table + overhead
+};
 #[cfg(not(feature = "h2"))]
-const H2_STATE_SIZE: u32 = 0;
+const H2_CONN_BYTES: u32 = 0;
+
+/// The arena's own cost of an allocation: its 8-byte header and the padding to
+/// a 16-byte boundary.
+const ALLOC_OVERHEAD: u32 = 16;
 
 /// The compiled features that move the heap arena: `h2` (per-connection h2
 /// state) and `app` (the application buffer budget). The variant's feature
@@ -827,8 +847,10 @@ pub const COMPILED_FEATURES: ArenaFeatures = ArenaFeatures {
 ///     (`server::params::admit_body_pool` sizes the pool from the routes a
 ///     config declares and refuses one that does not fit),
 ///   - per-active-conn `recv_buf` + `send_buf` allocated on accept,
-///   - per-active-conn `H2State` (~3 KB) allocated lazily on the
-///     h2c preface,
+///   - per-active-conn `H2State` (6 KB on aarch64, 3 KB on a board) allocated
+///     lazily on the h2c preface, and on aarch64 the 4 KiB header table the
+///     connection holds until its client has our SETTINGS,
+///   - what connections may read ahead with (`server::RX_AHEAD_BUDGET`),
 ///   - allocator overhead.
 ///
 /// The WebSocket retention buffer is NOT in it: an instance pays for that
@@ -904,19 +926,18 @@ const fn arena_runtime_reserve(f: ArenaFeatures) -> u32 {
     let per_slot_buffers = (server::RECV_BUF_SIZE + server::SEND_BUF_SIZE) as u32;
     let working_set = server::ARENA_WORKING_SET_CONNS as u32;
     let conns_buffers = per_slot_buffers.saturating_mul(working_set);
-    // h2's per-connection state joins the arena budget only when the
-    // feature is compiled in — the web variant's request shrinks by
-    // ~3 KB × working set.
-    let h2_state_size = if f.h2 { H2_STATE_SIZE } else { 0 };
-    let h2_buffers = h2_state_size.saturating_mul(working_set);
-    // 16 bytes of allocator overhead per heap_alloc call (8-byte
-    // header + alignment padding). Up to 3 allocs per active conn
-    // (recv_buf, send_buf, h2).
-    let alloc_overhead = (16u32 * 3).saturating_mul(working_set);
+    // h2's per-connection share joins the arena budget only when the
+    // feature is compiled in: the web variant does not pay for it.
+    let h2_conn = if f.h2 { H2_CONN_BYTES } else { 0 };
+    let h2_buffers = h2_conn.saturating_mul(working_set);
+    // Up to 3 allocs per active conn (recv_buf, send_buf, h2), besides the
+    // header table counted above.
+    let alloc_overhead = (ALLOC_OVERHEAD * 3).saturating_mul(working_set);
     let app_budget = if f.app { APP_BUFFER_BUDGET } else { 0 };
     app_budget
         .saturating_add(conns_buffers)
         .saturating_add(h2_buffers)
+        .saturating_add(server::RX_AHEAD_BUDGET)
         .saturating_add(alloc_overhead)
 }
 
@@ -927,7 +948,8 @@ const fn arena_runtime_reserve(f: ArenaFeatures) -> u32 {
 /// the heap's 4-byte canary, rounded to its 16-byte granularity, plus a
 /// 16-byte block header (8 used, as the arena's other per-allocation
 /// overhead counts it). `manifest_contract` holds the manifest's aarch64
-/// figure to this; `pack` cannot, since nothing it reads states it.
+/// figure to this, and its board figures to [`H3_HEAP_BYTES_BOARD`]; `pack`
+/// cannot, since nothing it reads states it.
 #[cfg(feature = "h3")]
 pub const H3_HEAP_BYTES: u32 = {
     let server = core::mem::size_of::<server::h3::H3State>();
@@ -939,6 +961,14 @@ pub const H3_HEAP_BYTES: u32 = {
 /// manifest terms charge nothing for `h3`.
 #[cfg(not(feature = "h3"))]
 pub const H3_HEAP_BYTES: u32 = 0;
+/// [`H3_HEAP_BYTES`] of the board builds. The harness is a host build and never
+/// sees theirs, so a board build that takes another size does not compile.
+pub const H3_HEAP_BYTES_BOARD: u32 = 21_584;
+#[cfg(all(feature = "h3", target_arch = "arm"))]
+const _: () = assert!(
+    H3_HEAP_BYTES == H3_HEAP_BYTES_BOARD,
+    "the HTTP/3 state has another size: H3_HEAP_BYTES_BOARD, and the manifest's thumb figures on tag 100"
+);
 
 /// What the exchange client's request queue costs the heap, for the
 /// manifest's `heap_when_wired` rule on `request_in`: `bytes` (room for one
@@ -1286,16 +1316,6 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
     let tx_pre = s.tlm.bytes_out;
     let bp_pre = s.tlm.bp_steps;
 
-    if s.mode == MODE_SERVER {
-        // Peer identities arrive on their own schedule — one per
-        // handshake, ahead of the request that will carry them — so they
-        // are drained every step rather than at request time. An identity
-        // still in the channel when a request is serialised makes an
-        // authenticated caller anonymous for that request alone, which is
-        // a fault that reproduces only under the timing that caused it.
-        server::drain_peer_identities(s);
-    }
-
     // A CLOSE the transport refused leaves `conn_present` set; retry it
     // here so every terminal path in the protocol steps gets the retry for
     // free rather than each having to carry one.
@@ -1324,10 +1344,10 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                 let closed = if s.h3_mode != 0 {
                     client::h3::close_session(s)
                 } else {
-                    client::send_close_frame(s)
+                    client::net_quiet(s)
                 };
                 #[cfg(not(feature = "h3"))]
-                let closed = client::send_close_frame(s);
+                let closed = client::net_quiet(s);
                 #[cfg(feature = "h2")]
                 let closed = closed && client::h2_streams::quiet(s);
                 return if closed && client::provider::quiet(s) {
@@ -1346,9 +1366,9 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
             }
             if !client::provider::busy(s) && !client::provider::probing(s) {
                 #[cfg(feature = "h3")]
-                if s.h3_mode != 0 {
-                    client::h3::idle(s);
-                }
+                let free = s.h3_mode == 0 || client::h3::idle(s);
+                #[cfg(not(feature = "h3"))]
+                let free = true;
                 if s.h3_mode == 0 {
                     if client::preferred_generation(s) == client::GEN_H1 {
                         client::h1::idle(s);
@@ -1367,7 +1387,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                     && (s.client.keep_alive == 0
                         || s.client.phase != client::Phase::Done
                         || !s.client.response.reusable);
-                if held || !client::provider::start(s) {
+                if !free || held || !client::provider::start(s) {
                     tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
                     return StepReturn::Continue;
                 }
@@ -1440,8 +1460,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
         // means waiting on a clock, and a client whose deadline has not yet
         // fired would hold the reconfiguration open until the scheduler's
         // forced-drain timeout. Failing explicitly gives the caller the one
-        // terminal outcome it is owed and makes the drain bounded without
-        // depending on a clock at all.
+        // terminal outcome it is owed, at once.
         if s.client.draining != 0 {
             if !matches!(
                 s.client.phase,
@@ -1450,8 +1469,10 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                 s.client.phase = client::Phase::Error;
             }
             // Quiescence is also the CLOSE having been taken: a refused one
-            // retries next step rather than abandoning the connection.
-            if client::send_close_frame(s) {
+            // retries next step rather than abandoning the connection. And it is
+            // every dial having been answered, which the transport does within a
+            // set time: what one still brings is nobody else's to close.
+            if client::net_quiet(s) {
                 StepReturn::Done
             } else {
                 StepReturn::Continue
@@ -1472,6 +1493,9 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
         s.server.now_ms = dev_millis(&*s.syscalls);
         #[cfg(feature = "h3")]
         let r = if s.h3_mode != 0 {
+            // HTTP/3 presents no peer to the application. The records are read
+            // all the same, so that whoever writes them is not held up.
+            server::peers::drain(s);
             server::h3::step_mux(s)
         } else {
             server::step(s)
@@ -1514,11 +1538,12 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
             let counter = abi::contracts::telemetry::METRIC_COUNTER;
             dev_telemetry_metric(sys, -1, midx, t, counter, 0, s.tlm.bytes_in as u64);
             dev_telemetry_metric(sys, -1, midx, t, counter, 1, s.tlm.bytes_out as u64);
-            // id 2 = http.routes.dropped — dynamic-route arena or
-            // backend-set overflow. Degradation is surfaced through
-            // telemetry rather than through a store key, so a reader
-            // sees it without consulting the route store. Cumulative;
-            // 0 when the dyn-route feature is off.
+            // id 2 = http.routes.dropped — rows of the dynamic tables,
+            // or backends of a route, that were refused or had no room.
+            // Degradation is surfaced through telemetry rather than
+            // through a store key, so a reader sees it without
+            // consulting the store. Cumulative; 0 when the tables are
+            // off.
             dev_telemetry_metric(
                 sys,
                 -1,
@@ -1526,7 +1551,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                 t,
                 counter,
                 2,
-                server::dyn_routes_dropped(s) as u64,
+                server::table_rows_dropped(s) as u64,
             );
             // id 3 = http.proxy.retries, id 4 = http.proxy.5xx —
             // proxy-relay failover and terminal 5xx, surfaced through
@@ -1634,7 +1659,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                 16,
                 s.server.ws_events_dropped as u64,
             );
-            dev_telemetry_metric(sys, -1, midx, t, counter, 17, s.server.peers_unbound as u64);
+            dev_telemetry_metric(sys, -1, midx, t, counter, 17, s.server.peers.unbound as u64);
             // id 18 = requests_total: every completed request, sampled
             // or not.
             dev_telemetry_metric(sys, -1, midx, t, counter, 18, s.server.requests_total);
@@ -1651,7 +1676,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
                 &s.server.lat_hist,
             );
             // ids 20-23: connections closed by a lifetime deadline
-            // (header / idle / stall) and idle keepalives evicted to
+            // (header / idle / stall) and idle ones evicted to
             // admit a new caller. Each names a different remedy — a
             // rising header count is a slow or hostile client, a rising
             // eviction count is a table sized below the working set.
@@ -1769,7 +1794,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
             q += 1;
             t += 1;
         }
-        q += fmt_u32_raw(p.add(q), server::cur_recv_len(s) as u32);
+        q += fmt_u32_raw(p.add(q), server::cur_recv_len(s));
         let mso = b" so=";
         let mut t = 0usize;
         while t < mso.len() {
@@ -1793,7 +1818,7 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
             q += 1;
             t += 1;
         }
-        q += fmt_u32_raw(p.add(q), server::active_slot_count(s) as u32);
+        q += fmt_u32_raw(p.add(q), u32::from(s.server.slots_held));
         // Peak occupancy since boot beside the live count: a scale-down
         // capture reads `act=0 hw=N` and knows the table filled AND
         // emptied, which neither number says alone.
@@ -1810,9 +1835,8 @@ unsafe fn step_body(s: &mut HttpState) -> StepReturn {
     rc
 }
 
-/// Drain marks the server for graceful shutdown — the next time it
-/// returns to `WaitAccept` it reports done instead of looping. Client
-/// mode is one-shot and ignores drain.
+/// Drain marks the server or client for graceful shutdown: it takes on no new
+/// work, and reports done once what it had taken on is finished.
 ///
 /// # Safety
 /// `state` must point to an initialised `HttpState`.

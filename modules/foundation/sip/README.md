@@ -67,6 +67,28 @@ When `command_in` is wired, `auto_answer` does not apply. A graph that wired a
 decision port and also let the module answer on its own would answer twice, and
 the first answer would be the one nobody authorised.
 
+### Which calls are taken
+
+**None, unless the graph says so.** Either `command_in` is wired and an
+application decides each call, or `auto_answer` is 1 and the module answers by
+itself. With neither, an `INVITE` is ignored: it gets no response and starts no
+audio. This end can still place calls.
+
+**Only the configured peer's.** An `INVITE` counts only from `authority`'s
+address, and the answer goes to `authority`. Every other message counts only
+from the address of the call in hand, so a third party can neither answer,
+confirm nor end a call. An `INVITE` that comes while a call is offered or
+running changes nothing about that call.
+
+**An answer has to be confirmed.** Media starts with the `200 OK`. If no `ACK`
+comes, the answer is repeated seven times and then given up after four seconds:
+the call ends as timed out and its media stops.
+
+The peer is known by its source address and by nothing else. That is no
+authentication, and it does not hold where a stranger can send from a forged
+address. Media is plain RTP as well, so use this module on a network you trust,
+or behind a proxy that authenticates callers and is the `authority` named here.
+
 ## Parameters
 
 | Id | Name | Default | Meaning |
@@ -74,8 +96,8 @@ the first answer would be the one nobody authorised.
 | 1 | `local_ip` | 0 | Local address, used in Via/Contact and SDP |
 | 2 | `local_sip_port` | 5060 | Local signalling port |
 | 5 | `rtp_port` | 5004 | Local RTP receive port, advertised in SDP |
-| 6 | `auto_answer` | 1 | Answer an inbound INVITE without asking above. Ignored while `command_in` is wired |
-| 9 | `authority` | (none) | Peer signalling endpoint as `host[:port]`, port 5060 |
+| 6 | `auto_answer` | 0 | 1 answers an inbound `INVITE` without asking above; 0 ignores it. Does not apply while `command_in` is wired |
+| 9 | `authority` | (none) | Peer signalling endpoint as `host[:port]`, port 5060, a v4 literal. The only address calls are taken from |
 
 Ids 3, 4, 7 and 8 are closed — the ids are wire positions, so a gap stays a
 gap rather than being reused.
@@ -98,9 +120,9 @@ vectors compile identical bytes:
 ## Not claimed
 
 TLS/SIPS, digest authentication, REGISTER, re-INVITE, transfer, hold, forking,
-multi-party mixing, RTCP, SRTP, and any codec other than PCMU. Secure RTP
-requires an explicit future capability and is never implied by an RTP binding
-(`docs/specification.md`).
+multi-party mixing, RTCP, and any codec other than PCMU. The media this module
+starts is plain RTP: SRTP is the network path's to apply, and nothing there
+applies it yet (`docs/specification.md`).
 
 ## Status
 

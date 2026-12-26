@@ -34,14 +34,17 @@ pub(crate) mod h2_streams;
 use super::abi::contracts::exchange_http;
 pub(crate) use super::connection::NET_IN_DATA_MAX;
 use super::connection::{
-    net_proto, NET_BUF_SIZE, NET_CMD_CLOSE, NET_MSG_CLOSED, NET_MSG_DATA, NET_MSG_ERROR,
+    net_proto, NET_BUF_SIZE, NET_CMD_CLOSE, NET_MSG_CLOSED, NET_MSG_CONNECTED, NET_MSG_DATA,
+    NET_MSG_ERROR,
 };
+use super::dials::{Dials, Unclaimed, DIALS_MOST};
 use super::wire;
 use super::HttpState;
 use super::{
-    answer, dev_channel_port, dev_log, dev_requester_tag, net_read_frame, net_write_frame,
-    NET_FRAME_HDR,
+    answer, dev_channel_port, dev_log, dev_millis, dev_requester_tag, net_read_frame_sized,
+    net_write_frame, NET_FRAME_HDR,
 };
+use net_proto::{DialId, ErrorOf, DIAL_NONE};
 
 // ── Sizes / capacities ─────────────────────────────────────────────────────
 
@@ -73,6 +76,14 @@ pub(crate) const OUTPUT_CHUNK: usize = 256;
 
 pub(crate) const AUTHORITY_MAX: usize = 128;
 
+/// What can wait to be closed at once: a connection for each dial out, and the
+/// parked one.
+const UNCLAIMED_MOST: usize = DIALS_MOST + 1;
+
+/// The most records one read of `net_in` looks at. What is left is looked at in
+/// the next step.
+const RECORDS_PER_READ: usize = 8;
+
 /// Headers a graph-driven request may carry. Bounded like everything else on
 /// this path: a caller that needs more than this is composing a different
 /// request, not a longer one. Past it the request is answered 413.
@@ -100,7 +111,10 @@ pub(crate) const REQUEST_BODY_SIZE: usize = super::exchange::PAYLOAD_MAX;
 /// fields the module root folds: the graph-driven provider, its HTTP/2
 /// streams, and the HTTP/3 exchange.
 pub(crate) fn progress_mark(s: &HttpState) -> u64 {
-    let m = u64::from(s.client.response.has_head());
+    let m = u64::from(s.client.response.has_head())
+        | (s.client.unclaimed.len() as u64) << 1
+        | u64::from(s.client.dial) << 16;
+    let m = super::fold(m, s.client.dials.mark());
     #[cfg(feature = "exchange")]
     let m = super::fold(m, provider::progress_mark(s));
     #[cfg(all(feature = "exchange", feature = "h2"))]
@@ -113,11 +127,14 @@ pub(crate) fn progress_mark(s: &HttpState) -> u64 {
                 m,
                 c.state as u64
                     | u64::from(c.request_sent) << 8
-                    | u64::from(c.fin_sent) << 9
+                    | u64::from(c.send_open) << 9
                     | u64::from(c.body_emitted) << 10
+                    | u64::from(c.link_gone) << 11
                     | (c.request_offset as u64) << 16,
             );
+            let m = super::fold(m, c.owed.mark());
             let m = super::fold(m, c.recv_len as u64 | (c.body_len as u64) << 32);
+            let m = super::fold(m, c.session.mark());
             super::fold(m, c.total_body)
         }
         None => m,
@@ -213,6 +230,9 @@ pub(crate) const CAUSE_CONNECT: u8 = 1;
 pub(crate) const CAUSE_LINK: u8 = 2;
 /// A deadline passed.
 pub(crate) const CAUSE_TIMEOUT: u8 = 3;
+/// The origin said that it did not begin the request, so asking again is safe.
+#[cfg(all(feature = "exchange", feature = "h3"))]
+pub(crate) const CAUSE_UNSERVED: u8 = 4;
 
 // ── Generations ──────────────────────────────────────────────────────────
 //
@@ -293,6 +313,13 @@ pub(crate) struct ClientState {
     /// request whose response a caller is waiting for, and it does not sit
     /// open once there is nothing left to finish.
     pub(crate) draining: u8,
+    /// The dials with no answer yet, those given up included.
+    pub(crate) dials: Dials,
+    /// The dial last made, `DIAL_NONE` once it is answered.
+    pub(crate) dial: DialId,
+    /// Connections that are for nobody here: what a dial given up opened after
+    /// all, and a parked one whose close was refused.
+    pub(crate) unclaimed: Unclaimed<UNCLAIMED_MOST>,
     /// 1 when the connection in hand must be closed before the next dial: an
     /// open client was asked for a different authority than the one it is
     /// holding open and the one it holds cannot be kept.
@@ -545,6 +572,13 @@ pub(crate) unsafe fn post_params(s: &mut HttpState) -> i32 {
             return answer::INVALID;
         }
         set_conn_authority(s, n);
+    } else if s.h3_mode != 0 {
+        // Over QUIC there is one session, opened by the transport to the one
+        // peer its graph names, and every request goes down it. Without an
+        // authority to hold a request's host against, each would reach that
+        // peer whoever it was for.
+        log(s, b"[http] an h3 client needs an authority");
+        return answer::INVALID;
     }
 
     if s.client.path_len == 0 {
@@ -581,26 +615,207 @@ unsafe fn set_conn_authority(s: &mut HttpState, n: usize) {
 
 /// Dial the authority of the connection in hand. `None` when there is none
 /// to dial — an open client with no record, or a bad one — which the caller
-/// answers as a failed connect; `Some(false)` when the transport refused the
-/// frame and it is to be offered again.
+/// answers as a failed connect; `Some(false)` when there is no dial to be had
+/// now and it is to be asked for again.
 pub(crate) unsafe fn dial(s: &mut HttpState) -> Option<bool> {
     if s.net_out_chan < 0 || s.client.conn_authority_len == 0 {
         return None;
     }
     let sys = &*s.syscalls;
-    let tag = dev_requester_tag(sys);
+    let now = dev_millis(sys);
+    if dials_spent(s, now) {
+        drain_unowned(s);
+        if dials_spent(s, now) {
+            // An answer brings a step of its own, one that is lost does not.
+            let at = s.client.dials.lost_at();
+            if at > now {
+                super::wake_by(s, at);
+            }
+            return Some(false);
+        }
+    }
+    let dial = s.client.dials.next(dev_requester_tag(sys));
     let chan = s.net_out_chan;
     let n = s.client.conn_authority_len as usize;
-    super::connection::dial(
+    let asked = super::connection::dial(
         sys,
         chan,
         s.net_buf.as_mut_ptr(),
         &s.client.conn_authority[..n],
         s.client.default_port,
-        tag,
+        dial,
         // The client owns its lane alone, so a held send holds only itself.
         0,
-    )
+    );
+    if asked == Some(true) {
+        s.client.dials.asked(now, dial);
+        s.client.dial = dial.id;
+    }
+    asked
+}
+
+/// Whether this client has as many of the transport's connections as it may
+/// take without using them: one for each dial that has no answer yet, and those
+/// still to be closed.
+fn dials_spent(s: &HttpState, now: u64) -> bool {
+    s.client.dials.out(now) + s.client.unclaimed.len() >= DIALS_MOST
+}
+
+// ── What `net_in` brings ──────────────────────────────────────────────────
+
+/// What a record on `net_in` is to this client.
+pub(crate) enum Event {
+    /// The dial in hand opened a connection. It is the one in hand now, and
+    /// speaks this generation.
+    Connected(u8),
+    /// The dial in hand opened none, for this reason.
+    Refused(i8),
+    /// Bytes on the connection in hand: `net_buf[start..end]`.
+    Data(usize, usize),
+    /// Nothing more comes on the connection in hand. Its peer finished sending;
+    /// or, not `whole`, it failed, and what came may not be all there was.
+    Ended { whole: bool },
+}
+
+/// Read `net_in` up to the next record that is for the exchange in hand, or
+/// `None` when there is none now.
+///
+/// `dialling` says that the dial in hand is waited for. Otherwise its answer is
+/// for nobody, as that of a dial given up long ago is.
+///
+/// Every wait of this client's reads here, and reads whatever comes: the lane
+/// may carry records of other stream consumers, which stand in front of its own.
+pub(crate) unsafe fn next_event(s: &mut HttpState, dialling: bool) -> Option<Event> {
+    close_unclaimed(s);
+    if s.net_in_chan < 0 {
+        return None;
+    }
+    let sys = &*s.syscalls;
+    for _ in 0..RECORDS_PER_READ {
+        let buf = s.net_buf.as_mut_ptr();
+        let (msg, len, sent) = net_read_frame_sized(sys, s.net_in_chan, buf, NET_BUF_SIZE);
+        if msg == 0 {
+            return None;
+        }
+        if let Some(event) = event(s, msg, len, len == sent, dialling) {
+            return Some(event);
+        }
+    }
+    // What is unread does not wake the module by itself.
+    super::wake_next_pass(s);
+    None
+}
+
+/// What the record in `net_buf` is to the exchange in hand, `None` for nothing.
+/// It is the answer to a dial, or it names a connection: the one in hand, the
+/// parked one, one still to be closed, or another consumer's.
+unsafe fn event(
+    s: &mut HttpState,
+    msg: u8,
+    len: usize,
+    uncut: bool,
+    dialling: bool,
+) -> Option<Event> {
+    let payload = core::slice::from_raw_parts(s.net_buf.as_ptr().add(NET_FRAME_HDR), len);
+    let (conn, event) = match msg {
+        NET_MSG_DATA => {
+            let conn = net_proto::conn_id_of(payload)?;
+            let start = NET_FRAME_HDR + net_proto::DATA_HEAD;
+            let end = NET_FRAME_HDR + len;
+            if !uncut {
+                // The stream has a hole.
+                (conn, Event::Ended { whole: false })
+            } else if start < end {
+                (conn, Event::Data(start, end))
+            } else {
+                return None;
+            }
+        }
+        NET_MSG_CLOSED => {
+            let (conn, kind) = net_proto::closed_parts(payload)?;
+            let whole = kind == net_proto::CLOSED_PEER_FIN;
+            if !whole {
+                s.client.unclaimed.done(conn);
+            }
+            (conn, Event::Ended { whole })
+        }
+        NET_MSG_ERROR => match net_proto::error_parts(payload)? {
+            (ErrorOf::Conn(conn), _) => (conn, Event::Ended { whole: false }),
+            _ => return dial_answered(s, msg, payload, dialling),
+        },
+        NET_MSG_CONNECTED => return dial_answered(s, msg, payload, dialling),
+        _ => return None,
+    };
+    if s.client.conn_present != 0 && conn == s.client.conn_id {
+        return Some(event);
+    }
+    // The parked connection was kept because it was idle. Whatever comes on it,
+    // its peer's close as much as bytes nobody asked for, says that it is not.
+    if s.client.parked_present != 0 && conn == s.client.parked_id {
+        close_parked(s);
+    }
+    None
+}
+
+/// The answer to a dial. A connection that the dial in hand opened becomes the
+/// one in hand. Any other that is on this client's tag is closed: nobody else
+/// would.
+unsafe fn dial_answered(
+    s: &mut HttpState,
+    msg: u8,
+    payload: &[u8],
+    dialling: bool,
+) -> Option<Event> {
+    let tag = dev_requester_tag(&*s.syscalls);
+    let answer = s.client.dials.answer(tag, msg, payload)?;
+    let mine = answer.is_for(s.client.dial);
+    if mine {
+        s.client.dial = DIAL_NONE;
+    }
+    match answer.result {
+        Ok(c) if mine && dialling => {
+            s.client.conn_id = c.conn_id;
+            s.client.conn_present = 1;
+            s.client.peer_closed = 0;
+            dial_settled(s);
+            Some(Event::Connected(negotiate(s, c.opening.alpn)))
+        }
+        Err(e) if mine && dialling => Some(Event::Refused(e)),
+        Ok(c) => {
+            s.client.unclaimed.add(c.conn_id);
+            close_unclaimed(s);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Ask the transport to close `conn`, at once (`abort`) or once all that was
+/// sent on it is delivered. Whether it took the request.
+unsafe fn write_close(s: &HttpState, conn: u16, abort: bool) -> bool {
+    let payload = net_proto::close(conn, abort);
+    // Not `net_buf`, which may hold bytes of a response.
+    let mut frame = [0u8; NET_FRAME_HDR + net_proto::CLOSE_LEN];
+    net_write_frame(
+        &*s.syscalls,
+        s.net_out_chan,
+        NET_CMD_CLOSE,
+        payload.as_ptr(),
+        payload.len(),
+        frame.as_mut_ptr(),
+        frame.len(),
+    ) != 0
+}
+
+/// Close the connections that are for nobody here, as far as the transport takes
+/// it. A refused one stays for the next call.
+unsafe fn close_unclaimed(s: &mut HttpState) {
+    while let Some(conn) = s.client.unclaimed.first() {
+        if !write_close(s, conn, true) {
+            return;
+        }
+        s.client.unclaimed.done(conn);
+    }
 }
 
 #[inline(always)]
@@ -665,20 +880,7 @@ pub(crate) unsafe fn send_close_frame(s: &mut HttpState) -> bool {
     if s.client.conn_present == 0 || s.net_out_chan < 0 {
         return true;
     }
-    let sys = &*s.syscalls;
-    let chan = s.net_out_chan;
-    let buf = s.net_buf.as_mut_ptr();
-    let payload = net_proto::close(s.client.conn_id, false);
-    if net_write_frame(
-        sys,
-        chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        buf,
-        NET_BUF_SIZE,
-    ) == 0
-    {
+    if !write_close(s, s.client.conn_id, false) {
         return false;
     }
     s.client.conn_id = 0;
@@ -702,9 +904,7 @@ pub(crate) unsafe fn park_connection(s: &mut HttpState) -> bool {
         return false;
     }
     // Only one may be parked; an existing one is closed rather than leaked.
-    if s.client.parked_present != 0 {
-        let _ = close_parked(s);
-    }
+    close_parked(s);
     let n = s.client.conn_authority_len as usize;
     if n == 0 || n > AUTHORITY_MAX {
         return false;
@@ -740,73 +940,50 @@ pub(crate) unsafe fn resume_parked(s: &mut HttpState, authority: &[u8]) -> bool 
 
 /// Close whatever is parked, if anything. Used when it cannot be trusted any
 /// more — data arrived on it, or another authority needs the slot.
-pub(crate) unsafe fn close_parked(s: &mut HttpState) -> bool {
+pub(crate) unsafe fn close_parked(s: &mut HttpState) {
     if s.client.parked_present == 0 {
-        return true;
+        return;
     }
-    let id = s.client.parked_id;
+    let conn = s.client.parked_id;
     s.client.parked_present = 0;
     s.client.parked_authority_len = 0;
-    let sys = &*s.syscalls;
-    let payload = net_proto::close(id, false);
-    let mut buf = [0u8; NET_BUF_SIZE];
-    net_write_frame(
-        sys,
-        s.net_out_chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        buf.as_mut_ptr(),
-        NET_BUF_SIZE,
-    ) != 0
+    if !write_close(s, conn, false) {
+        s.client.unclaimed.add(conn);
+    }
 }
 
-/// Drop what arrives for other consumers while this client holds no
-/// connection of its own.
+/// Read and drop what arrives while this client holds no connection of its own.
 ///
 /// `net_in` is fanned from a lane stream consumers share, so a client that has
-/// not dialled still receives every frame they do. Left unread those copies
+/// not dialled still receives every record they do. Left unread those copies
 /// fill the edge, and a full edge back-pressures the provider until it can no
 /// longer deliver to the consumer the bytes were for — one idle leg stalling
 /// the leg doing the work, and only once a response outgrew the edge.
 ///
-/// Draining is unconditional here precisely BECAUSE there is no connection: a
-/// client without one owns nothing that can arrive, so nothing it reads can be
-/// a frame it needed. With a connection the protocol decides what an
-/// unsolicited frame means — for h1 [`h1::idle`], which knows that data
-/// between exchanges makes a connection unreusable; for h2 the server's
-/// SETTINGS and PING are ordinary, so this must not touch it.
-#[cfg(feature = "exchange")]
+/// Without a connection nothing that is read here can be one it needed. With one
+/// the protocol decides what an unsolicited record means — for h1 [`h1::idle`],
+/// which knows that data between exchanges makes a connection unreusable; for h2
+/// the server's SETTINGS and PING are ordinary, so this must not touch it.
 pub(crate) unsafe fn drain_unowned(s: &mut HttpState) {
-    if s.client.conn_present != 0 || s.net_in_chan < 0 {
-        return;
-    }
-    let sys = &*s.syscalls;
-    for _ in 0..8 {
-        let (kind, _n) = net_read_frame(sys, s.net_in_chan, s.net_buf.as_mut_ptr(), NET_BUF_SIZE);
-        if kind == 0 {
-            break;
-        }
+    if s.client.conn_present == 0 {
+        let _ = next_event(s, false);
+    } else {
+        close_unclaimed(s);
     }
 }
 
-/// True when a just-read established-stream frame (`MSG_DATA` / `MSG_CLOSED` /
-/// `MSG_ERROR`, all of which lead with `conn_id`) belongs to a DIFFERENT
-/// connection than this client's. `ip.net_out` can be fanned to other stream
-/// consumers, so a client must not consume another connection's bytes as its
-/// own response. The frame has already been read (FIFO stays aligned); the
-/// caller simply ignores it.
-#[inline(always)]
-pub(crate) unsafe fn is_foreign_frame(
-    s: &HttpState,
-    msg_type: u8,
-    payload_len: usize,
-    nbuf: *const u8,
-) -> bool {
-    matches!(msg_type, NET_MSG_DATA | NET_MSG_CLOSED | NET_MSG_ERROR)
-        && payload_len >= 2
-        && net_proto::conn_id(core::slice::from_raw_parts(
-            nbuf.add(NET_FRAME_HDR),
-            payload_len,
-        )) != s.client.conn_id
+/// Whether the transport holds nothing for this client any more, which a client
+/// being drained is done only with. What it does hold is closed, and the answer
+/// to every dial waited for: nobody else would close what it brings.
+pub(crate) unsafe fn net_quiet(s: &mut HttpState) -> bool {
+    close_parked(s);
+    let closed = send_close_frame(s);
+    drain_unowned(s);
+    let now = dev_millis(&*s.syscalls);
+    if s.client.dials.out(now) != 0 {
+        let at = s.client.dials.lost_at();
+        super::wake_by(s, at);
+        return false;
+    }
+    closed && s.client.unclaimed.is_empty()
 }

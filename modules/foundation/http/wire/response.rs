@@ -2,6 +2,8 @@
 //! An EOF completes only a valid close-delimited response, never a partial head,
 //! fixed-length body or chunked body. No allocation and no transport ownership.
 
+use super::h1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Head,
@@ -164,8 +166,8 @@ impl ResponseDecoder {
                             self.phase = Phase::Done;
                         } else {
                             let (name, _) = field(&self.scratch[..self.len - 2])?;
-                            if name.eq_ignore_ascii_case(b"content-length")
-                                || name.eq_ignore_ascii_case(b"transfer-encoding")
+                            if h1::same(name, b"content-length")
+                                || h1::same(name, b"transfer-encoding")
                             {
                                 return Err(ResponseError::Malformed);
                             }
@@ -264,33 +266,20 @@ impl ResponseDecoder {
                 break;
             }
             let (name, value) = field(&self.scratch[at..at + n])?;
-            if name.eq_ignore_ascii_case(b"content-length") {
-                if length.is_some() || value.is_empty() {
+            if h1::same(name, b"content-length") {
+                if length.is_some() {
                     return Err(ResponseError::Malformed);
                 }
-                let mut size = 0u64;
-                for b in value {
-                    if !b.is_ascii_digit() {
-                        return Err(ResponseError::Malformed);
-                    }
-                    size = size
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add((b - b'0') as u64))
-                        .ok_or(ResponseError::Malformed)?;
-                }
-                length = Some(size);
-            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                if chunked
-                    || !value.eq_ignore_ascii_case(b"chunked")
-                    || status_line.starts_with(b"HTTP/1.0")
-                {
+                length = Some(h1::content_length(value).ok_or(ResponseError::Malformed)?);
+            } else if h1::same(name, b"transfer-encoding") {
+                if chunked || !h1::same(value, b"chunked") || status_line.starts_with(b"HTTP/1.0") {
                     return Err(ResponseError::Unsupported);
                 }
                 chunked = true;
-            } else if name.eq_ignore_ascii_case(b"connection") {
+            } else if h1::same(name, b"connection") {
                 for token in value.split(|b| *b == b',') {
-                    close |= trim(token).eq_ignore_ascii_case(b"close");
-                    keep |= trim(token).eq_ignore_ascii_case(b"keep-alive");
+                    close |= h1::same(h1::trim(token), b"close");
+                    keep |= h1::same(h1::trim(token), b"keep-alive");
                 }
             }
             at += n + 2;
@@ -333,47 +322,6 @@ impl ResponseDecoder {
     }
 }
 
-fn trim(mut s: &[u8]) -> &[u8] {
-    while s.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        s = &s[1..];
-    }
-    while s.last().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        s = &s[..s.len() - 1];
-    }
-    s
-}
 fn field(line: &[u8]) -> Result<(&[u8], &[u8]), ResponseError> {
-    let colon = line
-        .iter()
-        .position(|b| *b == b':')
-        .ok_or(ResponseError::Malformed)?;
-    if colon == 0
-        || !line[..colon].iter().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    *b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-    {
-        return Err(ResponseError::Malformed);
-    }
-    let value = trim(&line[colon + 1..]);
-    if value.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
-        return Err(ResponseError::Malformed);
-    }
-    Ok((&line[..colon], value))
+    h1::field_parts(line).ok_or(ResponseError::Malformed)
 }

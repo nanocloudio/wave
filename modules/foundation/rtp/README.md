@@ -33,8 +33,8 @@ One instance is one RTP stream — one SSRC, one payload type — so a graph wir
 `audio_in` or `video_in`, never both; `module_new` refuses the second.
 
 Parameters include `authority`, `local_port`, `ssrc`, `payload_type`, `codec`
-(the negotiated payload format), negotiated payload/SSRC/MID routes, DTLS-SRTP
-exporter material, and TURN relay and ChannelData settings.
+(the negotiated payload format), negotiated payload/SSRC/MID routes, and TURN
+relay and ChannelData settings.
 
 ## What the stream must say
 
@@ -51,7 +51,8 @@ that configured `codec` and `payload_type`.
 Transmit and receive ceilings are deliberately different numbers.
 
 - **Transmit: 1200 bytes** (`TX_MTU`) of payload per packet, leaving room under
-  a 1500-byte MTU for IP, UDP, SRTP and a TURN envelope. Video access units are
+  a 1500-byte MTU for IP, UDP, a TURN envelope and the SRTP tag a secured path
+  adds. Video access units are
   fragmented to fit (FU-A, VP8 continuation); an audio unit is one packet, and
   one that does not fit is dropped and counted.
 - **Receive: 1472 bytes** less the RTP header (`RX_MAX_PAYLOAD`) — one Ethernet
@@ -78,9 +79,15 @@ fraction that happened to fit.
 Reordering, depacketizing and loss signalling are `jitter`'s; RTCP report
 generation is `rtcp`'s, so a minimal graph does not pay for either. `rtp` emits
 bounded receive records carrying sequence, timestamp, SSRC, payload type,
-marker, the negotiated codec and MID. SRTP/SRTCP are explicit profiles
-configured by parameters or DTLS-SRTP exporter material and are never enabled
-implicitly.
+marker, the negotiated codec and MID.
+
+## Media travels in the clear
+
+This module sends and receives plain RTP and takes no key. SRTP is the network
+path's to apply, below Wave, where the keys are held (`docs/specification.md`);
+nothing on that path applies it yet. Until then, whoever can see the packets
+can hear the call, and whoever can reach the port can send audio into it. Use
+it on a network you trust.
 
 ## Observability
 

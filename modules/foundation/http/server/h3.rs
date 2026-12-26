@@ -33,49 +33,39 @@
 //! which can provide independent streams and backpressure appropriate to its
 //! storage or upstream connection pool.
 //!
+//! # The life of a stream
+//!
+//! The transport announces every stream (`MSG_MUX_STREAM_ACCEPTED`), and that
+//! alone gives a request a slot. Bytes for a stream without one, because it was
+//! refused or is over, are read, returned as credit and otherwise left alone:
+//! taken for the start of a request they would let whoever wrote the rest of a
+//! body write a request.
+//!
+//! A stream has two halves, and each ends by itself. The peer's ends with its
+//! FIN or RESET_STREAM; this end's with the FIN behind its answer, or with a
+//! RESET_STREAM. When this end is done first it asks the peer to stop
+//! (STOP_SENDING), and needs the slot no more.
+//!
 //! # WebSocket over HTTP/3 (RFC 9220)
 //!
-//! RFC 9220 reuses RFC 8441's extended-CONNECT machinery wholesale:
-//! the request carries `:method = CONNECT`, `:protocol = websocket`,
-//! `:scheme`, `:authority`, `:path`, plus the standard WS subprotocol
-//! / extension headers, and the server replies 200 — no
-//! `Sec-WebSocket-Accept` (that header is h1-only). Differences from
-//! the h2 path (`accept_ws_upgrade` in `h2.rs`):
-//!
-//! - **Frame transport** — HEADERS / DATA are HTTP/3 frames carried on
-//!   a QUIC bidirectional stream rather than h2 frames on a TCP
-//!   connection. The slot table here (`H3StreamSlot`) replaces
-//!   `H2StreamSlot`; emission uses `build_h3_frame_header` instead of
-//!   `wire_h2::write_data`.
-//! - **Header coding** — QPACK (`qpack.rs`) replaces HPACK
-//!   (`hpack.rs`). The pseudo-headers and WS-extension headers are
-//!   the same wire bytes; only the compression frames change.
-//! - **SETTINGS** — `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (h2) maps to
-//!   the equivalent setting in h3's SETTINGS frame; same advertise.
-//! - **No Upgrade-style transition** — h3 has no preface-sniff path
-//!   like h2c. The connection is QUIC from packet zero; extended
-//!   CONNECT is a per-request decision.
-//!
-//! The wire-up is therefore: in `h3.rs` request-path dispatch, when a
-//! HEADERS frame's `:method == CONNECT` and `:protocol == websocket`,
-//! call into the same `match_route` + `HANDLER_WEBSOCKET` check that
-//! `accept_ws_upgrade` already does in `h2.rs`. Differ only in the
-//! emitted 200 HEADERS encoding (QPACK) and the body framing (h3
-//! DATA frames carrying WS frames). The WS frame layer itself
-//! (`wire_ws.rs`) is transport-agnostic — `wire_ws::encode_text` /
-//! `decode_frame` produce / consume the same bytes that go in the
-//! payload of an h3 DATA frame.
+//! The mechanism is HTTP/2's (RFC 8441): an extended CONNECT with `:protocol =
+//! websocket`, answered with a bare 200, after which DATA frames carry the RFC
+//! 6455 bytes in both directions. How the client cuts those bytes into DATA
+//! frames means nothing, so they are held as one run and read from there.
 
 use super::super::h3_datagram;
+use super::super::h3_transport::{self, Owed, Room, Settles};
+use super::super::wire::h1::{append_field, is_stream_field, FieldLines};
 use super::super::wire::h3::{
-    build_h3_frame_header, build_h3_settings_payload, parse_h3_frame, H3Frame,
-    H3_FRAME_CANCEL_PUSH, H3_FRAME_DATA, H3_FRAME_GOAWAY, H3_FRAME_HEADERS, H3_FRAME_MAX_PUSH_ID,
+    build_h3_frame_header, build_h3_settings_payload, parse_h3_frame_head, H3_FRAME_CANCEL_PUSH,
+    H3_FRAME_DATA, H3_FRAME_GOAWAY, H3_FRAME_HEADERS, H3_FRAME_MAX_PUSH_ID,
     H3_FRAME_PRIORITY_UPDATE_PUSH, H3_FRAME_PRIORITY_UPDATE_REQUEST, H3_FRAME_PUSH_PROMISE,
-    H3_FRAME_SETTINGS, H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_MAX_FIELD_SECTION_SIZE,
-    H3_SETTING_QPACK_BLOCKED_STREAMS, H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_UNI_STREAM_CONTROL,
-    H3_UNI_STREAM_PUSH, H3_UNI_STREAM_QPACK_DECODER, H3_UNI_STREAM_QPACK_ENCODER,
+    H3_FRAME_SETTINGS, H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_H3_DATAGRAM,
+    H3_SETTING_MAX_FIELD_SECTION_SIZE, H3_SETTING_QPACK_BLOCKED_STREAMS,
+    H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_UNI_STREAM_CONTROL, H3_UNI_STREAM_PUSH,
+    H3_UNI_STREAM_QPACK_DECODER, H3_UNI_STREAM_QPACK_ENCODER,
 };
-use super::super::wire::qpack;
+use super::super::wire::{method, qpack};
 use fluxor_rt::StepReturn;
 
 /// Maximum concurrent h3 request streams, GLOBAL across sessions (the slot
@@ -128,6 +118,9 @@ pub const H3_RECV_BUF: usize = 1536;
 /// stream-scoped cursor that `server::cur_slot_mut` does not yet have.
 pub const H3_SEND_BUF: usize = 2048;
 
+/// No number the transport gives a stream: those are 32 bits long.
+const NO_STREAM: u64 = u64::MAX;
+
 pub struct H3StreamSlot {
     /// Transport-association handle (`mux` session_id) — one QUIC connection.
     pub session_id: u32,
@@ -170,6 +163,11 @@ pub struct H3StreamSlot {
     pub ack_owed: u32,
     /// The peer has ended its side of the stream.
     pub peer_fin: bool,
+    /// The payload still due is of a frame that means nothing here, and is
+    /// dropped as it comes.
+    pub skips: bool,
+    /// Since when the stream has waited for the peer (`clock_stream`).
+    pub waits_ms: Option<u64>,
     /// The request's header fields as `name: value\r\n` lines, for the
     /// application. Allocated once and kept, like `rx_buf`.
     pub fields: *mut u8,
@@ -187,11 +185,14 @@ pub struct H3StreamSlot {
     /// The application must still be told the exchange is over, with this
     /// reason; 0 when nothing is owed.
     pub abort_due: u8,
-    /// The stream's own response is complete and its close has gone out.
+    /// This end's half is over: its FIN or its RESET_STREAM has gone out.
     pub closed_out: bool,
-    /// A STOP_SENDING is owed: the response is complete and the request
-    /// body is not wanted.
-    pub stop_owed: bool,
+    /// A STOP_SENDING is owed for this reason; 0 when none is.
+    pub stop_code: u64,
+    /// The number of the stream's exchange, the stream half of its id. Kept
+    /// beside `app` because an abort may be due once `app` has been cleared.
+    #[cfg(feature = "app")]
+    pub exchange: u64,
     #[cfg(feature = "app")]
     pub app: super::app::Exchange,
     #[cfg(feature = "app")]
@@ -202,18 +203,17 @@ pub struct H3StreamSlot {
     pub send_buf: [u8; H3_SEND_BUF],
     pub send_len: usize,
     pub send_off: usize,
+    /// How far the peer lets the stream be sent on.
+    pub room: Room,
     /// RFC 9220: this stream carried an extended CONNECT that was accepted, so
     /// it is a WebSocket tunnel for the life of the connection rather than one
     /// request. The lifecycle difference is the whole reason this is not just
     /// "another handler": a request slot is released the moment its response
     /// drains; a tunnel must survive it.
     pub ws_active: bool,
-    pub webtransport_active: bool,
-    /// Bytes of `recv_hdr_buf` currently holding un-parsed RFC 6455 frame data.
-    /// The request-head accumulator is reused once the head is consumed — the
-    /// alternative is a second kilobyte per slot for a buffer that can never be
-    /// live at the same time.
-    pub ws_buf_len: usize,
+    /// The tunnel ends with a CLOSE that carries this code, as soon as there is
+    /// room for it; 0 while it goes on. Nothing more is read from it.
+    pub ws_close: u16,
     /// A RESET_STREAM is owed on this stream, carrying this RFC 9114 §8.1
     /// code. Zero means none.
     ///
@@ -229,17 +229,15 @@ pub struct H3StreamSlot {
     /// Egress book-keeping — same shape as h2's slot.
     pub headers_sent: bool,
     pub body_done: bool,
-    pub matched_route: i16,
     pub tmpl_pos: usize,
     /// The tunnel's frames cross the `WsFrame` seam (a fan-out route) rather
     /// than being echoed here. See `ws_stream_in`.
     pub ws_fan_out: bool,
     /// The connection-table slot fronting a fan-out tunnel at the seam
-    /// (`Phase::H3Tunnel`), or -1 until `step_mux` seats it.
-    pub conn_slot: i16,
-    /// Offset into the head h3 DATA frame's payload of the first RFC 6455
-    /// frame not yet taken: a fan-out refusal leaves the rest for the next
-    /// step rather than dropping it.
+    /// (`Phase::H3Tunnel`), once `step_mux` has seated it.
+    pub conn_slot: Option<u16>,
+    /// How much of the payload of the first frame a tunnel holds has been sent
+    /// back, by a tunnel that echoes.
     pub ws_pos: usize,
 }
 
@@ -285,6 +283,8 @@ impl H3StreamSlot {
             body_limit: 0,
             ack_owed: 0,
             peer_fin: false,
+            skips: false,
+            waits_ms: None,
             fields: core::ptr::null_mut(),
             fields_len: 0,
             app_route_kind: 0,
@@ -293,24 +293,25 @@ impl H3StreamSlot {
             too_large: false,
             abort_due: 0,
             closed_out: false,
-            stop_owed: false,
+            stop_code: 0,
+            #[cfg(feature = "app")]
+            exchange: 0,
             #[cfg(feature = "app")]
             app: super::app::Exchange::idle(),
             #[cfg(feature = "app")]
             app_queue: super::app::RecordQueue::empty(),
             ws_active: false,
-            webtransport_active: false,
-            ws_buf_len: 0,
+            ws_close: 0,
             close_pending: false,
             send_buf: [0; H3_SEND_BUF],
             send_len: 0,
             send_off: 0,
+            room: Room::NONE,
             headers_sent: false,
             body_done: false,
-            matched_route: -1,
             tmpl_pos: 0,
             ws_fan_out: false,
-            conn_slot: -1,
+            conn_slot: None,
             ws_pos: 0,
         }
     }
@@ -335,6 +336,8 @@ impl H3StreamSlot {
         self.body_limit = 0;
         self.ack_owed = 0;
         self.peer_fin = false;
+        self.skips = false;
+        self.waits_ms = None;
         self.fields_len = 0;
         self.app_route_kind = 0;
         self.resp_carries = false;
@@ -342,36 +345,134 @@ impl H3StreamSlot {
         self.too_large = false;
         self.abort_due = 0;
         self.closed_out = false;
-        self.stop_owed = false;
+        self.stop_code = 0;
         #[cfg(feature = "app")]
         {
             self.app = super::app::Exchange::idle();
             self.app_queue.clear();
         }
         self.ws_active = false;
-        self.webtransport_active = false;
-        self.ws_buf_len = 0;
+        self.ws_close = 0;
         self.close_pending = false;
         self.send_len = 0;
         self.send_off = 0;
+        self.room = Room::NONE;
         self.headers_sent = false;
         self.body_done = false;
-        self.matched_route = -1;
         self.tmpl_pos = 0;
         self.ws_fan_out = false;
-        self.conn_slot = -1;
+        self.conn_slot = None;
         self.ws_pos = 0;
     }
 
-    /// Whether the slot holds admitted work: anything but a stream whose
-    /// response is complete and closed, kept only to read and drop the rest
-    /// of a request the peer has not finished sending.
-    pub fn holds_work(&self) -> bool {
-        self.allocated
-            && !(self.state == H3StreamState::Discarding
-                && self.closed_out
-                && self.ack_owed == 0
-                && self.abort_due == 0)
+    /// Whether what the peer sends on the stream still means something.
+    fn reads(&self) -> bool {
+        match self.state {
+            H3StreamState::HeadersRecv | H3StreamState::AppPending | H3StreamState::AppOpen => true,
+            H3StreamState::HeadersSent => self.tunnel_open(),
+            _ => false,
+        }
+    }
+
+    /// Whether the body is longer than the request says, or, once it has
+    /// `ended`, shorter: not the one it speaks of, and whoever goes by what it
+    /// says would take the rest for something else (RFC 9114 §4.1.2). One past
+    /// the route's ceiling is refused for that.
+    fn length_broken(&self, ended: bool) -> bool {
+        if self.too_large || self.opens_session() {
+            return false;
+        }
+        self.request
+            .content_length
+            .is_some_and(|n| self.body_total > n || (ended && self.body_total < n))
+    }
+
+    /// Whether the stream is a WebSocket tunnel that has not been closed.
+    fn tunnel_open(&self) -> bool {
+        self.ws_active && self.ws_close == 0
+    }
+
+    /// Whether the request opens a session on its stream: what comes after its
+    /// head is no body, and has no end that could be waited for.
+    fn opens_session(&self) -> bool {
+        self.request.method_kind == H3_METHOD_CONNECT
+            && (self.request.protocol_ws || self.request.protocol_webtransport)
+    }
+
+    /// Drop what is held of the request, and return it as credit.
+    fn drop_input(&mut self) {
+        let held = self.rx_len + self.recv_hdr_len;
+        self.ack_owed = self.ack_owed.saturating_add(held as u32);
+        self.rx_len = 0;
+        self.recv_hdr_len = 0;
+        self.data_rem = 0;
+        self.ws_pos = 0;
+    }
+
+    /// The exchange is over before its end, and the application is owed the
+    /// reason, `why`.
+    fn end_exchange(&mut self, why: u8) {
+        #[cfg(feature = "app")]
+        {
+            if self.app.open() && !self.app.finished() {
+                self.abort_due = why;
+            }
+            self.app = super::app::Exchange::idle();
+            self.app_queue.clear();
+        }
+        #[cfg(not(feature = "app"))]
+        let _ = why;
+    }
+
+    /// End the stream short of a whole answer, for the reason `code`: a
+    /// RESET_STREAM for this end's half, a STOP_SENDING for the peer's. `why`
+    /// is what an open exchange is told.
+    fn fail(&mut self, code: u64, why: u8) {
+        self.drop_input();
+        self.end_exchange(why);
+        self.send_len = 0;
+        self.send_off = 0;
+        self.close_pending = false;
+        self.too_large = false;
+        self.ws_active = false;
+        self.state = H3StreamState::Reset;
+        self.reset_code = code;
+    }
+
+    /// [`fail`](Self::fail) for a request that broke a rule.
+    fn malformed(&mut self, e: H3Error) -> H3StreamOutcome {
+        self.fail(e.code(), super::super::exchange::abort::MALFORMED);
+        H3StreamOutcome::StreamError(e)
+    }
+
+    /// This end's half is over, and the peer's no longer wanted, for the reason
+    /// `code`.
+    fn close_half(&mut self, code: u64) {
+        self.drop_input();
+        self.state = H3StreamState::Discarding;
+        self.close_pending = false;
+        self.reset_code = 0;
+        self.closed_out = true;
+        self.stop_code = if self.peer_fin { 0 } else { code };
+        self.settle();
+    }
+
+    /// The transport has done with the stream, or with its session: nothing can
+    /// be said on it any more, and its number may be another's by now.
+    fn gone(&mut self) {
+        self.fail(H3_NO_ERROR, super::super::exchange::abort::PEER_GONE);
+        self.stream_id = NO_STREAM;
+        self.ack_owed = 0;
+        self.peer_fin = true;
+        self.close_half(H3_NO_ERROR);
+    }
+
+    /// Give the slot up if nothing is owed for it any more, to the transport or
+    /// to the application.
+    fn settle(&mut self) {
+        if self.closed_out && self.stop_code == 0 && self.ack_owed == 0 && self.abort_due == 0 {
+            self.release();
+        }
     }
 
     pub fn pending_out(&self) -> usize {
@@ -381,7 +482,12 @@ impl H3StreamSlot {
 
 pub struct H3State {
     pub slots: [H3StreamSlot; MAX_H3_STREAMS],
+    /// What the transport is owed for streams that have no slot: those of
+    /// neither a request nor a tunnel, and requests that were refused.
+    pub owed: Owed,
     pub emit_cursor: u8,
+    /// The number the next tunnel is known by to the workers.
+    pub tunnel_next: u16,
     /// Requests refused for naming two authorities or an oversize one since
     /// the last step, folded into `server.requests_host_refused` by
     /// `step_mux`: the stream pump holds the server state shared.
@@ -443,7 +549,7 @@ pub(crate) unsafe fn progress_mark(s: &super::super::HttpState) -> u64 {
     let Some(st) = h3_state(s) else {
         return 0;
     };
-    let mut m = u64::from(st.refused_len) | u64::from(st.draining) << 8;
+    let mut m = u64::from(st.refused_len) | u64::from(st.draining) << 8 | st.owed.mark() << 16;
     for sl in st.slots.iter() {
         if !sl.allocated {
             continue;
@@ -455,8 +561,10 @@ pub(crate) unsafe fn progress_mark(s: &super::super::HttpState) -> u64 {
                 | u64::from(sl.body_done) << 9
                 | u64::from(sl.close_pending) << 10
                 | u64::from(sl.closed_out) << 11
-                | u64::from(sl.stop_owed) << 12
+                | u64::from(sl.stop_code != 0) << 12
                 | u64::from(sl.have_request) << 13
+                | u64::from(sl.reset_code != 0) << 14
+                | u64::from(sl.ws_close != 0) << 15
                 | u64::from(sl.abort_due) << 16
                 | (sl.ack_owed as u64) << 32,
         );
@@ -471,13 +579,7 @@ pub(crate) unsafe fn progress_mark(s: &super::super::HttpState) -> u64 {
         }
     }
     for sess in st.sessions.iter() {
-        m = super::super::fold(
-            m,
-            u64::from(sess.allocated)
-                | u64::from(sess.settings_sent) << 1
-                | u64::from(sess.idle_close) << 2
-                | u64::from(sess.peer_goaway) << 3,
-        );
+        m = super::super::fold(m, sess.mark());
     }
     m
 }
@@ -489,7 +591,9 @@ impl H3State {
                 const EMPTY_SLOT: H3StreamSlot = H3StreamSlot::empty();
                 [EMPTY_SLOT; MAX_H3_STREAMS]
             },
+            owed: Owed::new(),
             emit_cursor: 0,
+            tunnel_next: 0,
             host_refused: 0,
             sessions: {
                 const EMPTY: H3Session = H3Session::empty();
@@ -535,10 +639,8 @@ pub const MAX_H3_SESSIONS: usize = 2;
 /// stream the peer opens.
 pub const MAX_PEER_UNI: usize = 4;
 
-/// Accumulator for a peer unidirectional stream. Small on purpose — a
-/// control stream carries SETTINGS, GOAWAY and priority frames, none of
-/// which are large, and a peer that sends more than this on one is not
-/// speaking HTTP/3.
+/// Accumulator for a peer unidirectional stream: the longest control-stream
+/// frame that is read. SETTINGS, GOAWAY and priority frames are all far shorter.
 pub const H3_UNI_BUF: usize = 256;
 
 /// Longest QUIC varint, so a stream-type prefix split across mux records
@@ -586,6 +688,11 @@ pub struct PeerUni {
     /// Frame accumulator for a control stream.
     pub buf: [u8; H3_UNI_BUF],
     pub buf_len: usize,
+    /// Payload still due of a control-stream frame that means nothing here.
+    pub skip: u64,
+    /// On the peer's QPACK decoder stream, the integer an instruction ends with
+    /// goes on in the next byte.
+    pub mid_integer: bool,
 }
 
 impl PeerUni {
@@ -598,7 +705,15 @@ impl PeerUni {
             prefix_len: 0,
             buf: [0; H3_UNI_BUF],
             buf_len: 0,
+            skip: 0,
+            mid_integer: false,
         }
+    }
+
+    /// Take `n` bytes off the front of the accumulator.
+    fn drop_front(&mut self, n: usize) {
+        self.buf.copy_within(n..self.buf_len, 0);
+        self.buf_len -= n;
     }
 }
 
@@ -626,17 +741,16 @@ pub enum LocalUniState {
 pub struct LocalUni {
     pub state: LocalUniState,
     pub handle: u32,
-    pub stream_type: u64,
+    /// How far the peer lets the stream be sent on.
+    pub room: Room,
 }
 
 impl LocalUni {
-    pub const fn new(stream_type: u64) -> Self {
-        Self {
-            state: LocalUniState::Idle,
-            handle: 0,
-            stream_type,
-        }
-    }
+    pub const IDLE: Self = Self {
+        state: LocalUniState::Idle,
+        handle: 0,
+        room: Room::NONE,
+    };
 }
 
 pub struct H3Session {
@@ -648,6 +762,8 @@ pub struct H3Session {
     /// transport performs the negotiation and does not know what the
     /// result means; choosing HTTP/3 because of it is this module's call.
     pub is_h3: bool,
+    /// How far the peer lets the session be sent on, over all its streams.
+    pub room: Room,
 
     // ── local connection preamble (RFC 9114 §6.2.1, RFC 9204 §4.2) ──
     pub ctrl: LocalUni,
@@ -667,11 +783,9 @@ pub struct H3Session {
     /// response cannot be encoded under the peer's limits, because they
     /// are not known — see `responses_gated`.
     pub peer_settings_seen: bool,
-    /// `u32::MAX` = no limit advertised (the identifier's default is
-    /// unlimited). Distinct from an advertised `0`, which forbids header
-    /// sections outright — hence the sentinel rather than treating 0 as
-    /// "unset", which would silently ignore that instruction.
-    pub peer_max_field_section: u32,
+    /// `None` until the peer's SETTINGS are here. Read it through
+    /// [`Self::peer_field_limit`].
+    pub peer_max_field_section: Option<u32>,
     /// The peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`
     /// (RFC 9220 §3). Per session: two connections may differ.
     pub peer_enable_connect: bool,
@@ -697,33 +811,60 @@ pub struct H3Session {
     /// and one that reports them failed.
     pub goaway_sent: bool,
 
-    /// `dev_millis` at the last frame the transport delivered for this
-    /// session — the session-level `progress_ms`. A session with no request
-    /// stream open and nothing arriving for the keepalive limit holds no
-    /// admitted work and is closed exactly as a drain would close it.
+    /// When the session last had something to do: a frame came for it, or a
+    /// request of its was open. One that has had nothing for the keepalive limit
+    /// holds no admitted work and is closed exactly as a drain would close it.
     pub progress_ms: u64,
     /// The idle deadline fired: this session drains (GOAWAY, then close) on
     /// its own while the module carries on serving every other session. New
     /// request streams on it are refused as they would be under a drain.
     pub idle_close: bool,
+
+    /// What the session's datagrams are known by to the application: a number
+    /// of the count its exchanges are numbered from, taken with the first of
+    /// them. The transport gives a session's own number out again.
+    pub datagrams: Option<u64>,
 }
 
 impl H3Session {
+    /// How far the session has come, for a step's progress mark in either
+    /// role: its preamble, and what it owes the peer.
+    pub(crate) fn mark(&self) -> u64 {
+        u64::from(self.allocated)
+            | u64::from(self.settings_sent) << 1
+            | u64::from(self.idle_close) << 2
+            | u64::from(self.peer_goaway) << 3
+            | u64::from(self.goaway_sent) << 4
+            | u64::from(self.conn_error_pending) << 5
+            | (self.ctrl.state as u64) << 8
+            | (self.qpack_enc.state as u64) << 16
+            | (self.qpack_dec.state as u64) << 24
+    }
+
+    /// The largest header section the peer takes: unlimited until it says
+    /// otherwise (RFC 9114 §7.2.4.1). Zero forbids header sections outright.
+    pub fn peer_field_limit(&self) -> u32 {
+        self.peer_max_field_section.unwrap_or(u32::MAX)
+    }
+
+    /// All zero, as an empty stream is, so that clearing one is a fill and not a
+    /// copy of the whole table entry out of flash.
     pub const fn empty() -> Self {
         Self {
             allocated: false,
             session_id: 0,
             is_h3: false,
-            ctrl: LocalUni::new(H3_UNI_STREAM_CONTROL),
-            qpack_enc: LocalUni::new(H3_UNI_STREAM_QPACK_ENCODER),
-            qpack_dec: LocalUni::new(H3_UNI_STREAM_QPACK_DECODER),
+            room: Room::NONE,
+            ctrl: LocalUni::IDLE,
+            qpack_enc: LocalUni::IDLE,
+            qpack_dec: LocalUni::IDLE,
             settings_sent: false,
             peer_uni: [PeerUni::empty(); MAX_PEER_UNI],
             peer_control_seen: false,
             peer_qpack_enc_seen: false,
             peer_qpack_dec_seen: false,
             peer_settings_seen: false,
-            peer_max_field_section: u32::MAX,
+            peer_max_field_section: None,
             peer_enable_connect: false,
             peer_goaway: false,
             peer_goaway_id: 0,
@@ -733,6 +874,7 @@ impl H3Session {
             goaway_sent: false,
             progress_ms: 0,
             idle_close: false,
+            datagrams: None,
         }
     }
 
@@ -770,10 +912,45 @@ impl H3Session {
     pub fn release(&mut self) {
         *self = Self::empty();
     }
+
+    /// One of the three streams this endpoint opens, by the order it opens them
+    /// in.
+    fn local_uni(&mut self, which: u8) -> &mut LocalUni {
+        match which {
+            0 => &mut self.ctrl,
+            1 => &mut self.qpack_enc,
+            _ => &mut self.qpack_dec,
+        }
+    }
 }
 
-/// Find or allocate the per-session entry for `session_id`.
-pub fn session_slot(st: &mut H3State, session_id: u32) -> Option<usize> {
+/// Take the transport's word on how far the session may be sent on, or a stream
+/// this endpoint opened for its preamble. False when the frame says something
+/// else.
+pub(crate) fn credit_moved(sess: &mut H3Session, msg_type: u8, payload: &[u8]) -> bool {
+    if msg_type == mux::MSG_MUX_SESSION_CREDIT {
+        if let Some((_, limit)) = mux::session_credit_parts(payload) {
+            sess.room.moved(limit);
+        }
+        return true;
+    }
+    if msg_type == mux::MSG_MUX_STREAM_CREDIT {
+        if let Some((_, handle, limit)) = mux::stream_credit_parts(payload) {
+            for which in 0..3 {
+                let uni = sess.local_uni(which);
+                let there = matches!(uni.state, LocalUniState::Open | LocalUniState::Ready);
+                if there && uni.handle == handle {
+                    uni.room.moved(limit);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Find the per-session entry for `session_id`.
+pub fn session_slot(st: &H3State, session_id: u32) -> Option<usize> {
     let mut i = 0;
     while i < MAX_H3_SESSIONS {
         if st.sessions[i].allocated && st.sessions[i].session_id == session_id {
@@ -813,7 +990,7 @@ pub(crate) fn peer_uni_slot(sess: &H3Session, handle: u32) -> Option<usize> {
     None
 }
 
-pub(crate) fn peer_uni_alloc(sess: &mut H3Session, handle: u32) -> Option<usize> {
+fn peer_uni_alloc(sess: &mut H3Session, handle: u32) -> Option<usize> {
     if let Some(i) = peer_uni_slot(sess, handle) {
         return Some(i);
     }
@@ -830,6 +1007,51 @@ pub(crate) fn peer_uni_alloc(sess: &mut H3Session, handle: u32) -> Option<usize>
     None
 }
 
+/// A stream of the peer's ended, finished or reset. `None` when it is not a
+/// unidirectional one, else whether the connection depends on it (RFC 9114
+/// §6.2.1). One of any other type may end, and frees its place.
+pub(crate) fn peer_uni_ended(sess: &mut H3Session, handle: u32) -> Option<bool> {
+    let u = &mut sess.peer_uni[peer_uni_slot(sess, handle)?];
+    let critical = matches!(
+        u.role,
+        UniRole::Control | UniRole::QpackEncoder | UniRole::QpackDecoder
+    );
+    *u = PeerUni::empty();
+    Some(critical)
+}
+
+/// Take what arrived on the peer's unidirectional stream at `slot`: owed for as
+/// credit, and read for what the stream turns out to be. `Some` is the error
+/// that ends the connection.
+///
+/// A stream of a type unknown here is not read (RFC 9114 §6.2), and gives its
+/// place up: were it to keep it, a client that opens a few such first would
+/// have none left for the streams the connection needs.
+pub(crate) fn uni_receive(
+    sess: &mut H3Session,
+    owed: &mut Owed,
+    slot: usize,
+    data: &[u8],
+) -> Option<u64> {
+    let (session, handle) = (sess.session_id, sess.peer_uni[slot].handle);
+    owed.read(session, handle, data.len());
+    let error = uni_ingest(sess, slot, data);
+    if sess.peer_uni[slot].role == UniRole::Unknown {
+        sess.peer_uni[slot] = PeerUni::empty();
+        owed.end(session, handle, H3_STREAM_CREATION_ERROR, false, true);
+    }
+    error
+}
+
+/// Note a unidirectional stream the peer has opened. What it is, its first
+/// bytes say. One more than there are places for is stopped.
+pub(crate) fn uni_accepted(sess: &mut H3Session, owed: &mut Owed, handle: u32) {
+    if peer_uni_alloc(sess, handle).is_none() {
+        let code = H3_STREAM_CREATION_ERROR;
+        owed.end(sess.session_id, handle, code, false, true);
+    }
+}
+
 /// Classify a peer unidirectional stream from its leading varint, then
 /// feed the remainder to whatever that varint said it was.
 ///
@@ -837,7 +1059,7 @@ pub(crate) fn peer_uni_alloc(sess: &mut H3Session, handle: u32) -> Option<usize>
 /// may deliver it one byte at a time, and a partial varint decoded as if
 /// whole names the wrong stream type. Bytes after the prefix are NOT
 /// consumed by the classification — they belong to the stream.
-pub(crate) fn uni_ingest(sess: &mut H3Session, slot: usize, data: &[u8]) -> Option<u64> {
+fn uni_ingest(sess: &mut H3Session, slot: usize, data: &[u8]) -> Option<u64> {
     let mut rest = data;
     if sess.peer_uni[slot].role == UniRole::Pending {
         // Accumulate until a varint decodes.
@@ -894,62 +1116,70 @@ pub(crate) fn uni_ingest(sess: &mut H3Session, slot: usize, data: &[u8]) -> Opti
 
     match sess.peer_uni[slot].role {
         UniRole::Control => uni_control_ingest(sess, slot, rest),
-        UniRole::QpackEncoder => qpack_instruction_ingest(rest, true),
-        UniRole::QpackDecoder => qpack_instruction_ingest(rest, false),
-        // RFC 9114 §6.2: unknown stream types are ignored. The bytes are
-        // dropped here rather than buffered — there is nothing that will
-        // ever read them, and holding them would be a slow leak on a
-        // connection a peer greases aggressively.
-        UniRole::Unknown => None,
-        UniRole::Push | UniRole::Pending => None,
+        UniRole::QpackEncoder => encoder_instructions(rest),
+        UniRole::QpackDecoder => decoder_instructions(&mut sess.peer_uni[slot], rest),
+        UniRole::Unknown | UniRole::Push | UniRole::Pending => None,
     }
 }
 
-/// Accumulate control-stream bytes and process whole frames.
-fn uni_control_ingest(sess: &mut H3Session, slot: usize, data: &[u8]) -> Option<u64> {
-    {
-        let u = &mut sess.peer_uni[slot];
-        let space = H3_UNI_BUF - u.buf_len;
-        if data.len() > space {
-            // A control stream carrying more than this in one flight is
-            // not a control stream we can make sense of. Refusing beats
-            // silently dropping the tail, which would desynchronise the
-            // frame parse and surface later as an unexplained error.
-            return Some(H3_EXCESSIVE_LOAD);
-        }
-        u.buf[u.buf_len..u.buf_len + data.len()].copy_from_slice(data);
-        u.buf_len += data.len();
-    }
+/// Read the frames of a control stream, each once it is whole. One that means
+/// nothing here is skipped, however long it is (RFC 9114 §9).
+fn uni_control_ingest(sess: &mut H3Session, slot: usize, mut data: &[u8]) -> Option<u64> {
     loop {
-        let (ftype, payload_off, payload_len, consumed) = {
-            let u = &sess.peer_uni[slot];
-            if u.buf_len == 0 {
+        let settled = sess.peer_settings_seen;
+        let u = &mut sess.peer_uni[slot];
+        let n = data.len().min(H3_UNI_BUF - u.buf_len);
+        u.buf[u.buf_len..u.buf_len + n].copy_from_slice(&data[..n]);
+        u.buf_len += n;
+        data = &data[n..];
+
+        let skipped = u.skip.min(u.buf_len as u64) as usize;
+        u.skip -= skipped as u64;
+        u.drop_front(skipped);
+
+        let Some((ftype, length, head)) = parse_h3_frame_head(&u.buf[..u.buf_len]) else {
+            // A frame head is always shorter than the accumulator.
+            if data.is_empty() {
                 return None;
             }
-            match parse_h3_frame(&u.buf[..u.buf_len]) {
-                Some((f, n)) => {
-                    let off = n - f.payload.len();
-                    (f.frame_type, off, f.payload.len(), n)
-                }
-                // Partial frame — wait for the rest.
-                None => return None,
-            }
+            continue;
         };
+        if !is_control_frame(ftype) {
+            if !settled {
+                return Some(H3_MISSING_SETTINGS);
+            }
+            u.skip = length;
+            u.drop_front(head);
+            continue;
+        }
+        if length > (H3_UNI_BUF - head) as u64 {
+            return Some(H3_EXCESSIVE_LOAD);
+        }
+        let whole = head + length as usize;
+        if u.buf_len < whole {
+            if data.is_empty() {
+                return None;
+            }
+            continue;
+        }
         let mut payload = [0u8; H3_UNI_BUF];
-        payload[..payload_len]
-            .copy_from_slice(&sess.peer_uni[slot].buf[payload_off..payload_off + payload_len]);
-
-        if let Some(code) = control_frame(sess, ftype, &payload[..payload_len]) {
+        let payload = &mut payload[..whole - head];
+        payload.copy_from_slice(&u.buf[head..whole]);
+        u.drop_front(whole);
+        if let Some(code) = control_frame(sess, ftype, payload) {
             return Some(code);
         }
-
-        let u = &mut sess.peer_uni[slot];
-        let rest = u.buf_len - consumed;
-        if rest > 0 {
-            u.buf.copy_within(consumed..u.buf_len, 0);
-        }
-        u.buf_len = rest;
     }
+}
+
+/// Whether a frame of this type says something on a control stream, if only
+/// that the peer has broken a rule. Any other is unknown, and ignored.
+fn is_control_frame(ftype: u64) -> bool {
+    matches!(ftype, 0..=9 | H3_FRAME_MAX_PUSH_ID)
+        || matches!(
+            ftype,
+            H3_FRAME_PRIORITY_UPDATE_REQUEST | H3_FRAME_PRIORITY_UPDATE_PUSH
+        )
 }
 
 /// Apply one control-stream frame. Returns a connection error code when
@@ -969,7 +1199,7 @@ fn control_frame(sess: &mut H3Session, ftype: u64, payload: &[u8]) -> Option<u64
             }
             match parse_peer_settings(payload) {
                 Some(s) => {
-                    sess.peer_max_field_section = s.max_field_section_size;
+                    sess.peer_max_field_section = Some(s.max_field_section_size);
                     sess.peer_enable_connect = s.enable_connect_protocol;
                     sess.peer_settings_seen = true;
                     None
@@ -1017,15 +1247,10 @@ fn control_frame(sess: &mut H3Session, ftype: u64, payload: &[u8]) -> Option<u64
             }
             None
         }
-        H3_FRAME_DATA | H3_FRAME_HEADERS | H3_FRAME_PUSH_PROMISE => {
-            // §7.1: request frames are illegal on the control stream, and
-            // §7.2.5 makes a PUSH_PROMISE there the same error. It is not an
-            // unknown type to skip.
-            Some(H3_FRAME_UNEXPECTED)
-        }
-        // Unknown and greased frame types are ignored (§9). The parse
-        // already skipped the payload, so there is nothing to do.
-        _ => None,
+        // §7.1: request frames are illegal on the control stream, §7.2.5
+        // makes a PUSH_PROMISE there the same error, and §7.2.8 those types
+        // that HTTP/2 used and HTTP/3 does not.
+        _ => Some(H3_FRAME_UNEXPECTED),
     }
 }
 
@@ -1111,71 +1336,35 @@ pub fn parse_peer_settings(payload: &[u8]) -> Option<PeerSettings> {
     Some(out)
 }
 
-/// QPACK encoder/decoder instruction streams under a zero-capacity
-/// advertisement (RFC 9204 §4.3, §4.4).
+/// Read the peer's QPACK encoder stream (RFC 9204 §4.3).
 ///
-/// This endpoint advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`, so
-/// the only instructions a conforming peer may send are ones that do not
-/// touch a dynamic table. Anything else is the peer disregarding our
-/// SETTINGS, and the error is ours to raise: an endpoint that discarded
-/// these bytes would let a peer violate the setting indefinitely without
-/// the endpoint that set it ever finding out.
-fn qpack_instruction_ingest(data: &[u8], encoder: bool) -> Option<u64> {
-    let mut pos = 0;
-    while pos < data.len() {
-        let b = data[pos];
-        if encoder {
-            // §4.3.1 Set Dynamic Table Capacity: `001xxxxx`. The only
-            // legal value under a zero advertisement is 0.
-            if b & 0xE0 == 0x20 {
-                let (cap, n) = decode_prefix_int(&data[pos..], 5)?;
-                if cap != 0 {
-                    return Some(QPACK_ENCODER_STREAM_ERROR);
-                }
-                pos += n;
-                continue;
-            }
-            // Every other encoder instruction — Insert With Name
-            // Reference (`1xxxxxxx`), Insert With Literal Name
-            // (`01xxxxxx`), Duplicate (`000xxxxx`) — inserts into the
-            // dynamic table, which has no capacity.
-            return Some(QPACK_ENCODER_STREAM_ERROR);
-        }
-        // Decoder stream (§4.4). Section Acknowledgement (`1xxxxxxx`) and
-        // Stream Cancellation (`01xxxxxx`) refer to field sections that
-        // used the dynamic table; Insert Count Increment (`00xxxxxx`)
-        // acknowledges insertions. None can occur when we never inserted.
-        let _ = b;
-        return Some(QPACK_DECODER_STREAM_ERROR);
-    }
-    None
+/// This endpoint advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`, so the one
+/// instruction there can be is Set Dynamic Table Capacity to 0. All others
+/// insert into a table that has no room, or give it some: the peer disregards
+/// our SETTINGS, which nobody but this end would ever tell it.
+fn encoder_instructions(data: &[u8]) -> Option<u64> {
+    const NO_CAPACITY: u8 = 0x20;
+    let known = data.iter().all(|b| *b == NO_CAPACITY);
+    (!known).then_some(QPACK_ENCODER_STREAM_ERROR)
 }
 
-/// Decode a QPACK prefix-encoded integer with an `n`-bit prefix
-/// (RFC 7541 §5.1, reused by RFC 9204 §4.1.1).
-fn decode_prefix_int(buf: &[u8], prefix_bits: u32) -> Option<(u64, usize)> {
-    if buf.is_empty() {
-        return None;
-    }
-    let mask = ((1u32 << prefix_bits) - 1) as u8;
-    let mut value = (buf[0] & mask) as u64;
-    if value < mask as u64 {
-        return Some((value, 1));
-    }
-    let mut pos = 1;
-    let mut shift = 0u32;
-    loop {
-        if pos >= buf.len() || shift > 56 {
-            return None;
+/// Read the peer's QPACK decoder stream (RFC 9204 §4.4).
+///
+/// A Section Acknowledgment and an Insert Count Increment answer what this
+/// encoder never does. A Stream Cancellation does not: a peer with a table of
+/// its own sends one for every answer it stops reading (§2.2.2.2), whatever the
+/// answer used.
+fn decoder_instructions(u: &mut PeerUni, data: &[u8]) -> Option<u64> {
+    for b in data {
+        if u.mid_integer {
+            u.mid_integer = b & 0x80 != 0;
+        } else if b & 0xC0 == 0x40 {
+            u.mid_integer = b & 0x3F == 0x3F;
+        } else {
+            return Some(QPACK_DECODER_STREAM_ERROR);
         }
-        let b = buf[pos];
-        pos += 1;
-        value = value.checked_add(((b & 0x7F) as u64) << shift)?;
-        if b & 0x80 == 0 {
-            return Some((value, pos));
-        }
-        shift += 7;
     }
+    None
 }
 
 /// Decode a QUIC varint from the front of `buf`.
@@ -1214,10 +1403,9 @@ pub const H3_MAX_AUTHORITY: usize = super::super::route_key::MAX_ROUTE_HOST;
 #[cfg(not(target_arch = "aarch64"))]
 pub const H3_MAX_AUTHORITY: usize = 64;
 
-/// Largest WebSocket payload this module will carry over an h3 tunnel. Sized
-/// against the per-slot send buffer, not against RFC 6455 — a bigger frame is
-/// answered with CLOSE 1009 rather than buffered.
-pub const H3_WS_PAYLOAD_MAX: usize = 512;
+/// The longest WebSocket frame, header and all, that a tunnel takes; a longer
+/// one is answered with CLOSE 1009. As long as HTTP/1.1 takes.
+const H3_WS_FRAME_MAX: usize = super::RECV_BUF_SIZE;
 
 /// Rendered-template scratch for one response body. A template that does not
 /// fit is refused, not truncated — see [`H3Dispatch::TooLarge`].
@@ -1250,6 +1438,7 @@ pub const H3_SETTINGS_ERROR: u64 = 0x0109;
 pub const H3_MISSING_SETTINGS: u64 = 0x010A;
 pub const H3_REQUEST_REJECTED: u64 = 0x010B;
 pub const H3_REQUEST_CANCELLED: u64 = 0x010C;
+pub const H3_REQUEST_INCOMPLETE: u64 = 0x010D;
 pub const H3_MESSAGE_ERROR: u64 = 0x010E;
 pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
 pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
@@ -1272,6 +1461,8 @@ pub enum H3Error {
     /// `H3_FRAME_UNEXPECTED` — a frame type that is legal in h3 but not on
     /// a request stream (RFC 9114 §7.1).
     FrameUnexpected,
+    /// `H3_EXCESSIVE_LOAD` — more than this server holds.
+    TooMuch,
 }
 
 impl H3Error {
@@ -1281,6 +1472,7 @@ impl H3Error {
             H3Error::MessageError => H3_MESSAGE_ERROR,
             H3Error::QpackFailed => QPACK_DECOMPRESSION_FAILED,
             H3Error::FrameUnexpected => H3_FRAME_UNEXPECTED,
+            H3Error::TooMuch => H3_EXCESSIVE_LOAD,
         }
     }
 }
@@ -1344,41 +1536,20 @@ impl H3Request {
     pub fn authority_bytes(&self) -> &[u8] {
         &self.authority[..self.authority_len as usize]
     }
+
+    /// What of `body` goes with an answer to this request: none of it to a HEAD
+    /// (RFC 9114 §4.1).
+    fn body_of<'a>(&self, body: &'a [u8]) -> &'a [u8] {
+        if method::method_sends_response_body(self.method) {
+            body
+        } else {
+            &[]
+        }
+    }
 }
 
 fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
-}
-
-fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() || bytes.len() > 20 {
-        return None;
-    }
-    let mut v: u64 = 0;
-    for b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    Some(v)
-}
-
-/// Append `name: value\r\n` to the capture buffer, or mark the request
-/// over when it does not fit.
-fn capture_field(fields: &mut [u8], out: &mut H3Request, name: &[u8], value: &[u8]) {
-    let at = out.fields_len as usize;
-    let need = name.len() + 2 + value.len() + 2;
-    if out.fields_over || at + need > fields.len() || at + need > u16::MAX as usize {
-        out.fields_over = true;
-        return;
-    }
-    let f = &mut fields[at..at + need];
-    f[..name.len()].copy_from_slice(name);
-    f[name.len()..name.len() + 2].copy_from_slice(b": ");
-    f[name.len() + 2..need - 2].copy_from_slice(value);
-    f[need - 2..].copy_from_slice(b"\r\n");
-    out.fields_len = (at + need) as u16;
 }
 
 /// Decode a HEADERS frame payload — a QPACK field section — into `out`,
@@ -1390,13 +1561,17 @@ fn capture_field(fields: &mut [u8], out: &mut H3Request, name: &[u8], value: &[u
 /// default, and the RFC 9204 §4.1.2 table is the RFC 7541 one this module
 /// already pins to the Appendix C vectors.
 ///
-/// The message rules enforced here are RFC 9114 §4.3:
+/// The message rules enforced here are RFC 9114 §4.2, each field by itself
+/// ([`is_stream_field`]), and §4.3:
 ///
 /// * `:method`, `:scheme` and `:path` are mandatory for a non-CONNECT
 ///   request, and `:authority` for CONNECT;
 /// * a pseudo-header may not appear after a regular field;
 /// * a pseudo-header may not repeat;
 /// * an unknown pseudo-header is a malformed request.
+///
+/// A method this server does not know is no mistake of the client's: the request
+/// decodes, with [`method::NONE`], and is answered 501.
 ///
 /// Returns the number of field lines decoded.
 pub fn decode_request_headers(
@@ -1405,6 +1580,8 @@ pub fn decode_request_headers(
     capture: &mut [u8],
 ) -> Result<usize, H3Error> {
     *out = H3Request::empty();
+    let mut lines = FieldLines::default();
+    let mut left_out = false;
 
     let mut off = qpack::qpack_decode_block_prefix(block).ok_or(H3Error::QpackFailed)?;
 
@@ -1415,10 +1592,19 @@ pub fn decode_request_headers(
     let mut seen_method = false;
     let mut seen_path = false;
     let mut seen_authority = false;
+    let mut seen_protocol = false;
+    let mut seen_host = false;
 
     while off < block.len() {
-        let ranges = qpack::qpack_decode_field_into(&block[off..], &mut scratch)
-            .ok_or(H3Error::QpackFailed)?;
+        let Some(ranges) = qpack::qpack_decode_field_into(&block[off..], &mut scratch) else {
+            // One too long to decode is not there: no less than one that does
+            // not fit, this makes the request another one than was sent.
+            off += qpack::qpack_long_field(&block[off..], H3_FIELD_SCRATCH)
+                .ok_or(H3Error::QpackFailed)?;
+            left_out = true;
+            fields += 1;
+            continue;
+        };
         if ranges.consumed == 0 {
             // A zero-width field line would loop forever. The decoder should
             // never return one; refusing here means a future change to it
@@ -1427,6 +1613,9 @@ pub fn decode_request_headers(
         }
         let name = &scratch[ranges.name.0..ranges.name.1];
         let value = &scratch[ranges.value.0..ranges.value.1];
+        if !is_stream_field(name, value) {
+            return Err(H3Error::MessageError);
+        }
 
         if name.first() == Some(&b':') {
             if seen_regular {
@@ -1439,19 +1628,11 @@ pub fn decode_request_headers(
                         return Err(H3Error::MessageError);
                     }
                     seen_method = true;
-                    out.method = super::super::wire::method::method_from_token(value);
-                    out.method_kind = if value == b"GET" || value == b"HEAD" {
-                        H3_METHOD_GET
-                    } else if value == b"CONNECT" {
-                        H3_METHOD_CONNECT
-                    } else if value == b"POST"
-                        || value == b"PUT"
-                        || value == b"PATCH"
-                        || value == b"DELETE"
-                    {
-                        H3_METHOD_BODY
-                    } else {
-                        return Err(H3Error::MessageError);
+                    out.method = method::method_from_token(value);
+                    out.method_kind = match out.method {
+                        method::GET | method::HEAD => H3_METHOD_GET,
+                        method::CONNECT => H3_METHOD_CONNECT,
+                        _ => H3_METHOD_BODY,
                     };
                 }
                 b":path" => {
@@ -1477,7 +1658,7 @@ pub fn decode_request_headers(
                     out.authority[..value.len()].copy_from_slice(value);
                     out.authority_len = value.len() as u8;
                     // The application reads the authority as h1's `host`.
-                    capture_field(capture, out, b"host", value);
+                    out.fields_over |= !append_field(capture, &mut lines, b"host", value);
                 }
                 b":scheme" => {
                     if seen_scheme {
@@ -1486,6 +1667,10 @@ pub fn decode_request_headers(
                     seen_scheme = true;
                 }
                 b":protocol" => {
+                    if seen_protocol {
+                        return Err(H3Error::MessageError);
+                    }
+                    seen_protocol = true;
                     out.protocol_ws = value == b"websocket";
                     out.protocol_webtransport = value == b"webtransport";
                 }
@@ -1494,30 +1679,44 @@ pub fn decode_request_headers(
         } else {
             seen_regular = true;
             if eq_ascii_ci(name, b"content-length") {
-                out.content_length = Some(parse_u64(value).ok_or(H3Error::MessageError)?);
+                let n = super::super::wire::h1::content_length(value);
+                if n.is_none() || (out.content_length.is_some() && out.content_length != n) {
+                    return Err(H3Error::MessageError);
+                }
+                out.content_length = n;
             }
-            // RFC 9114 §4.2: a field name must be lowercase on the wire.
-            if name.iter().any(|c| c.is_ascii_uppercase()) {
-                return Err(H3Error::MessageError);
-            }
-            // A `host` beside the authority is the same fact twice — and
-            // twice is fine only while they agree. A pair that disagrees
-            // names two origins; forwarding one of them routes the request
-            // somewhere the client did not ask for. h3 is always https.
-            if seen_authority && name == b"host" {
+            // A `host` beside the authority, or beside another, is the same
+            // fact twice, and twice is fine only while they agree. A pair that
+            // disagrees names two origins; forwarding one of them routes the
+            // request somewhere the client did not ask for. h3 is always https.
+            if name == b"host" && (seen_authority || seen_host) {
                 if !super::super::route_key::authority_agrees(out.authority_bytes(), value, 443) {
                     out.host_refused = true;
                     return Err(H3Error::MessageError);
                 }
             } else {
-                capture_field(capture, out, name, value);
+                if name == b"host" {
+                    seen_host = true;
+                    if value.len() > H3_MAX_AUTHORITY {
+                        out.host_refused = true;
+                        return Err(H3Error::MessageError);
+                    }
+                    out.authority[..value.len()].copy_from_slice(value);
+                    out.authority_len = value.len() as u8;
+                }
+                out.fields_over |= !append_field(capture, &mut lines, name, value);
             }
         }
 
         fields += 1;
         off += ranges.consumed;
     }
+    out.fields_len = lines.len as u16;
+    out.fields_over |= left_out;
 
+    if left_out && !seen_path {
+        return Err(H3Error::TooMuch);
+    }
     if out.method_kind == H3_METHOD_CONNECT {
         // Extended CONNECT (RFC 9220) keeps :scheme and :path; classic
         // CONNECT carries only :authority.
@@ -1712,7 +1911,12 @@ pub enum H3Dispatch {
 /// Field literals go through stack buffers for the same PIC reason the 404 path
 /// documents below — a const array of fat pointers needs relocation the loader
 /// does not apply, and dereferencing it on device segfaults.
-unsafe fn not_implemented(peer_limit: u32, handler: u8, out: &mut [u8]) -> H3Dispatch {
+unsafe fn not_implemented(
+    req: &H3Request,
+    peer_limit: u32,
+    handler: u8,
+    out: &mut [u8],
+) -> H3Dispatch {
     let mut status = [0u8; 3];
     status.copy_from_slice(b"501");
     let mut name = [0u8; 12];
@@ -1725,7 +1929,7 @@ unsafe fn not_implemented(peer_limit: u32, handler: u8, out: &mut [u8]) -> H3Dis
     if !fits_peer_field_limit(peer_limit, &status, &fields) {
         return H3Dispatch::PeerFieldLimit;
     }
-    let n = build_response(&status, &fields, &body, out);
+    let n = build_response(&status, &fields, req.body_of(&body), out);
     if n == 0 {
         H3Dispatch::TooLarge
     } else {
@@ -1795,7 +1999,7 @@ pub(crate) unsafe fn dispatch_request_bounded(
         if !fits_peer_field_limit(peer_limit, &status, &fields) {
             return H3Dispatch::PeerFieldLimit;
         }
-        let n = build_response(&status, &fields, &body, out);
+        let n = build_response(&status, &fields, req.body_of(&body), out);
         return if n == 0 {
             H3Dispatch::TooLarge
         } else {
@@ -1823,7 +2027,7 @@ pub(crate) unsafe fn dispatch_request_bounded(
             && handler != super::routes::HANDLER_APP
             && !fan_out_ws
         {
-            return not_implemented(peer_limit, handler, out);
+            return not_implemented(req, peer_limit, handler, out);
         }
         let mut status = [0u8; 3];
         status.copy_from_slice(b"200");
@@ -1836,6 +2040,11 @@ pub(crate) unsafe fn dispatch_request_bounded(
         } else {
             H3Dispatch::WebSocketAccepted(n)
         };
+    }
+
+    // A page that is kept in the module's source, which nothing reads here.
+    if route.source_index >= 0 && s.server.file_chan >= 0 {
+        return not_implemented(req, peer_limit, handler, out);
     }
 
     // Rendered-template scratch. One `ptime`-style single shot: the whole body
@@ -1871,16 +2080,7 @@ pub(crate) unsafe fn dispatch_request_bounded(
         }
         &tmpl[..n]
     } else {
-        return not_implemented(peer_limit, handler, out);
-    };
-
-    let ctype_len = route.content_type_len as usize;
-    let mut ctype_default = [0u8; 10];
-    ctype_default.copy_from_slice(b"text/plain");
-    let ctype: &[u8] = if ctype_len == 0 {
-        &ctype_default[..]
-    } else {
-        &route.content_type[..ctype_len]
+        return not_implemented(req, peer_limit, handler, out);
     };
 
     // Same PIC constraint as the 404 above: keep every pointer in the field
@@ -1889,11 +2089,12 @@ pub(crate) unsafe fn dispatch_request_bounded(
     status.copy_from_slice(b"200");
     let mut name = [0u8; 12];
     name.copy_from_slice(b"content-type");
+    let ctype = super::routes::page_type(&route.content_type, route.content_type_len);
     let fields = [(&name[..], ctype)];
     if !fits_peer_field_limit(peer_limit, &status, &fields) {
         return H3Dispatch::PeerFieldLimit;
     }
-    let n = build_response(&status, &fields, body, out);
+    let n = build_response(&status, &fields, req.body_of(body), out);
     if n == 0 {
         H3Dispatch::TooLarge
     } else {
@@ -1905,27 +2106,24 @@ pub(crate) unsafe fn dispatch_request_bounded(
 // Request-stream ingest
 // ----------------------------------------------------------------------
 
-/// Identify whether `frame` is a request-stream-legal frame type
-/// (RFC 9114 §7 — only DATA, HEADERS, and reserved-grease types are
-/// allowed on request streams).
+/// Whether a frame of this type may come on a request stream. Those of the
+/// control stream may not, a push promise among them since none was allowed, nor
+/// those HTTP/2 used (RFC 9114 §7.1, §7.2.8). One that is unknown may, and means
+/// nothing.
 pub fn is_request_stream_frame(frame_type: u64) -> bool {
-    matches!(frame_type, H3_FRAME_DATA | H3_FRAME_HEADERS) ||
-        // Reserved frame types per RFC 9114 §7.2.8 (formula: 0x1f * N + 0x21)
-        ((frame_type >= 0x21) && (frame_type - 0x21).is_multiple_of(0x1f))
-}
-
-/// The unidirectional-stream type constants and the `H3State` slot table are
-/// consumed by the live QUIC pump. Keep this anchor so an unused-item warning
-/// cannot hide a real regression in the transport binding.
-#[allow(
-    dead_code,
-    reason = "consumed by the pump loop, which awaits the QUIC transport binding"
-)]
-fn _pending_transport_anchor() {
-    let _ = H3_UNI_STREAM_CONTROL;
-    let _ = H3_UNI_STREAM_QPACK_ENCODER;
-    let _ = H3_UNI_STREAM_QPACK_DECODER;
-    let _: H3Frame<'_>;
+    // HTTP/2's PRIORITY, PING, WINDOW_UPDATE and CONTINUATION.
+    let http2 = matches!(frame_type, 0x02 | 0x06 | 0x08 | 0x09);
+    !http2
+        && !matches!(
+            frame_type,
+            H3_FRAME_CANCEL_PUSH
+                | H3_FRAME_SETTINGS
+                | H3_FRAME_PUSH_PROMISE
+                | H3_FRAME_GOAWAY
+                | H3_FRAME_MAX_PUSH_ID
+                | H3_FRAME_PRIORITY_UPDATE_REQUEST
+                | H3_FRAME_PRIORITY_UPDATE_PUSH
+        )
 }
 
 // ----------------------------------------------------------------------
@@ -1950,7 +2148,7 @@ pub unsafe fn test_decode_and_dispatch(
     out: &mut [u8],
 ) -> Result<H3Dispatch, H3Error> {
     // `u32::MAX` = no peer limit, which is the standing default until a
-    // transport delivers `MSG_MUX_PEER_SETTINGS`. The limit's own behaviour is
+    // client's control stream has brought its SETTINGS. The limit's own behaviour is
     // driven through the pump, where it actually arrives.
     test_decode_and_dispatch_limited(state, block, out, u32::MAX)
 }
@@ -1974,6 +2172,7 @@ pub unsafe fn test_decode_and_dispatch_limited(
     Ok(dispatch_request(s, &req, out, peer_limit))
 }
 
+/// Announce the stream if it has no slot, and feed it.
 #[cfg(feature = "host-test")]
 pub unsafe fn test_pump_stream_in(
     state: *mut u8,
@@ -1984,7 +2183,12 @@ pub unsafe fn test_pump_stream_in(
 ) -> H3StreamOutcome {
     let s = &mut *(state as *mut super::super::HttpState);
     let st = h3_state(s).expect("h3 state: boot the instance with `h3 = 1`");
-    pump_stream_in(st, &*s, session_id, stream_id, data, fin)
+    let idx = st
+        .slot_of(session_id, stream_id)
+        .or_else(|| st.open_slot(session_id, stream_id));
+    idx.map_or(H3StreamOutcome::SlotsExhausted, |i| {
+        pump_stream_in(st, &*s, i, data, fin)
+    })
 }
 
 #[cfg(feature = "host-test")]
@@ -2007,12 +2211,7 @@ pub unsafe fn test_pump_next_out(state: *mut u8, out: &mut [u8]) -> Option<usize
 //
 // WHY THIS LIVES IN WAVE. `docs/specification.md` puts QUIC transport, streams
 // and packet protection in Fluxor, and HTTP/3 request/response semantics and
-// QPACK in Wave. Fluxor's `quic` module currently carries its own h3 dispatcher
-// as well — and its own comment records the cost: it "processes only the legacy
-// stream id 0 for request-bearing traffic", because its `extra_streams` table
-// is 6 slots of 256 bytes, "too small for full HEADERS+DATA flights". A single
-// in-flight request is not HTTP/3; multiplexing is the protocol's reason to
-// exist. This pump is per-stream from the start.
+// QPACK in Wave.
 
 /// Fluxor's `mux` contract — the multiplexed session surface, consumed
 /// verbatim rather than restated. `../fluxor/crates/fluxor-abi/src/contracts/net/mux.rs` names QUIC as its
@@ -2075,37 +2274,27 @@ pub enum H3StreamOutcome {
     Ignored,
 }
 
-/// Each request stream's own work this step: a body past its ceiling
-/// answered, an exchange with the application moved on in both directions,
-/// an abort the application is owed delivered, and a stream with nothing
-/// left to do released.
-unsafe fn pump_streams(s: &mut super::super::HttpState) {
+/// Each stream's own work this step: a tunnel's frames, a body past its ceiling
+/// answered, an exchange with the application moved on in both directions, and
+/// one that has waited too long for its peer ended. `unheard`: what a peer has
+/// sent may still be on the lane.
+unsafe fn pump_streams(s: &mut super::super::HttpState, unheard: bool) {
     let Some(st) = h3_state(s) else {
         return;
     };
     for idx in 0..MAX_H3_STREAMS {
-        if !st.slots[idx].allocated {
+        let sl = &mut st.slots[idx];
+        if !sl.allocated {
             continue;
         }
-        #[cfg(feature = "app")]
-        {
-            let sl = &mut st.slots[idx];
-            if sl.state == H3StreamState::Reset
-                && sl.abort_due == 0
-                && sl.app.open()
-                && !sl.app.finished()
-            {
-                sl.abort_due = super::super::exchange::abort::MALFORMED;
-                sl.app = super::app::Exchange::idle();
-            }
-            if sl.abort_due != 0 {
-                let id = h3_id(sl);
-                let reason = sl.abort_due;
-                sl.abort_due = 0;
-                super::app::abort(s, id, reason);
+        if sl.ws_active {
+            if sl.ws_close != 0 {
+                send_close(sl);
+            } else if !sl.ws_fan_out {
+                read_tunnel(sl, None);
             }
         }
-        if st.slots[idx].too_large {
+        if sl.too_large {
             refuse_too_large(s, st, idx);
         }
         #[cfg(feature = "app")]
@@ -2114,33 +2303,113 @@ unsafe fn pump_streams(s: &mut super::super::HttpState) {
             H3StreamState::AppOpen => drive_exchange(s, st, idx),
             _ => {}
         }
-        let sl = &st.slots[idx];
-        if sl.state == H3StreamState::Discarding
-            && sl.closed_out
-            && sl.peer_fin
-            && sl.ack_owed == 0
-            && sl.abort_due == 0
-            && sl.pending_out() == 0
+        clock_stream(s, st, idx, unheard);
+        #[cfg(feature = "app")]
         {
-            st.slots[idx].release();
+            let sl = &mut st.slots[idx];
+            if sl.abort_due != 0 {
+                let id = h3_id(sl);
+                let reason = core::mem::take(&mut sl.abort_due);
+                super::app::abort(s, id, reason);
+            }
         }
+        st.slots[idx].settle();
     }
 }
 
-/// The exchange id of a stream.
+/// What the stream in slot `idx` waits for its PEER to do, if it does, and so
+/// what limit it is held to. The others wait on this server, the application or
+/// the transport, and a session's silence means nothing.
+fn waits_on_peer(st: &H3State, idx: usize) -> super::DeadlineKind {
+    use super::DeadlineKind::{Header, None, Stall};
+    let sl = &st.slots[idx];
+    // Room for what it is sent.
+    if sl.pending_out() != 0 && st.sendable(sl) == 0 {
+        return Stall;
+    }
+    match sl.state {
+        // The rest of its head, or the SETTINGS an answer has to go by.
+        H3StreamState::HeadersRecv => Header,
+        // The body that is to go with the head. Or it is the application that
+        // does not take the request, and has no deadline of its own for that.
+        H3StreamState::AppPending => Stall,
+        // The body the application has granted credit for.
+        #[cfg(feature = "app")]
+        H3StreamState::AppOpen
+            if sl.app.req_credit > 0
+                && sl.rx_len == 0
+                && !sl.app.is(super::app::ex::REQ_DONE)
+                && !sl.app.is(super::app::ex::RESP_DONE)
+                && !sl.opens_session() =>
+        {
+            Stall
+        }
+        _ => None,
+    }
+}
+
+/// Keep stream `idx`'s clock, and end the stream when it has run out. There are
+/// few slots, and all sessions share them.
+unsafe fn clock_stream(
+    s: &mut super::super::HttpState,
+    st: &mut H3State,
+    idx: usize,
+    unheard: bool,
+) {
+    let kind = waits_on_peer(st, idx);
+    let limit = match kind {
+        super::DeadlineKind::Header => s.server.header_timeout_ms,
+        super::DeadlineKind::Stall => s.server.stall_ms,
+        _ => 0,
+    };
+    let now = s.server.now_ms;
+    let sl = &mut st.slots[idx];
+    if limit == 0 {
+        sl.waits_ms = None;
+        return;
+    }
+    if unheard {
+        sl.waits_ms = Some(now);
+    }
+    let since = *sl.waits_ms.get_or_insert(now);
+    if now.saturating_sub(since) < u64::from(limit) {
+        super::super::wake_after(s, since, u64::from(limit));
+        return;
+    }
+    super::count_deadline(s, kind);
+    sl.waits_ms = None;
+    let why = super::super::exchange::abort::STALLED;
+    let gated = session_slot(st, st.slots[idx].session_id)
+        .is_some_and(|si| st.sessions[si].responses_gated());
+    let sl = &mut st.slots[idx];
+    if gated || sl.headers_sent {
+        sl.fail(H3_REQUEST_CANCELLED, why);
+        return;
+    }
+    sl.end_exchange(why);
+    if sl.peer_fin {
+        answer_whole(sl, b"503", b"Service Unavailable\n");
+    } else {
+        answer_whole(sl, b"408", b"Request Timeout\n");
+    }
+}
+
+/// The exchange id of a stream: of the exchange it has open, or of the last
+/// one it had, whose abort may still be due.
 #[cfg(feature = "app")]
 fn h3_id(sl: &H3StreamSlot) -> super::app::AppId {
     super::app::AppId {
         origin: super::app::app_origin::QUIC,
         conn: sl.session_id,
-        stream: sl.stream_id,
+        stream: sl.exchange,
     }
 }
 
-/// Queue a whole short response on stream `idx`, then read and drop what is
-/// left of its request. Only while nothing of a response has been queued.
-fn answer_whole(st: &mut H3State, idx: usize, status: &[u8], body: &[u8]) {
-    let sl = &mut st.slots[idx];
+/// Queue a whole short response on a stream, then read and drop what is left of
+/// its request. Only while nothing of a response has been queued, and for an
+/// exchange that is over ([`H3StreamSlot::end_exchange`]) or never began.
+fn answer_whole(sl: &mut H3StreamSlot, status: &[u8], body: &[u8]) {
+    sl.end_exchange(0);
     // The field pair is built at run time: a constant array of slices is a
     // table of pointers the flat module image cannot relocate.
     let mut name = [0u8; 12];
@@ -2148,44 +2417,30 @@ fn answer_whole(st: &mut H3State, idx: usize, status: &[u8], body: &[u8]) {
     let mut value = [0u8; 10];
     value.copy_from_slice(b"text/plain");
     let fields = [(&name[..], &value[..])];
-    let n = build_response(status, &fields, body, &mut sl.send_buf);
+    let n = build_response(status, &fields, sl.request.body_of(body), &mut sl.send_buf);
     if n == 0 {
-        sl.state = H3StreamState::Reset;
-        sl.reset_code = H3_INTERNAL_ERROR;
+        sl.fail(H3_INTERNAL_ERROR, 0);
         return;
     }
+    sl.drop_input();
     sl.send_len = n;
     sl.send_off = 0;
     sl.headers_sent = true;
     sl.state = H3StreamState::HeadersSent;
-    sl.ack_owed = sl.ack_owed.saturating_add(sl.rx_len as u32);
-    sl.rx_len = 0;
-    #[cfg(feature = "app")]
-    {
-        sl.app = super::app::Exchange::idle();
-        sl.app_queue.clear();
-    }
 }
 
 /// A body passed its route's ceiling: 413 while nothing of a response has
 /// gone out, a reset after.
 unsafe fn refuse_too_large(s: &mut super::super::HttpState, st: &mut H3State, idx: usize) {
-    st.slots[idx].too_large = false;
     s.server.bodies_refused = s.server.bodies_refused.wrapping_add(1);
-    #[cfg(feature = "app")]
-    {
-        let sl = &mut st.slots[idx];
-        if sl.app.open() && !sl.app.finished() {
-            let id = h3_id(sl);
-            super::app::abort(s, id, super::super::exchange::abort::TOO_LARGE);
-        }
-    }
+    let why = super::super::exchange::abort::TOO_LARGE;
     let sl = &mut st.slots[idx];
-    if !sl.headers_sent && sl.pending_out() == 0 {
-        answer_whole(st, idx, b"413", b"Content Too Large\n");
+    sl.too_large = false;
+    if sl.headers_sent {
+        sl.fail(H3_REQUEST_CANCELLED, why);
     } else {
-        sl.state = H3StreamState::Reset;
-        sl.reset_code = H3_REQUEST_CANCELLED;
+        sl.end_exchange(why);
+        answer_whole(sl, b"413", b"Content Too Large\n");
     }
 }
 
@@ -2201,7 +2456,11 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
     let sl = &st.slots[idx];
     let req = sl.request;
     if req.fields_over {
-        answer_whole(st, idx, b"431", b"Request Header Fields Too Large\n");
+        answer_whole(
+            &mut st.slots[idx],
+            b"431",
+            b"Request Header Fields Too Large\n",
+        );
         return;
     }
     let fields: &[u8] = if sl.fields.is_null() {
@@ -2229,17 +2488,19 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
     } else {
         0
     };
-    let opens = if req.method_kind != H3_METHOD_CONNECT {
-        0
-    } else if req.protocol_ws {
-        super::super::wire::method::WS_CONNECT
-    } else if req.protocol_webtransport {
-        super::super::wire::method::WT_CONNECT
-    } else {
-        0
+    let opens = match sl.opens_session() {
+        false => 0,
+        true if req.protocol_ws => method::WS_CONNECT,
+        true => method::WT_CONNECT,
+    };
+    let exchange = s.server.app_gen_next;
+    let id = super::app::AppId {
+        origin: super::app::app_origin::QUIC,
+        conn: sl.session_id,
+        stream: exchange,
     };
     let head = super::app::AppRequest {
-        id: h3_id(sl).exchange_id(),
+        id: id.exchange_id(),
         flags,
         method: req.method,
         opens,
@@ -2252,6 +2513,7 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
     };
     match super::app::emit_head(s, &head) {
         Emit::Sent => {
+            s.server.app_gen_next = exchange.wrapping_add(1);
             let now = s.server.now_ms;
             let sl = &mut st.slots[idx];
             if plan == BodyPlan::Inline {
@@ -2260,20 +2522,29 @@ unsafe fn open_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: 
                 sl.ack_owed = sl.ack_owed.saturating_add(sl.rx_len as u32);
                 sl.rx_len = 0;
             }
-            sl.app = super::app::opened(sl.stream_id, now, plan == BodyPlan::Stream, false);
+            sl.exchange = exchange;
+            sl.app = super::app::opened(exchange, now, plan == BodyPlan::Stream, false);
             sl.state = H3StreamState::AppOpen;
         }
         Emit::Full | Emit::Waiting => {}
         Emit::Unwired => {
-            answer_whole(st, idx, b"503", b"No application wired to request_out\n");
+            answer_whole(
+                &mut st.slots[idx],
+                b"503",
+                b"No application wired to request_out\n",
+            );
         }
         Emit::TooLarge => {
-            answer_whole(st, idx, b"431", b"Request Header Fields Too Large\n");
+            answer_whole(
+                &mut st.slots[idx],
+                b"431",
+                b"Request Header Fields Too Large\n",
+            );
         }
         // h3 holds a request body itself and bounds it as DATA arrives; these
         // come from the h1 body reader alone.
         Emit::BodyTooLarge | Emit::BodyBad => {
-            answer_whole(st, idx, b"400", b"Bad Request\n");
+            answer_whole(&mut st.slots[idx], b"400", b"Bad Request\n");
         }
     }
 }
@@ -2293,7 +2564,7 @@ pub(crate) unsafe fn fail_app_streams(s: &mut super::super::HttpState) {
             && sl.app.open()
             && !sl.app.is(super::app::ex::RESP_DONE)
         {
-            fail_exchange(st, idx, b"502", b"Bad Gateway\n");
+            fail_exchange(&mut st.slots[idx], b"502", b"Bad Gateway\n");
         }
     }
 }
@@ -2302,13 +2573,14 @@ pub(crate) unsafe fn fail_app_streams(s: &mut super::super::HttpState) {
 /// its response into the stream's send buffer, and its progress deadline.
 #[cfg(feature = "app")]
 unsafe fn drive_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx: usize) {
-    use super::super::exchange::{abort as abort_reason, HDR, RECORD_MAX};
+    use super::super::exchange::{abort, HDR, RECORD_MAX};
     let id = h3_id(&st.slots[idx]);
     // Request body, as far as credit goes. Acknowledged to the transport as
-    // it leaves, which is what reopens the peer's window.
+    // it leaves, which is what reopens the peer's window. An application that
+    // has answered wants none of it.
     loop {
         let sl = &st.slots[idx];
-        if sl.app.is(super::app::ex::REQ_DONE) {
+        if sl.app.is(super::app::ex::REQ_DONE) || sl.app.is(super::app::ex::RESP_DONE) {
             break;
         }
         let body_ended = sl.peer_fin && sl.data_rem == 0;
@@ -2338,40 +2610,39 @@ unsafe fn drive_exchange(s: &mut super::super::HttpState, st: &mut H3State, idx:
             sl.app.state |= super::app::ex::REQ_DONE;
         }
     }
+    // The credit it is owed for what has gone to the peer, when there was no
+    // room for that at the time.
+    let mut x = st.slots[idx].app;
+    super::app::grant(s, &id, &mut x, st.slots[idx].app_queue.is_empty());
+    st.slots[idx].app = x;
     // The application's answer, when the send buffer is free.
-    if st.slots[idx].pending_out() == 0
-        && !st.slots[idx].close_pending
-        && !st.slots[idx].app_queue.is_empty()
-    {
+    if st.slots[idx].pending_out() == 0 && !st.slots[idx].app_queue.is_empty() {
         compose_response(s, st, idx);
         if st.slots[idx].state != H3StreamState::AppOpen {
             return;
         }
     }
     // The application holds the turn and has let it lapse.
-    let sl = &st.slots[idx];
+    let sl = &mut st.slots[idx];
     if sl.app.deadline_ms != 0 {
         super::super::wake_by(s, sl.app.deadline_ms);
     }
     if sl.app.deadline_ms != 0 && s.server.now_ms >= sl.app.deadline_ms {
         s.server.app_timeouts = s.server.app_timeouts.wrapping_add(1);
-        super::app::abort(s, id, abort_reason::STALLED);
-        fail_exchange(st, idx, b"504", b"Gateway Timeout\n");
+        sl.end_exchange(abort::STALLED);
+        fail_exchange(sl, b"504", b"Gateway Timeout\n");
     }
 }
 
-/// End an exchange the application cannot finish: a whole short answer
-/// while nothing of its response has been queued, a reset after.
+/// Answer for an exchange that is over before its response is: a whole short
+/// answer while nothing of the response has been queued, a reset after.
 #[cfg(feature = "app")]
-fn fail_exchange(st: &mut H3State, idx: usize, status: &[u8], body: &[u8]) {
-    let sl = &mut st.slots[idx];
-    if !sl.headers_sent && sl.pending_out() == 0 {
-        answer_whole(st, idx, status, body);
-    } else {
+fn fail_exchange(sl: &mut H3StreamSlot, status: &[u8], body: &[u8]) {
+    if sl.headers_sent {
         sl.app = super::app::Exchange::idle();
-        sl.app_queue.clear();
-        sl.state = H3StreamState::Reset;
-        sl.reset_code = H3_INTERNAL_ERROR;
+        sl.fail(H3_INTERNAL_ERROR, 0);
+    } else {
+        answer_whole(sl, status, body);
     }
 }
 
@@ -2379,7 +2650,7 @@ fn fail_exchange(st: &mut H3State, idx: usize, status: &[u8], body: &[u8]) {
 /// HEADERS when next, then DATA as far as it fits.
 #[cfg(feature = "app")]
 unsafe fn compose_response(s: &mut super::super::HttpState, st: &mut H3State, idx: usize) {
-    use super::super::exchange::{abort as abort_reason, outcome, Record};
+    use super::super::exchange::{abort, Record};
     let id = h3_id(&st.slots[idx]);
     let peer_limit = app_peer_limit(st, st.slots[idx].session_id);
     let sl: *mut H3StreamSlot = &mut st.slots[idx];
@@ -2392,25 +2663,6 @@ unsafe fn compose_response(s: &mut super::super::HttpState, st: &mut H3State, id
                 break;
             };
             let status = super::super::exchange_http::status_of(&h);
-            let session =
-                (*sl).request.method_kind == H3_METHOD_CONNECT && h.outcome == outcome::OK;
-            // An accepted WebSocket is this module's tunnel from here on; the
-            // application's part in it is done.
-            if session && (*sl).request.protocol_ws {
-                let n = build_response(b"200", &[], &[], &mut (*sl).send_buf);
-                (*sl).send_len = n;
-                (*sl).send_off = 0;
-                (*sl).headers_sent = true;
-                (*sl).ws_active = true;
-                (*sl).ws_buf_len = 0;
-                (*sl).app = super::app::Exchange::idle();
-                (*sl).app_queue.clear();
-                (*sl).state = H3StreamState::HeadersSent;
-                return;
-            }
-            if session && (*sl).request.protocol_webtransport {
-                (*sl).webtransport_active = true;
-            }
             let carries = super::app::status_allows_body(status, (*sl).request.method);
             (*sl).resp_carries = carries;
             match encode_app_headers(&h, peer_limit, &mut (*sl).send_buf) {
@@ -2422,8 +2674,8 @@ unsafe fn compose_response(s: &mut super::super::HttpState, st: &mut H3State, id
                     } else {
                         s.server.app_violations = s.server.app_violations.wrapping_add(1);
                     }
-                    super::app::abort(s, id, abort_reason::UNDELIVERABLE);
-                    fail_exchange(st, idx, b"502", b"Bad Gateway\n");
+                    (*sl).end_exchange(abort::UNDELIVERABLE);
+                    fail_exchange(&mut *sl, b"502", b"Bad Gateway\n");
                     return;
                 }
             }
@@ -2458,18 +2710,14 @@ unsafe fn compose_response(s: &mut super::super::HttpState, st: &mut H3State, id
         super::app::note_delivered(s, &id, &mut x, n, empty);
         (*sl).app = x;
         if whole && ends {
-            // The response is complete: the stream closes once its buffer
-            // drains, and a request still arriving is not wanted.
+            // The response is complete, and the exchange over for the
+            // application: nothing more is sent for it, an abort included. The
+            // stream closes once its buffer drains, and a request still arriving
+            // is not wanted.
+            (*sl).drop_input();
+            (*sl).app = super::app::Exchange::idle();
+            (*sl).state = H3StreamState::Discarding;
             (*sl).close_pending = true;
-            if !(*sl).app.is(super::app::ex::REQ_DONE) {
-                // The exchange is over for the application: nothing more is
-                // sent for it, an abort included.
-                (*sl).ack_owed = (*sl).ack_owed.saturating_add((*sl).rx_len as u32);
-                (*sl).rx_len = 0;
-                (*sl).app = super::app::Exchange::idle();
-                (*sl).state = H3StreamState::Discarding;
-                (*sl).stop_owed = !(*sl).peer_fin;
-            }
             break;
         }
         if !whole || used + 9 >= H3_SEND_BUF {
@@ -2485,13 +2733,16 @@ unsafe fn compose_response(s: &mut super::super::HttpState, st: &mut H3State, id
 /// without the connection-specific ones HTTP/3 forbids (RFC 9114 §4.2) and the
 /// binding's own `:` fields.
 /// `Err(true)` when the peer's field-section limit refuses it, `Err(false)`
-/// when it does not fit.
+/// when it does not fit, or a field cannot go out.
 #[cfg(feature = "app")]
 fn encode_app_headers(
     h: &super::super::exchange::ResponseHead<'_>,
     peer_limit: u32,
     out: &mut [u8],
 ) -> Result<usize, bool> {
+    if !super::app::fields_sendable(h.meta) {
+        return Err(false);
+    }
     let code = super::super::exchange_http::status_of(h).min(999);
     let status = [
         b'0' + (code / 100) as u8,
@@ -2573,6 +2824,20 @@ pub(crate) unsafe fn app_record(
             s.server.app_violations = s.server.app_violations.wrapping_add(1);
             return;
         }
+        // For the session as it is known by its datagrams, or by an exchange it
+        // has open. A session that is over may have left its number to another.
+        let known = session_slot(st, id.conn)
+            .is_some_and(|si| st.sessions[si].datagrams == Some(id.stream))
+            || st.slots.iter().any(|sl| {
+                sl.allocated
+                    && sl.session_id == id.conn
+                    && sl.app.open()
+                    && sl.exchange == id.stream
+            });
+        if !known {
+            s.server.app_records_stale = s.server.app_records_stale.wrapping_add(1);
+            return;
+        }
         let slot = st
             .datagrams
             .iter()
@@ -2591,7 +2856,7 @@ pub(crate) unsafe fn app_record(
     let Some(idx) = st.slots.iter().position(|sl| {
         sl.allocated
             && sl.session_id == id.conn
-            && sl.stream_id == id.stream
+            && sl.exchange == id.stream
             && sl.state == H3StreamState::AppOpen
     }) else {
         s.server.app_records_stale = s.server.app_records_stale.wrapping_add(1);
@@ -2602,13 +2867,13 @@ pub(crate) unsafe fn app_record(
     match outcome {
         super::app::Admit::Abort => {
             (*sl).app = super::app::Exchange::idle();
-            fail_exchange(st, idx, b"502", b"Bad Gateway\n");
+            fail_exchange(&mut *sl, b"502", b"Bad Gateway\n");
         }
         super::app::Admit::Violation => {
             s.server.app_violations = s.server.app_violations.wrapping_add(1);
             super::app::abort(s, *id, super::super::exchange::abort::CREDIT_OVERRUN);
             (*sl).app = super::app::Exchange::idle();
-            fail_exchange(st, idx, b"502", b"Bad Gateway\n");
+            fail_exchange(&mut *sl, b"502", b"Bad Gateway\n");
         }
         _ => {}
     }
@@ -2618,29 +2883,74 @@ fn app_peer_limit(st: &H3State, session_id: u32) -> u32 {
     st.sessions
         .iter()
         .find(|session| session.allocated && session.session_id == session_id)
-        .map_or(u32::MAX, |session| session.peer_max_field_section)
+        .map_or(u32::MAX, H3Session::peer_field_limit)
 }
 
 impl H3State {
-    /// Find or allocate the slot for one stream.
+    /// The session is over for the transport, and with it all that was owed on
+    /// it.
+    fn leave_session(&mut self, session: u32) {
+        self.owed.forget(session);
+        for sl in self.slots.iter_mut() {
+            if sl.allocated && sl.session_id == session {
+                sl.gone();
+            }
+        }
+        for d in self.datagrams.iter_mut() {
+            d.occupied &= d.session_id != session;
+        }
+    }
+
+    /// The next slot in turn that owes the transport something, by `owes`, with
+    /// its index and the number the transport knows its stream by.
+    fn owing(&self, owes: impl Fn(&H3StreamSlot) -> bool) -> Option<(usize, &H3StreamSlot, u32)> {
+        (0..MAX_H3_STREAMS)
+            .map(|k| (self.emit_cursor as usize + k) % MAX_H3_STREAMS)
+            .map(|i| (i, &self.slots[i], self.slots[i].stream_id as u32))
+            .find(|(_, sl, _)| sl.allocated && owes(sl))
+    }
+
+    /// Bytes of its answer that stream `sl` may send now: what it has, as far as
+    /// the peer has room for it on the stream and on the session.
+    fn sendable(&self, sl: &H3StreamSlot) -> usize {
+        let session = session_slot(self, sl.session_id);
+        let left = session.map_or(0, |si| self.sessions[si].room.left());
+        sl.pending_out().min(sl.room.left()).min(left)
+    }
+
+    /// The transport says how far a session, or one of its streams, may be sent
+    /// on.
+    fn credit(&mut self, session: u32, msg_type: u8, payload: &[u8]) {
+        let Some(si) = session_slot(self, session) else {
+            return;
+        };
+        if credit_moved(&mut self.sessions[si], msg_type, payload) {
+            return;
+        }
+        if let Some((_, handle, limit)) = mux::stream_credit_parts(payload) {
+            if let Some(i) = self.slot_of(session, u64::from(handle)) {
+                self.slots[i].room.moved(limit);
+            }
+        }
+    }
+
+    /// The slot of a stream, if it has one.
     ///
     /// Keyed on `(session, stream)`, not on the stream id alone: `mux`
     /// stream ids are per-session, so two connections both have a stream 0 and
     /// keying on the id would cross their requests over.
-    fn slot_for(&mut self, session_id: u32, stream_id: u64) -> Option<usize> {
-        if let Some(i) = self
-            .slots
+    fn slot_of(&self, session_id: u32, stream_id: u64) -> Option<usize> {
+        self.slots
             .iter()
             .position(|s| s.allocated && s.session_id == session_id && s.stream_id == stream_id)
-        {
-            return Some(i);
-        }
-        // Draining admits nothing new. Work accepted before the drain began
-        // still holds its slot and is still answered — matched above — but a
-        // stream that arrives afterwards is refused, so a continuous arrival
-        // stream cannot keep the module from ever reaching quiescence.
-        if self.draining {
-            return None;
+    }
+
+    /// A slot for a stream the transport has just announced, or none when all
+    /// are taken.
+    fn open_slot(&mut self, session_id: u32, stream_id: u64) -> Option<usize> {
+        // Its number was given out before, so the stream that had it is over.
+        if let Some(i) = self.slot_of(session_id, stream_id) {
+            self.slots[i].gone();
         }
         let free = self.slots.iter().position(|s| !s.allocated)?;
         self.slots[free].release();
@@ -2664,82 +2974,60 @@ pub const H3_RX_HOLD: usize = 256 * 1024;
 /// Streams are independent: bytes for stream 4 cannot disturb stream 0, and a
 /// request on one is served while another is still arriving. Frame heads and
 /// the HEADERS section are assembled in `recv_hdr_buf`; DATA payload bypasses
-/// it — held for the application on an application route, read and dropped
-/// otherwise. Every byte consumed and not held is owed back to the transport
-/// as credit (`ack_owed`).
+/// it — held for the application on an application route or for a tunnel, read
+/// and dropped otherwise. Every byte consumed and not held is owed back to the
+/// transport as credit (`ack_owed`).
 ///
 /// # Safety
 ///
-/// `s` must be a live `HttpState`, as for [`dispatch_request`].
+/// `s` must be a live `HttpState`, as for [`dispatch_request`], and `idx` an
+/// allocated slot.
 // `pub(crate)` for the same reason as `dispatch_request`: it takes
 // `&HttpState`, which is crate-private. `test_pump_stream_in` is the public
 // host-test surface.
 pub(crate) unsafe fn pump_stream_in(
     st: &mut H3State,
     s: &super::super::HttpState,
-    session_id: u32,
-    stream_id: u64,
+    idx: usize,
     data: &[u8],
     fin: bool,
 ) -> H3StreamOutcome {
-    let closing =
-        st.draining || session_slot(st, session_id).is_some_and(|i| st.sessions[i].idle_close);
-    let Some(idx) = st.slot_for(session_id, stream_id) else {
-        return if closing {
-            H3StreamOutcome::DrainRefused
-        } else {
-            H3StreamOutcome::SlotsExhausted
-        };
-    };
-    if fin {
-        st.slots[idx].peer_fin = true;
-    }
-
-    // An upgraded stream is a tunnel, not a request: its bytes are WebSocket
-    // frames inside h3 DATA frames, and it is never released on drain.
-    if st.slots[idx].ws_active {
-        st.slots[idx].ack_owed = st.slots[idx].ack_owed.saturating_add(data.len() as u32);
-        return ws_stream_in(st, idx, data);
-    }
-
-    // A response is settled and the request is not wanted any more: what is
-    // still arriving is read and dropped, and returned to the peer as credit,
-    // until the peer ends its side.
-    if matches!(
-        st.slots[idx].state,
-        H3StreamState::Discarding | H3StreamState::HeadersSent | H3StreamState::Reset
-    ) {
-        st.slots[idx].ack_owed = st.slots[idx].ack_owed.saturating_add(data.len() as u32);
+    let sl = &mut st.slots[idx];
+    sl.peer_fin |= fin;
+    // It is not wanted any more: read, dropped, and returned as credit.
+    if !sl.reads() {
+        sl.ack_owed = sl.ack_owed.saturating_add(data.len() as u32);
         return H3StreamOutcome::Ignored;
+    }
+    // A head is timed from its start, however it trickles in.
+    if sl.state != H3StreamState::HeadersRecv && !data.is_empty() {
+        sl.waits_ms = None;
     }
 
     let mut i = 0usize;
     loop {
-        // DATA payload: body, not framing.
+        // Payload, which goes by the accumulator.
         while st.slots[idx].data_rem > 0 && i < data.len() {
             let take = (st.slots[idx].data_rem.min((data.len() - i) as u64)) as usize;
-            if let Some(o) = take_body(st, s, idx, &data[i..i + take]) {
-                return o;
-            }
-            i += take;
             st.slots[idx].data_rem -= take as u64;
-        }
-        // Framing into the head accumulator.
-        if i < data.len() {
-            let slot = &mut st.slots[idx];
-            let room = H3_RECV_BUF - slot.recv_hdr_len;
-            let n = room.min(data.len() - i);
-            if n == 0 {
-                // A frame head or header section larger than this server
-                // holds: refused rather than parsed from a prefix.
-                slot.state = H3StreamState::Reset;
-                slot.reset_code = H3Error::MessageError.code();
-                return H3StreamOutcome::StreamError(H3Error::MessageError);
+            let bytes = &data[i..i + take];
+            i += take;
+            if let Some(o) = take_payload(st, s, idx, bytes) {
+                return over_with(&mut st.slots[idx], &data[i..], o);
             }
-            slot.recv_hdr_buf[slot.recv_hdr_len..slot.recv_hdr_len + n]
-                .copy_from_slice(&data[i..i + n]);
-            slot.recv_hdr_len += n;
+        }
+        // Framing into the head accumulator. When that is full it holds what
+        // cannot be read: a frame head is short, and a header section that does
+        // not fit was refused by its length.
+        if i < data.len() {
+            let sl = &mut st.slots[idx];
+            let n = (H3_RECV_BUF - sl.recv_hdr_len).min(data.len() - i);
+            sl.recv_hdr_buf[sl.recv_hdr_len..sl.recv_hdr_len + n].copy_from_slice(&data[i..i + n]);
+            sl.recv_hdr_len += n;
             i += n;
+        }
+        if let Some(o) = take_frames(st, s, idx) {
+            return over_with(&mut st.slots[idx], &data[i..], o);
         }
         if let Some(o) = take_frames(st, s, idx) {
             return o;
@@ -2749,10 +3037,23 @@ pub(crate) unsafe fn pump_stream_in(
         }
     }
 
-    if !st.slots[idx].have_request || !matches!(st.slots[idx].state, H3StreamState::HeadersRecv) {
+    let sl = &mut st.slots[idx];
+    if sl.ws_active && !sl.ws_fan_out {
+        return read_tunnel(sl, None);
+    }
+    // A fan-out tunnel's frames cross the seam from `tunnel_pump`, where the
+    // module state is held mutably; this pump only holds the bytes.
+    if !sl.have_request || !matches!(sl.state, H3StreamState::HeadersRecv) {
         return H3StreamOutcome::Buffered;
     }
     dispatch_stream(st, s, idx)
+}
+
+/// The stream is over with this outcome: `rest`, which came with what ended it,
+/// is owed for like all the rest.
+fn over_with(sl: &mut H3StreamSlot, rest: &[u8], o: H3StreamOutcome) -> H3StreamOutcome {
+    sl.ack_owed = sl.ack_owed.saturating_add(rest.len() as u32);
+    o
 }
 
 /// Consume whole frames from the head accumulator: a frame head (and, for
@@ -2775,7 +3076,7 @@ unsafe fn take_frames(
             chunk[..take].copy_from_slice(&st.slots[idx].recv_hdr_buf[..take]);
             consume_head(&mut st.slots[idx], take, false);
             st.slots[idx].data_rem -= take as u64;
-            if let Some(o) = take_body(st, s, idx, &chunk[..take]) {
+            if let Some(o) = take_payload(st, s, idx, &chunk[..take]) {
                 return Some(o);
             }
             continue;
@@ -2783,44 +3084,28 @@ unsafe fn take_frames(
         let slot = &st.slots[idx];
         let buf = &slot.recv_hdr_buf[..slot.recv_hdr_len];
         let (ftype, length, head) = super::super::wire::h3::parse_h3_frame_head(buf)?;
-        if !is_request_stream_frame(ftype) {
-            let slot = &mut st.slots[idx];
-            slot.state = H3StreamState::Reset;
-            slot.reset_code = H3Error::FrameUnexpected.code();
-            return Some(H3StreamOutcome::StreamError(H3Error::FrameUnexpected));
+        let slot = &mut st.slots[idx];
+        // DATA before the HEADERS that opens the request is as wrong as a frame
+        // that has no place on a request stream.
+        if !is_request_stream_frame(ftype) || (ftype == H3_FRAME_DATA && !slot.have_request) {
+            return Some(slot.malformed(H3Error::FrameUnexpected));
         }
-        if ftype == H3_FRAME_DATA {
-            if !st.slots[idx].have_request {
-                // DATA before the HEADERS that opens the request.
-                let slot = &mut st.slots[idx];
-                slot.state = H3StreamState::Reset;
-                slot.reset_code = H3_FRAME_UNEXPECTED;
-                return Some(H3StreamOutcome::StreamError(H3Error::FrameUnexpected));
-            }
-            consume_head(&mut st.slots[idx], head, true);
-            st.slots[idx].data_rem = length;
+        if ftype != H3_FRAME_HEADERS || slot.have_request {
+            // DATA, or one whose payload is read past: a frame that is unknown,
+            // or trailers, on which nothing served depends.
+            slot.skips = ftype != H3_FRAME_DATA;
+            slot.data_rem = length;
+            consume_head(slot, head, true);
             continue;
         }
-        let Ok(length) = usize::try_from(length) else {
-            return None;
-        };
-        let end = head + length;
-        if end > H3_RECV_BUF {
-            let slot = &mut st.slots[idx];
-            slot.state = H3StreamState::Reset;
-            slot.reset_code = H3Error::MessageError.code();
-            return Some(H3StreamOutcome::StreamError(H3Error::MessageError));
+        if length > (H3_RECV_BUF - head) as u64 {
+            return Some(slot.malformed(H3Error::TooMuch));
         }
-        if buf.len() < end {
+        let end = head + length as usize;
+        if slot.recv_hdr_len < end {
             return None;
         }
-        if ftype == H3_FRAME_HEADERS {
-            if st.slots[idx].have_request {
-                // Trailers: read and dropped, as h1 drops a chunked trailer
-                // section — nothing served depends on them.
-                consume_head(&mut st.slots[idx], end, true);
-                continue;
-            }
+        {
             let mut req = H3Request::empty();
             let mut fields = [0u8; MAX_H3_FIELDS];
             let decoded = decode_request_headers(
@@ -2833,10 +3118,7 @@ unsafe fn take_frames(
                 if req.host_refused {
                     st.host_refused = st.host_refused.wrapping_add(1);
                 }
-                let slot = &mut st.slots[idx];
-                slot.state = H3StreamState::Reset;
-                slot.reset_code = e.code();
-                return Some(H3StreamOutcome::StreamError(e));
+                return Some(st.slots[idx].malformed(e));
             }
             let flen = req.fields_len as usize;
             // The route decides where the body goes, and the body may follow
@@ -2851,7 +3133,9 @@ unsafe fn take_frames(
             let slot = &mut st.slots[idx];
             slot.request = req;
             slot.have_request = true;
-            slot.body_limit = limit;
+            slot.body_limit = if slot.opens_session() { 0 } else { limit };
+            // As over HTTP/1.1, before a byte of it is read.
+            slot.too_large = slot.body_limit != 0 && req.content_length.is_some_and(|n| n > limit);
             slot.app_route = app_route;
             if !req.fields_over && flen > 0 {
                 if slot.fields.is_null() {
@@ -2864,10 +3148,7 @@ unsafe fn take_frames(
                     slot.fields_len = flen;
                 }
             }
-            continue;
         }
-        // A grease frame: legal, meaningless, skipped.
-        consume_head(&mut st.slots[idx], end, true);
     }
 }
 
@@ -2901,39 +3182,52 @@ const MAX_H3_FIELDS: usize = super::app::MAX_FWD_HEADERS;
 #[cfg(not(feature = "app"))]
 const MAX_H3_FIELDS: usize = 0;
 
-/// Account for request-body bytes on stream `idx`: held for the application
-/// on an application route, dropped and credited back otherwise, refused at
-/// the route's ceiling either way. `Some` ends the pump with that outcome.
-unsafe fn take_body(
+/// Take the payload `bytes` of the frame being read. `Some` ends the pump with
+/// that outcome.
+unsafe fn take_payload(
     st: &mut H3State,
     s: &super::super::HttpState,
     idx: usize,
     bytes: &[u8],
 ) -> Option<H3StreamOutcome> {
     let slot = &mut st.slots[idx];
+    if slot.skips {
+        slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
+        return None;
+    }
+    take_body(slot, s, bytes)
+}
+
+/// Account for DATA on a stream: held for the application on an application
+/// route and for the tunnel on a WebSocket's, dropped and credited back
+/// otherwise, refused at the route's ceiling either way. `Some` ends the pump
+/// with that outcome.
+unsafe fn take_body(
+    slot: &mut H3StreamSlot,
+    s: &super::super::HttpState,
+    bytes: &[u8],
+) -> Option<H3StreamOutcome> {
     slot.body_total += bytes.len() as u64;
-    if slot.have_request && slot.body_limit != 0 && slot.body_total > slot.body_limit {
+    if slot.length_broken(false) {
+        slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
+        return Some(slot.malformed(H3Error::MessageError));
+    }
+    if slot.body_limit != 0 && slot.body_total > slot.body_limit {
         // Past the ceiling: the peer is told so once the response can be
-        // queued (`pump_app`), and the rest of the body is dropped.
+        // queued (`pump_streams`), and the rest of the body is dropped.
         slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
         slot.too_large = true;
         return None;
     }
-    let held = matches!(
-        slot.state,
-        H3StreamState::AppPending | H3StreamState::AppOpen
-    ) || (slot.have_request && slot.app_route);
-    if !held {
+    if !slot.app_route && !slot.opens_session() {
         slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
         return None;
     }
     let want = slot.rx_len + bytes.len();
     if want > H3_RX_HOLD {
         // Past the window the transport granted.
-        slot.state = H3StreamState::Reset;
-        slot.reset_code = H3_EXCESSIVE_LOAD;
-        slot.too_large = false;
-        return Some(H3StreamOutcome::StreamError(H3Error::MessageError));
+        slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
+        return Some(slot.malformed(H3Error::TooMuch));
     }
     if want > slot.rx_cap {
         let mut cap = if slot.rx_cap == 0 { 8192 } else { slot.rx_cap };
@@ -2943,9 +3237,8 @@ unsafe fn take_body(
         let cap = cap.min(H3_RX_HOLD);
         let fresh = super::heap_alloc(&*s.syscalls, cap as u32);
         if fresh.is_null() {
-            slot.state = H3StreamState::Reset;
-            slot.reset_code = H3_EXCESSIVE_LOAD;
-            return Some(H3StreamOutcome::StreamError(H3Error::MessageError));
+            slot.ack_owed = slot.ack_owed.saturating_add(bytes.len() as u32);
+            return Some(slot.malformed(H3Error::TooMuch));
         }
         if !slot.rx_buf.is_null() {
             core::ptr::copy_nonoverlapping(slot.rx_buf, fresh, slot.rx_len);
@@ -2976,7 +3269,7 @@ unsafe fn dispatch_stream(
     let (gated, peer_limit) = match session_slot(st, session_id) {
         Some(si) => (
             st.sessions[si].responses_gated(),
-            st.sessions[si].peer_max_field_section,
+            st.sessions[si].peer_field_limit(),
         ),
         // No session entry: nothing has told us this connection's limits,
         // so the RFC 9114 §7.2.4.1 default (unlimited) is what applies.
@@ -2993,10 +3286,19 @@ unsafe fn dispatch_stream(
     // rather than the setting that refused it.
     //
     // `retry_gated_streams` re-runs this the moment SETTINGS land.
-    if gated {
+    if gated || st.slots[idx].too_large {
         return H3StreamOutcome::Buffered;
     }
+    // Its head is dealt with. What it waits for next is timed from here.
+    st.slots[idx].waits_ms = None;
     let req = st.slots[idx].request;
+    // Nor is there anything here that would open a connection to somewhere else
+    // (RFC 9114 §4.4).
+    let elsewhere = req.method_kind == H3_METHOD_CONNECT && !st.slots[idx].opens_session();
+    if req.method == method::NONE || elsewhere {
+        answer_whole(&mut st.slots[idx], b"501", b"Not Implemented\n");
+        return H3StreamOutcome::Responded(st.slots[idx].send_len);
+    }
     let matched = super::match_route_path(s, req.path_bytes().as_ptr(), req.path_bytes().len());
 
     // A route this generation hands to the application, whole: application
@@ -3042,15 +3344,13 @@ unsafe fn dispatch_stream(
         H3Dispatch::TooLarge => {
             // Nothing can be sent: half a response is a protocol error the
             // peer attributes to us, so the stream is reset instead.
-            st.slots[idx].state = H3StreamState::Reset;
-            st.slots[idx].reset_code = H3_INTERNAL_ERROR;
+            st.slots[idx].fail(H3_INTERNAL_ERROR, 0);
             return H3StreamOutcome::ResponseTooLarge;
         }
         H3Dispatch::PeerFieldLimit => {
             // Even a bare `:status` is over a limit this tight, so there is
             // no smaller answer available either.
-            st.slots[idx].state = H3StreamState::Reset;
-            st.slots[idx].reset_code = H3_INTERNAL_ERROR;
+            st.slots[idx].fail(H3_INTERNAL_ERROR, 0);
             return H3StreamOutcome::PeerFieldLimit;
         }
     };
@@ -3065,253 +3365,210 @@ unsafe fn dispatch_stream(
     slot.send_buf[..n].copy_from_slice(&rendered[..n]);
     slot.send_len = n;
     slot.send_off = 0;
+    slot.headers_sent = true;
     slot.state = H3StreamState::HeadersSent;
-    slot.recv_hdr_len = 0;
     if upgraded {
+        // What the client has sent behind its request is the tunnel's.
         slot.ws_active = true;
         slot.ws_fan_out = fan_out;
-        slot.conn_slot = -1;
-        slot.ws_buf_len = 0;
-        slot.ws_pos = 0;
+        slot.conn_slot = None;
         return H3StreamOutcome::WebSocketUpgraded(n);
     }
+    slot.drop_input();
     if let Some(h) = not_shared_handler {
         return H3StreamOutcome::HandlerNotShared(h);
     }
     H3StreamOutcome::Responded(n)
 }
 
-/// Feed bytes to an upgraded WebSocket stream (RFC 9220).
+/// Take as many whole RFC 6455 frames as possible from what a tunnel holds:
+/// echoed on a plain WebSocket route, which is what `HANDLER_WEBSOCKET` means
+/// whichever generation reached it, and on a fan-out route handed across the
+/// `WsFrame` seam through the tunnel's seat in the connection table, as an h1
+/// upgrade's are. Control frames are answered here on either.
 ///
-/// The frames ride h3 DATA frames, and `wire_ws` neither knows nor cares —
-/// which is why the WebSocket layer did not have to be written twice. What IS
-/// different from h1/h2 is the lifecycle: this stream stays open, so nothing
-/// here releases the slot.
-unsafe fn ws_stream_in(st: &mut H3State, idx: usize, data: &[u8]) -> H3StreamOutcome {
-    // Accumulate into the (now-idle) request-head buffer.
-    {
-        let slot = &mut st.slots[idx];
-        let room = H3_RECV_BUF - slot.ws_buf_len;
-        if data.len() > room {
-            // A frame larger than the accumulator can never complete. Close
-            // rather than buffer forever. (For a fan-out tunnel on hold this
-            // is also the bound on the hold: the accumulator is the whole of
-            // what a held tunnel can absorb.)
-            return ws_queue_close(st, idx, super::super::wire::ws::CLOSE_MESSAGE_TOO_BIG);
-        }
-        slot.ws_buf_len += data.len();
-        let at = slot.ws_buf_len - data.len();
-        slot.recv_hdr_buf[at..at + data.len()].copy_from_slice(data);
-    }
-    // A fan-out tunnel's frames cross the seam from `tunnel_pump`, where the
-    // module state is held mutably; this pump is I/O-free and only holds the
-    // bytes. A plain tunnel is answered here.
-    if st.slots[idx].ws_fan_out {
+/// A frame that has nowhere to go stays, and so does all behind it: the seam
+/// refused it (the session is held, `ws_out` is full), or it has an answer the
+/// stream has no room for. What is held is not returned as credit, which is what
+/// holds the client back.
+unsafe fn read_tunnel(
+    sl: &mut H3StreamSlot,
+    mut seam: Option<&mut super::super::HttpState>,
+) -> H3StreamOutcome {
+    use super::super::wire::ws;
+    if !sl.tunnel_open() {
         return H3StreamOutcome::Buffered;
     }
-    ws_stream_drain(st, None, idx)
-}
-
-/// Walk the h3 DATA frames held for a tunnel, and the RFC 6455 frames inside
-/// them, from where the last walk stopped.
-///
-/// `ws_pos` is the cursor into the HEAD frame's payload. A fan-out refusal
-/// (the session is held, `ws_out` is full) stops the walk with the cursor
-/// on the frame refused, and the h3 frame is kept whole until every RFC
-/// 6455 frame in it has been taken — so a refusal costs a retry, never a
-/// frame.
-unsafe fn ws_stream_drain(
-    st: &mut H3State,
-    mut seam: Option<&mut super::super::HttpState>,
-    idx: usize,
-) -> H3StreamOutcome {
-    let mut consumed = 0usize;
-    loop {
-        let (frame_type, payload_range, total) = {
-            let slot = &st.slots[idx];
-            let buf = &slot.recv_hdr_buf[consumed..slot.ws_buf_len];
-            match parse_h3_frame(buf) {
-                Some((f, n)) => {
-                    let start = consumed + (n - f.payload.len());
-                    (f.frame_type, (start, start + f.payload.len()), n)
-                }
-                None => break,
-            }
+    let mut at = 0;
+    let waits = loop {
+        let held = sl.rx_len - at;
+        if held == 0 {
+            break false;
+        }
+        let p = sl.rx_buf.add(at);
+        let frame = match ws::parse_frame(p, held) {
+            Ok(Some(f)) => f,
+            Ok(None) => break false,
+            Err(()) => return close_tunnel(sl, ws::CLOSE_PROTOCOL_ERROR),
         };
-        if frame_type != H3_FRAME_DATA {
-            consumed += total; // grease or a frame with no meaning in a tunnel
-            st.slots[idx].ws_pos = 0;
-            continue;
-        }
-        let from = payload_range.0 + st.slots[idx].ws_pos.min(payload_range.1 - payload_range.0);
-        match ws_drain_payload(st, seam.as_deref_mut(), idx, (from, payload_range.1)) {
-            WsDrain::Done => {
-                consumed += total;
-                st.slots[idx].ws_pos = 0;
-            }
-            WsDrain::Held(at) => {
-                st.slots[idx].ws_pos = at - payload_range.0;
-                break;
-            }
-            WsDrain::Ended(outcome) => return outcome,
-        }
-    }
-
-    // Retain the tail.
-    let slot = &mut st.slots[idx];
-    if consumed > 0 {
-        slot.recv_hdr_buf.copy_within(consumed..slot.ws_buf_len, 0);
-        slot.ws_buf_len -= consumed;
-    }
-    if slot.pending_out() > 0 {
-        H3StreamOutcome::WebSocketFrame(slot.pending_out())
-    } else {
-        H3StreamOutcome::Buffered
-    }
-}
-
-/// The result of walking one h3 DATA payload's RFC 6455 frames.
-enum WsDrain {
-    /// Every frame in the payload was taken.
-    Done,
-    /// The walk stopped at this offset: the frame there is incomplete, or
-    /// the fan-out seam refused it. Offered again next step.
-    Held(usize),
-    /// The tunnel ended (a CLOSE, a protocol error).
-    Ended(H3StreamOutcome),
-}
-
-/// Parse and answer the RFC 6455 frames in one h3 DATA payload.
-///
-/// Echo semantics on a plain WebSocket route, matching what
-/// `HANDLER_WEBSOCKET` already means for HTTP/1 and HTTP/2 in this module —
-/// a route behaves the same way whichever generation reached it. On a
-/// fan-out route the data frames cross the `WsFrame` seam instead, through
-/// the tunnel's seat in the connection table, exactly as an h1 upgrade's do;
-/// control frames are answered here on either.
-unsafe fn ws_drain_payload(
-    st: &mut H3State,
-    mut seam: Option<&mut super::super::HttpState>,
-    idx: usize,
-    range: (usize, usize),
-) -> WsDrain {
-    use super::super::wire::ws;
-    let mut pos = range.0;
-    while pos < range.1 {
-        let avail = range.1 - pos;
-        let frame = {
-            let slot = &st.slots[idx];
-            match ws::parse_frame(slot.recv_hdr_buf.as_ptr().add(pos), avail) {
-                Ok(Some(f)) => f,
-                Ok(None) => return WsDrain::Held(pos), // incomplete: wait for more DATA
-                Err(()) => {
-                    return WsDrain::Ended(ws_queue_close(st, idx, ws::CLOSE_PROTOCOL_ERROR))
-                }
-            }
-        };
-        let hdr = frame.header_len as usize;
-        let plen = frame.payload_len as usize;
-        if hdr + plen > avail {
-            return WsDrain::Held(pos);
-        }
         // RFC 6455 §5.3 / RFC 8441 §5.1: client-to-server frames are masked.
         if !frame.masked {
-            return WsDrain::Ended(ws_queue_close(st, idx, ws::CLOSE_PROTOCOL_ERROR));
+            return close_tunnel(sl, ws::CLOSE_PROTOCOL_ERROR);
         }
-
-        let mut payload = [0u8; H3_WS_PAYLOAD_MAX];
-        if plen > payload.len() {
-            return WsDrain::Ended(ws_queue_close(st, idx, ws::CLOSE_MESSAGE_TOO_BIG));
+        if frame.total() > H3_WS_FRAME_MAX {
+            return close_tunnel(sl, ws::CLOSE_MESSAGE_TOO_BIG);
         }
-        {
-            let slot = &mut st.slots[idx];
-            payload[..plen].copy_from_slice(&slot.recv_hdr_buf[pos + hdr..pos + hdr + plen]);
+        if frame.total() > held {
+            break false;
         }
-        ws::unmask(payload.as_mut_ptr(), frame.payload_len, &frame.mask_key);
-
-        match frame.opcode {
+        let payload = p.add(usize::from(frame.header_len));
+        let len = frame.payload_len as usize;
+        ws::unmask(payload, frame.payload_len, &frame.mask_key);
+        // The mask is off, and the key says so: a frame that stays is read again.
+        core::ptr::write_bytes(payload.sub(4), 0, 4);
+        let taken = match frame.opcode {
             ws::OP_CLOSE => {
-                return WsDrain::Ended(ws_queue_close(st, idx, ws::CLOSE_NORMAL));
-            }
-            ws::OP_PING => {
-                ws_queue_frame(st, idx, ws::OP_PONG, &payload[..plen]);
-            }
-            ws::OP_PONG => {}
-            _ if st.slots[idx].ws_fan_out => {
-                // Across the seam through the tunnel's seat. Without the
-                // module state (the I/O-free pump) or a seat (the upgrade's
-                // outcome seats it in the same step), the frame waits here.
-                let seat = st.slots[idx].conn_slot;
-                let Some(sm) = seam.as_deref_mut() else {
-                    return WsDrain::Held(pos);
+                let code = match core::slice::from_raw_parts(payload, len) {
+                    [hi, lo, ..] => u16::from_be_bytes([*hi, *lo]),
+                    _ => ws::CLOSE_NORMAL,
                 };
-                if seat < 0 {
-                    return WsDrain::Held(pos);
-                }
-                let saved = sm.server.cur_slot;
-                sm.server.cur_slot = i32::from(seat);
-                let taken = super::ws::ws_emit_fanout_frame(
-                    sm,
-                    frame.opcode,
-                    u8::from(frame.fin),
-                    payload.as_ptr(),
-                    plen,
-                );
-                sm.server.cur_slot = saved;
-                if !taken {
-                    return WsDrain::Held(pos);
-                }
+                return close_tunnel(sl, code);
             }
-            _ => {
-                ws_queue_frame(st, idx, frame.opcode, &payload[..plen]);
-            }
+            ws::OP_PING => queue_ws_frame(sl, ws::OP_PONG, true, payload, len),
+            ws::OP_PONG => true,
+            // Without the module state (the I/O-free pump) or a seat, it waits.
+            _ if sl.ws_fan_out => match (seam.as_deref_mut(), sl.conn_slot) {
+                (Some(sm), Some(seat)) => {
+                    let saved = core::mem::replace(&mut sm.server.cur_slot, i32::from(seat));
+                    let fin = u8::from(frame.fin);
+                    let taken =
+                        super::ws::ws_emit_fanout_frame(sm, frame.opcode, fin, payload, len);
+                    sm.server.cur_slot = saved;
+                    taken
+                }
+                _ => false,
+            },
+            _ => echo(sl, frame.opcode, frame.fin, payload, len),
+        };
+        if !taken {
+            break true;
         }
-        pos += hdr + plen;
+        at += frame.total();
+    };
+    if at > 0 {
+        core::ptr::copy(sl.rx_buf.add(at), sl.rx_buf, sl.rx_len - at);
+        sl.rx_len -= at;
+        sl.ack_owed = sl.ack_owed.saturating_add(at as u32);
     }
-    WsDrain::Done
+    // The client has ended the stream without a CLOSE, as it would a TCP
+    // connection (RFC 8441 §5), and everything before that has been taken.
+    if !waits && sl.peer_fin {
+        sl.ws_active = false;
+        sl.close_pending |= sl.pending_out() == 0;
+        return H3StreamOutcome::Buffered;
+    }
+    match sl.pending_out() {
+        0 => H3StreamOutcome::Buffered,
+        n => H3StreamOutcome::WebSocketFrame(n),
+    }
 }
 
-/// Queue one server-to-client WebSocket frame, wrapped in an h3 DATA frame.
-unsafe fn ws_queue_frame(st: &mut H3State, idx: usize, opcode: u8, payload: &[u8]) {
-    let mut ws_buf = [0u8; H3_WS_PAYLOAD_MAX + 16];
-    let n = super::super::wire::ws::write_frame(
-        ws_buf.as_mut_ptr(),
-        ws_buf.len(),
-        true, // fin — this module never fragments its own frames
-        opcode,
-        payload.as_ptr(),
-        payload.len(),
-    );
-    if n == 0 {
-        return;
+/// Send a frame back as far as there is room for it, in fragments if it takes
+/// more than one time (RFC 6455 §5.4). True once all of it has gone.
+unsafe fn echo(
+    sl: &mut H3StreamSlot,
+    opcode: u8,
+    fin: bool,
+    payload: *const u8,
+    len: usize,
+) -> bool {
+    /// No smaller piece than this, unless it is the last.
+    const PIECE_MIN: usize = 512;
+    loop {
+        let left = len - sl.ws_pos;
+        let n = left.min(sl.tunnel_room());
+        let opcode = match sl.ws_pos {
+            0 => opcode,
+            _ => super::super::wire::ws::OP_CONTINUATION,
+        };
+        let last = n == left;
+        if n < left.min(PIECE_MIN)
+            || !queue_ws_frame(sl, opcode, fin && last, payload.add(sl.ws_pos), n)
+        {
+            return false;
+        }
+        sl.ws_pos += n;
+        if last {
+            sl.ws_pos = 0;
+            return true;
+        }
     }
-    let mut framed = [0u8; H3_WS_PAYLOAD_MAX + 24];
-    let hdr = build_h3_frame_header(H3_FRAME_DATA, n, &mut framed);
-    if hdr == 0 || hdr + n > framed.len() {
-        return;
-    }
-    framed[hdr..hdr + n].copy_from_slice(&ws_buf[..n]);
+}
 
-    let slot = &mut st.slots[idx];
-    let total = hdr + n;
-    // Append behind anything still queued: a tunnel's frames are ordered.
-    if slot.send_len + total > H3_SEND_BUF {
-        return; // drop rather than corrupt the frame sequence
+/// What a WebSocket frame's payload is wrapped in at most: the head of a DATA
+/// frame, and that of an unmasked RFC 6455 frame.
+const TUNNEL_FRAME_HDR: usize = 24;
+
+impl H3StreamSlot {
+    /// The payload one more frame may have, by the room there is behind what
+    /// the stream still owes the transport.
+    fn tunnel_room(&self) -> usize {
+        H3_SEND_BUF.saturating_sub(self.pending_out() + TUNNEL_FRAME_HDR)
     }
-    slot.send_buf[slot.send_len..slot.send_len + total].copy_from_slice(&framed[..total]);
-    slot.send_len += total;
+}
+
+/// Queue one server-to-client WebSocket frame in a DATA frame, behind what the
+/// stream still owes. False when there is no room, and nothing was queued.
+unsafe fn queue_ws_frame(
+    sl: &mut H3StreamSlot,
+    opcode: u8,
+    fin: bool,
+    payload: *const u8,
+    len: usize,
+) -> bool {
+    if sl.pending_out() + TUNNEL_FRAME_HDR + len > H3_SEND_BUF {
+        return false;
+    }
+    sl.send_buf.copy_within(sl.send_off..sl.send_len, 0);
+    sl.send_len -= sl.send_off;
+    sl.send_off = 0;
+    let out = &mut sl.send_buf[sl.send_len..];
+    let frame = if len <= 125 { 2 } else { 4 } + len;
+    let hdr = build_h3_frame_header(H3_FRAME_DATA, frame, out);
+    let (dst, cap) = (out.as_mut_ptr().add(hdr), out.len() - hdr);
+    super::super::wire::ws::write_frame(dst, cap, fin, opcode, payload, len);
+    sl.send_len += hdr + frame;
+    true
+}
+
+/// End a tunnel with a CLOSE that carries `code`. Nothing more is read from it.
+unsafe fn close_tunnel(sl: &mut H3StreamSlot, code: u16) -> H3StreamOutcome {
+    sl.ws_close = code;
+    sl.drop_input();
+    send_close(sl);
+    H3StreamOutcome::WebSocketClosed(code)
+}
+
+/// Queue the CLOSE a tunnel ends with, if there is room for it. The stream ends
+/// with it.
+unsafe fn send_close(sl: &mut H3StreamSlot) {
+    let body = sl.ws_close.to_be_bytes();
+    let op = super::super::wire::ws::OP_CLOSE;
+    if queue_ws_frame(sl, op, true, body.as_ptr(), body.len()) {
+        sl.ws_active = false;
+    }
 }
 
 /// The largest RFC 6455 payload one fan-out envelope may put on a tunnel
 /// stream at once: the stream's send buffer less the h3 DATA and WebSocket
 /// headers. Larger envelopes are fragmented by the fan-out
 /// (`ws::ws_queue_envelope_on_active`).
-pub(crate) const TUNNEL_FRAME_MAX: usize = H3_SEND_BUF - 24;
+pub(crate) const TUNNEL_FRAME_MAX: usize = H3_SEND_BUF - TUNNEL_FRAME_HDR;
 
 /// Queue one server-to-client WebSocket frame on a fan-out tunnel's stream,
-/// with the caller's FIN — the fan-out's fragmentation path. Appends behind
-/// anything the stream still owes; a frame that does not fit is dropped,
-/// which `tunnel_busy` prevents by gating the caller on an empty stream.
+/// with the caller's FIN — the fan-out's fragmentation path. There is room for
+/// it: the caller holds its frames to [`TUNNEL_FRAME_MAX`], and waits while the
+/// stream owes anything ([`tunnel_busy`]).
 ///
 /// # Safety
 /// `s` must be a live `HttpState`; `idx` an allocated tunnel slot.
@@ -3323,33 +3580,9 @@ pub(crate) unsafe fn tunnel_queue_frame(
     payload: *const u8,
     payload_len: usize,
 ) {
-    if idx >= MAX_H3_STREAMS || payload_len > TUNNEL_FRAME_MAX {
-        return;
+    if let Some(sl) = h3_state(s).and_then(|st| st.slots.get_mut(idx)) {
+        queue_ws_frame(sl, opcode, fin, payload, payload_len);
     }
-    let mut ws_buf = [0u8; H3_SEND_BUF];
-    let n = super::super::wire::ws::write_frame(
-        ws_buf.as_mut_ptr(),
-        ws_buf.len(),
-        fin,
-        opcode,
-        payload,
-        payload_len,
-    );
-    if n == 0 {
-        return;
-    }
-    let mut hdr_buf = [0u8; 16];
-    let hdr = build_h3_frame_header(H3_FRAME_DATA, n, &mut hdr_buf);
-    let Some(st) = h3_state(s) else {
-        return;
-    };
-    let slot = &mut st.slots[idx];
-    if hdr == 0 || slot.send_len + hdr + n > H3_SEND_BUF {
-        return;
-    }
-    slot.send_buf[slot.send_len..slot.send_len + hdr].copy_from_slice(&hdr_buf[..hdr]);
-    slot.send_buf[slot.send_len + hdr..slot.send_len + hdr + n].copy_from_slice(&ws_buf[..n]);
-    slot.send_len += hdr + n;
 }
 
 /// A tunnel stream still owes bytes to the transport: the fan-out waits
@@ -3362,26 +3595,37 @@ pub(crate) unsafe fn tunnel_busy(s: &super::super::HttpState, idx: usize) -> boo
     }
 }
 
-/// Seat a freshly upgraded fan-out tunnel at the seam: a connection-table
-/// slot whose `conn_id` is the tunnel's stream slot index, attached as a
-/// session on an anchored instance.
-unsafe fn tunnel_seat(s: &mut super::super::HttpState, session: u32, stream: u64) {
-    let Some(st) = h3_state(s) else {
-        return;
+/// Whether the tunnel seated in connection slot `ci` is open. Its stream may be
+/// over before the seat is given up, and another request's by then.
+pub(crate) unsafe fn tunnel_live(s: &super::super::HttpState, ci: usize) -> bool {
+    let idx = (*s.server.slots.as_ptr().add(ci)).h3_stream;
+    let Some(st) = h3_state(s).filter(|_| idx >= 0) else {
+        return false;
     };
-    let Some(idx) = st.slots.iter().position(|sl| {
-        sl.allocated && sl.session_id == session && sl.stream_id == stream && sl.ws_active
-    }) else {
-        return;
-    };
-    if !st.slots[idx].ws_fan_out || st.slots[idx].conn_slot >= 0 {
-        return;
+    let sl = &st.slots[idx as usize];
+    sl.allocated && sl.tunnel_open() && sl.ws_fan_out && sl.conn_slot == Some(ci as u16)
+}
+
+/// Seat a freshly upgraded fan-out tunnel at the seam: a connection-table slot,
+/// attached as a session on an anchored instance.
+///
+/// The workers know it by a number of its own. The stream's slot is another
+/// request's soon after, and what a worker still has to say to this client is
+/// not for that one.
+unsafe fn tunnel_seat(s: &mut super::super::HttpState, st: &mut H3State, idx: usize) {
+    let mut id = st.tunnel_next;
+    while super::find_slot_by_conn_id(s, id).is_some() {
+        id = id.wrapping_add(1);
     }
+    st.tunnel_next = id.wrapping_add(1);
     // A QUIC stream is its own session layer; nothing below numbers it.
-    let Some(ci) = super::alloc_free_slot(s, idx as u16, 0) else {
+    let Some(ci) = super::alloc_free_slot(s, id, 0) else {
         // No seat: the tunnel cannot reach the seam and is closed rather
         // than left open and silent.
-        let _ = ws_queue_close(st, idx, super::super::wire::ws::CLOSE_GOING_AWAY);
+        close_tunnel(
+            &mut st.slots[idx],
+            super::super::wire::ws::CLOSE_TRY_AGAIN_LATER,
+        );
         return;
     };
     {
@@ -3394,74 +3638,58 @@ unsafe fn tunnel_seat(s: &mut super::super::HttpState, session: u32, stream: u64
     }
     // Never stepped by the h1 machine.
     super::ready_clear(s, ci);
-    st.slots[idx].conn_slot = ci as i16;
+    st.slots[idx].conn_slot = Some(ci as u16);
     let saved = s.server.cur_slot;
     s.server.cur_slot = ci as i32;
     super::session::on_ws_open(s);
     s.server.cur_slot = saved;
 }
 
-/// Drive the fan-out for every seated tunnel: release the seats of tunnels
-/// that have ended (detaching their sessions), continue any fragmentation in
-/// flight, and queue the workers' envelopes onto their streams.
+/// Drive the fan-out for every tunnel: seat those that have just opened, release
+/// the seats of those that have ended (detaching their sessions), hand on what
+/// the clients have sent, and queue the workers' envelopes onto their streams.
 unsafe fn tunnel_pump(s: &mut super::super::HttpState) {
-    // Taken once, ahead of the loop, so no pass can leave `cur_slot` moved.
     let Some(st) = h3_state(s) else {
         return;
     };
-    let st = st as *mut H3State;
+    for idx in 0..MAX_H3_STREAMS {
+        let sl = &st.slots[idx];
+        if sl.allocated && sl.ws_fan_out && sl.tunnel_open() && sl.conn_slot.is_none() {
+            tunnel_seat(s, st, idx);
+        }
+    }
+    if s.server.slots_held == 0 {
+        return;
+    }
+    // The state is taken anew at each use from here on: what is called in
+    // between takes it as well.
+    let tunnel =
+        |s: &super::super::HttpState, idx: usize| h3_state(s).and_then(|st| st.slots.get_mut(idx));
     let saved = s.server.cur_slot;
-    let mut ci = 0;
-    while ci < super::MAX_CONCURRENT_CONNS {
-        let (phase, h3_idx) = {
-            let slot = &*s.server.slots.as_ptr().add(ci);
-            (slot.phase, slot.h3_stream)
-        };
-        if !matches!(phase, super::Phase::H3Tunnel) {
-            ci += 1;
+    for ci in 0..super::MAX_CONCURRENT_CONNS {
+        let slot = &*s.server.slots.as_ptr().add(ci);
+        if !matches!(slot.phase, super::Phase::H3Tunnel) {
             continue;
         }
-        let live = h3_idx >= 0 && {
-            let sl = &(*st).slots[h3_idx as usize];
-            sl.allocated && sl.ws_active && sl.ws_fan_out && sl.conn_slot == ci as i16
-        };
-        if !live {
-            super::free_slot(s, ci);
-            ci += 1;
-            continue;
-        }
-        // Inbound: the frames this tunnel holds cross the seam now, with the
-        // module state in hand. `st` is the heap block `s.h3` names, beside
-        // the module state rather than inside it; the seam touches nothing
-        // under it.
-        let _ = ws_stream_drain(&mut *st, Some(&mut *s), h3_idx as usize);
+        let idx = slot.h3_stream as usize;
         s.server.cur_slot = ci as i32;
-        // No worker will serve this tunnel's session. Close it `1011`; the
-        // next pass sees a tunnel that is no longer live and frees the seat,
-        // which detaches.
-        if super::session::cur_failed(s) {
-            let _ = ws_queue_close(
-                &mut *st,
-                h3_idx as usize,
-                super::session::WS_CLOSE_SESSION_FAILED,
-            );
-            ci += 1;
-            continue;
+        if let Some(sl) = tunnel(s, idx).filter(|_| tunnel_live(s, ci)) {
+            read_tunnel(sl, Some(&mut *s));
         }
-        // Outbound: one envelope per seated tunnel per step; the drain routes
-        // by the envelope's own address, so any tunnel's step serves them all.
-        let _ = super::ws::ws_drain_fanout_input(s);
-        ci += 1;
+        if let Some(code) = super::ws::ws_must_close(s).filter(|_| tunnel_live(s, ci)) {
+            if let Some(sl) = tunnel(s, idx) {
+                close_tunnel(sl, code);
+            }
+        }
+        if tunnel_live(s, ci) {
+            // One envelope per seated tunnel per step; the drain routes by the
+            // envelope's own address, so any tunnel's step serves them all.
+            let _ = super::ws::ws_drain_fanout_input(s);
+        } else {
+            super::free_slot(s, ci);
+        }
     }
     s.server.cur_slot = saved;
-}
-
-/// Queue a CLOSE frame and end the tunnel.
-unsafe fn ws_queue_close(st: &mut H3State, idx: usize, code: u16) -> H3StreamOutcome {
-    let body = code.to_be_bytes();
-    ws_queue_frame(st, idx, super::super::wire::ws::OP_CLOSE, &body);
-    st.slots[idx].ws_active = false;
-    H3StreamOutcome::WebSocketClosed(code)
 }
 
 /// Feed one `mux` frame from the transport.
@@ -3487,7 +3715,15 @@ pub(crate) unsafe fn pump_mux_frame(
         return H3StreamOutcome::Ignored;
     }
     let session = mux::session_id(payload);
-    // Anything the transport delivers for a session is that session moving.
+    if matches!(
+        msg_type,
+        mux::MSG_MUX_SESSION_CREDIT | mux::MSG_MUX_STREAM_CREDIT
+    ) {
+        st.credit(session, msg_type, payload);
+        return H3StreamOutcome::SessionEvent;
+    }
+    // Anything else the transport delivers for a session is that session moving.
+    // Room is not: a peer can go on giving it and never ask for anything.
     if let Some(i) = session_slot(st, session) {
         st.sessions[i].progress_ms = s.server.now_ms;
     }
@@ -3533,16 +3769,7 @@ pub(crate) unsafe fn pump_mux_frame(
             if let Some(i) = session_slot(st, session) {
                 st.sessions[i].release();
             }
-            // Streams belonging to a session that no longer exists are
-            // released with it. Leaving them allocated would hold slots
-            // for a connection nothing can ever answer on.
-            let mut k = 0;
-            while k < MAX_H3_STREAMS {
-                if st.slots[k].allocated && st.slots[k].session_id == session {
-                    st.slots[k].release();
-                }
-                k += 1;
-            }
+            st.leave_session(session);
             return H3StreamOutcome::SessionEvent;
         }
         mux::MSG_MUX_PEER_IDENTITY => {
@@ -3569,9 +3796,11 @@ pub(crate) unsafe fn pump_mux_frame(
         // frame — either way there is no state to apply it to.
         return H3StreamOutcome::Ignored;
     };
-    if !st.sessions[si].is_h3 {
+    // One that has failed is only waited for to close.
+    if !st.sessions[si].is_h3 || st.sessions[si].conn_error != 0 {
         return H3StreamOutcome::Ignored;
     }
+    let stream = u64::from(handle);
 
     match msg_type {
         mux::MSG_MUX_STREAM_OPENED => {
@@ -3589,59 +3818,59 @@ pub(crate) unsafe fn pump_mux_frame(
             }
             let (flags, quic_id) = mux::stream_accepted_parts(body);
             if flags & mux::STREAM_FLAG_UNI != 0 {
-                // A peer unidirectional stream. What it IS is decided from
-                // its first bytes, which have not arrived yet — so it is
-                // registered and classified on its first RX.
-                return match peer_uni_alloc(&mut st.sessions[si], handle) {
-                    Some(_) => H3StreamOutcome::SessionEvent,
-                    None => H3StreamOutcome::SessionEvent,
+                uni_accepted(&mut st.sessions[si], &mut st.owed, handle);
+                return H3StreamOutcome::SessionEvent;
+            }
+            // A peer bidirectional stream is a request stream. One that is
+            // refused is told so at once (RFC 9114 §8.1): nothing was done with
+            // the request, so it may be made again elsewhere.
+            let closing = st.sessions[si].closing(st.draining);
+            let Some(i) = (!closing).then(|| st.open_slot(session, stream)).flatten() else {
+                st.owed
+                    .end(session, handle, H3_REQUEST_REJECTED, true, true);
+                return if closing {
+                    H3StreamOutcome::DrainRefused
+                } else {
+                    H3StreamOutcome::SlotsExhausted
                 };
+            };
+            // The transport's own stream identity, kept because GOAWAY and
+            // PRIORITY_UPDATE name streams by it and the opaque handle is not
+            // derivable from it.
+            st.slots[i].quic_stream_id = quic_id;
+            // GOAWAY must not take an accepted request back, so the boundary it
+            // will name is raised past this stream now rather than when the
+            // drain begins.
+            let next = quic_id.saturating_add(4);
+            if next > st.sessions[si].goaway_id {
+                st.sessions[si].goaway_id = next;
             }
-            // A peer bidirectional stream is a request stream. Reserve the
-            // slot now so a later RX cannot be refused while a stream that
-            // has already been announced is in flight.
-            match st.slot_for(session, u64::from(handle)) {
-                Some(i) => {
-                    // The transport's own stream identity, kept because
-                    // GOAWAY and PRIORITY_UPDATE name streams by it and
-                    // the opaque handle is not derivable from it.
-                    st.slots[i].quic_stream_id = quic_id;
-                    // GOAWAY must not take an accepted request back, so the
-                    // boundary it will name is raised past this stream now
-                    // rather than when the drain begins.
-                    let next = quic_id.saturating_add(4);
-                    if next > st.sessions[si].goaway_id {
-                        st.sessions[si].goaway_id = next;
-                    }
-                    H3StreamOutcome::Buffered
-                }
-                None if st.sessions[si].closing(st.draining) => H3StreamOutcome::DrainRefused,
-                None => H3StreamOutcome::SlotsExhausted,
-            }
+            H3StreamOutcome::Buffered
         }
         mux::MSG_MUX_STREAM_RX => {
             // Unidirectional first: a peer uni stream is registered under
             // its handle, and its bytes are the connection's control or
             // QPACK traffic rather than a request.
             if let Some(ui) = peer_uni_slot(&st.sessions[si], handle) {
-                if let Some(code) = uni_ingest(&mut st.sessions[si], ui, body) {
+                if let Some(code) = uni_receive(&mut st.sessions[si], &mut st.owed, ui, body) {
                     st.sessions[si].fail(code);
                     return H3StreamOutcome::ConnectionError(code);
                 }
                 return H3StreamOutcome::SessionEvent;
             }
-            pump_stream_in(st, s, session, u64::from(handle), body, false)
+            let Some(i) = st.slot_of(session, stream) else {
+                // Refused, or done with. What still comes was read.
+                st.owed.read(session, handle, body.len());
+                return H3StreamOutcome::Ignored;
+            };
+            pump_stream_in(st, s, i, body, false)
         }
         mux::MSG_MUX_STREAM_CLOSED => {
+            st.owed.peer_done(session, handle);
             // RFC 9114 §6.2.1: closing a critical stream is a connection
             // error. The connection depends on those streams for its whole
             // life, so a peer that ends one has ended the connection.
-            if let Some(ui) = peer_uni_slot(&st.sessions[si], handle) {
-                let critical = matches!(
-                    st.sessions[si].peer_uni[ui].role,
-                    UniRole::Control | UniRole::QpackEncoder | UniRole::QpackDecoder
-                );
-                st.sessions[si].peer_uni[ui] = PeerUni::empty();
+            if let Some(critical) = peer_uni_ended(&mut st.sessions[si], handle) {
                 if critical {
                     st.sessions[si].fail(H3_CLOSED_CRITICAL_STREAM);
                     return H3StreamOutcome::ConnectionError(H3_CLOSED_CRITICAL_STREAM);
@@ -3649,57 +3878,67 @@ pub(crate) unsafe fn pump_mux_frame(
                 return H3StreamOutcome::SessionEvent;
             }
             // The peer is done sending on a request stream. Any response
-            // already queued still drains and an exchange still finishes; a
-            // stream that never became a request is released.
-            if let Some(i) = st.slots.iter().position(|sl| {
-                sl.allocated && sl.session_id == session && sl.stream_id == u64::from(handle)
-            }) {
+            // already queued still drains and an exchange still finishes.
+            if let Some(i) = st.slot_of(session, stream) {
                 let sl = &mut st.slots[i];
                 sl.peer_fin = true;
-                let idle = sl.state == H3StreamState::HeadersRecv
-                    && !sl.have_request
-                    && sl.pending_out() == 0
-                    && sl.ack_owed == 0;
-                if idle {
-                    sl.release();
+                sl.stop_code = 0;
+                // Before the request was whole, or in the middle of a frame.
+                let short = sl.reads() && (sl.data_rem > 0 || sl.recv_hdr_len > 0);
+                if short || (sl.state == H3StreamState::HeadersRecv && !sl.have_request) {
+                    let code = H3_REQUEST_INCOMPLETE;
+                    sl.fail(code, super::super::exchange::abort::MALFORMED);
+                } else if sl.reads() && sl.length_broken(true) {
+                    sl.malformed(H3Error::MessageError);
+                } else if sl.ws_active && !sl.ws_fan_out {
+                    read_tunnel(sl, None);
                 }
+                sl.settle();
             }
             H3StreamOutcome::Ignored
         }
-        mux::MSG_MUX_STREAM_RESET | mux::MSG_MUX_STREAM_STOPPED => {
-            // The peer abandoned the stream, or asked us to stop producing
-            // on it. Either way the exchange is over: drop whatever was
-            // queued rather than spending the connection's capacity
-            // finishing a response nobody will read.
-            if let Some(ui) = peer_uni_slot(&st.sessions[si], handle) {
-                let critical = matches!(
-                    st.sessions[si].peer_uni[ui].role,
-                    UniRole::Control | UniRole::QpackEncoder | UniRole::QpackDecoder
-                );
-                st.sessions[si].peer_uni[ui] = PeerUni::empty();
+        mux::MSG_MUX_STREAM_RESET => {
+            st.owed.peer_done(session, handle);
+            if let Some(critical) = peer_uni_ended(&mut st.sessions[si], handle) {
                 if critical {
                     st.sessions[si].fail(H3_CLOSED_CRITICAL_STREAM);
                     return H3StreamOutcome::ConnectionError(H3_CLOSED_CRITICAL_STREAM);
                 }
                 return H3StreamOutcome::SessionEvent;
             }
-            if let Some(i) = st.slots.iter().position(|sl| {
-                sl.allocated && sl.session_id == session && sl.stream_id == u64::from(handle)
-            }) {
-                // Kept until its credit is returned and, for an exchange,
-                // until the application has been told (`pump_streams`).
+            if let Some(i) = st.slot_of(session, stream) {
+                // Its half is over, and with it a request that was not whole
+                // and a tunnel. An answer on its way still goes: the peer may
+                // have done no more than what it was asked for with a
+                // STOP_SENDING.
                 let sl = &mut st.slots[i];
-                #[cfg(feature = "app")]
-                if sl.app.open() && !sl.app.finished() {
-                    sl.abort_due = super::super::exchange::abort::PEER_GONE;
-                }
-                sl.state = H3StreamState::Discarding;
-                sl.closed_out = true;
                 sl.peer_fin = true;
-                sl.close_pending = false;
-                sl.send_off = sl.send_len;
-                sl.ack_owed = sl.ack_owed.saturating_add(sl.rx_len as u32);
-                sl.rx_len = 0;
+                sl.stop_code = 0;
+                if sl.reads() {
+                    let why = super::super::exchange::abort::PEER_GONE;
+                    sl.fail(H3_REQUEST_CANCELLED, why);
+                }
+                sl.settle();
+            }
+            H3StreamOutcome::SessionEvent
+        }
+        mux::MSG_MUX_STREAM_STOPPED => {
+            // The peer wants no answer, which ends this end's half: with a
+            // RESET_STREAM (RFC 9000 §3.5), and nothing more is made of a
+            // request that is still arriving.
+            if let Some(i) = st.slot_of(session, stream) {
+                let sl = &mut st.slots[i];
+                if !sl.closed_out {
+                    let why = super::super::exchange::abort::PEER_GONE;
+                    sl.fail(H3_REQUEST_CANCELLED, why);
+                }
+            }
+            H3StreamOutcome::SessionEvent
+        }
+        mux::MSG_MUX_STREAM_ERROR => {
+            // Something said on the stream did not go out, and nothing will.
+            if let Some(i) = st.slot_of(session, stream) {
+                st.slots[i].gone();
             }
             H3StreamOutcome::SessionEvent
         }
@@ -3724,7 +3963,8 @@ pub const H3_ALPN_TOKEN: &[u8] = b"h3";
 /// handles the first time the transport answered out of order.
 pub(crate) fn local_uni_opened(sess: &mut H3Session, handle: u32, status: u8) {
     let ok = status == mux::STATUS_OK;
-    for uni in [&mut sess.ctrl, &mut sess.qpack_enc, &mut sess.qpack_dec] {
+    for which in 0..3 {
+        let uni = sess.local_uni(which);
         if uni.state == LocalUniState::Opening {
             if ok {
                 uni.handle = handle;
@@ -3749,11 +3989,13 @@ fn build_local_settings(out: &mut [u8]) -> usize {
     // only static and literal fields. ENABLE_CONNECT_PROTOCOL is
     // advertised because a SERVER is the role permitted to (RFC 9220 §3);
     // it is what lets a client open a WebSocket tunnel.
-    let pairs: [(u64, u64); 4] = [
+    // H3_DATAGRAM goes with the transport parameter `quic` always sends.
+    let pairs: [(u64, u64); 5] = [
         (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
         (H3_SETTING_MAX_FIELD_SECTION_SIZE, LOCAL_MAX_FIELD_SECTION),
         (H3_SETTING_QPACK_BLOCKED_STREAMS, 0),
         (H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+        (H3_SETTING_H3_DATAGRAM, 1),
     ];
     let mut body = [0u8; 32];
     let n = build_h3_settings_payload(&pairs, &mut body);
@@ -3770,14 +4012,11 @@ fn build_local_settings(out: &mut [u8]) -> usize {
     hn + n
 }
 
-/// Re-drive any request that was held waiting for the peer's SETTINGS.
+/// Serve a request that was held waiting for the peer's SETTINGS, if they are
+/// here. `Some` when one was: there may be another.
 ///
-/// Without this a request that arrived before the control stream would sit
-/// in its slot forever: the bytes are all present, nothing further will
-/// arrive on that stream to trigger another parse, and the client waits
-/// for a response that is never rendered. The window is small and entirely
-/// real — the two streams are independent, so which lands first is a
-/// scheduling accident.
+/// The two streams are independent, so which lands first is an accident, and
+/// nothing further need arrive on the request's own.
 ///
 /// # Safety
 ///
@@ -3786,26 +4025,14 @@ pub(crate) unsafe fn retry_gated_streams(
     st: &mut H3State,
     s: &super::super::HttpState,
 ) -> Option<H3StreamOutcome> {
-    let mut k = 0;
-    while k < MAX_H3_STREAMS {
-        let ready = st.slots[k].allocated
-            && (st.slots[k].recv_hdr_len > 0 || st.slots[k].have_request)
-            && st.slots[k].pending_out() == 0
-            && st.slots[k].state == H3StreamState::HeadersRecv
-            && !st.slots[k].ws_active
-            && match session_slot(st, st.slots[k].session_id) {
-                Some(si) => !st.sessions[si].responses_gated(),
-                None => true,
-            };
-        if ready {
-            let (session, stream) = (st.slots[k].session_id, st.slots[k].stream_id);
-            // Re-parse from the bytes already held; nothing new is added.
-            let outcome = pump_stream_in(st, s, session, stream, &[], false);
+    for k in 0..MAX_H3_STREAMS {
+        let sl = &st.slots[k];
+        if sl.allocated && sl.have_request && sl.state == H3StreamState::HeadersRecv {
+            let outcome = dispatch_stream(st, s, k);
             if !matches!(outcome, H3StreamOutcome::Buffered) {
                 return Some(outcome);
             }
         }
-        k += 1;
     }
     None
 }
@@ -3823,8 +4050,8 @@ pub enum SessCommit {
     /// A preamble stream's open has been issued and is now outstanding.
     UniOpening(u8),
     /// A preamble stream's type prefix — and, on the control stream, the
-    /// SETTINGS frame that must be its first — has gone out.
-    UniReady(u8),
+    /// SETTINGS frame that must be its first — has gone out, in so many bytes.
+    UniReady(u8, usize),
     /// The GOAWAY naming the drain boundary has gone out.
     GoawaySent,
     /// The session close has gone out; the session is over.
@@ -3843,11 +4070,13 @@ pub enum SessCommit {
 pub enum H3Commit {
     /// A session-scoped frame from the session at this index.
     Session(usize, SessCommit),
+    /// Something owed for a stream without a slot.
+    Owed(Settles),
     /// The close refusing an unadmitted session has gone out; pop it.
     RefusedCloseSent,
-    /// The slot's RESET_STREAM has gone out; the slot is now free.
+    /// The slot's RESET_STREAM has gone out.
     ResetSent(usize),
-    /// The slot's close has gone out; the slot is now free.
+    /// The slot's close has gone out.
     CloseSent(usize),
     /// `take` response bytes have gone out from the slot's send buffer.
     /// `last` marks the chunk that empties it.
@@ -3870,19 +4099,14 @@ pub enum H3Commit {
 pub(crate) fn commit_session(sess: &mut H3Session, what: SessCommit) {
     match what {
         SessCommit::ConnError => sess.conn_error_pending = false,
-        SessCommit::UniOpening(which) => match which {
-            0 => sess.ctrl.state = LocalUniState::Opening,
-            1 => sess.qpack_enc.state = LocalUniState::Opening,
-            _ => sess.qpack_dec.state = LocalUniState::Opening,
-        },
-        SessCommit::UniReady(which) => match which {
-            0 => {
-                sess.ctrl.state = LocalUniState::Ready;
-                sess.settings_sent = true;
-            }
-            1 => sess.qpack_enc.state = LocalUniState::Ready,
-            _ => sess.qpack_dec.state = LocalUniState::Ready,
-        },
+        SessCommit::UniOpening(which) => sess.local_uni(which).state = LocalUniState::Opening,
+        SessCommit::UniReady(which, bytes) => {
+            let uni = sess.local_uni(which);
+            uni.state = LocalUniState::Ready;
+            uni.room.sent(bytes);
+            sess.room.sent(bytes);
+            sess.settings_sent |= which == 0;
+        }
         SessCommit::GoawaySent => sess.goaway_sent = true,
         SessCommit::Closed => sess.release(),
     }
@@ -3908,65 +4132,55 @@ pub fn commit_out(st: &mut H3State, what: H3Commit) {
             }
         }
         H3Commit::Session(si, w) => {
+            let session = st.sessions[si].session_id;
             commit_session(&mut st.sessions[si], w);
             st.sess_cursor = ((si + 1) % MAX_H3_SESSIONS) as u8;
+            if matches!(w, SessCommit::ConnError | SessCommit::Closed) {
+                st.leave_session(session);
+            }
         }
+        H3Commit::Owed(what) => st.owed.settle(what),
         H3Commit::DatagramSent(idx) => {
             st.datagrams[idx].occupied = false;
             st.datagram_cursor = ((idx + 1) % MAX_H3_SESSIONS) as u8;
         }
         H3Commit::ResetSent(idx) => {
-            st.slots[idx].release();
+            let code = st.slots[idx].reset_code;
+            st.slots[idx].close_half(code);
             st.emit_cursor = ((idx + 1) % MAX_H3_STREAMS) as u8;
         }
         H3Commit::CloseSent(idx) => {
-            // The response is complete. A request still arriving is read and
-            // dropped until the peer ends it — releasing the slot now would
-            // let its late bytes open a new request on the same stream.
-            let slot = &mut st.slots[idx];
-            slot.close_pending = false;
-            if slot.peer_fin {
-                slot.release();
-            } else {
-                // A stream already discarding asked the peer to stop when its
-                // response completed; any other asks now.
-                if slot.state != H3StreamState::Discarding {
-                    slot.stop_owed = true;
-                }
-                slot.closed_out = true;
-                slot.state = H3StreamState::Discarding;
-            }
+            // The response is complete, and a request still arriving is not
+            // wanted (RFC 9114 §4.1).
+            st.slots[idx].close_half(H3_NO_ERROR);
             st.emit_cursor = ((idx + 1) % MAX_H3_STREAMS) as u8;
         }
         H3Commit::AckSent { idx, bytes } => {
             st.slots[idx].ack_owed -= bytes;
+            st.slots[idx].settle();
         }
         H3Commit::StopSent(idx) => {
-            st.slots[idx].stop_owed = false;
+            st.slots[idx].stop_code = 0;
+            st.slots[idx].settle();
         }
         H3Commit::DataSent { idx, take, last } => {
-            st.slots[idx].send_off += take;
             st.emit_cursor = ((idx + 1) % MAX_H3_STREAMS) as u8;
-            if last {
-                if st.slots[idx].ws_active || st.slots[idx].webtransport_active {
-                    // A tunnel outlives its traffic: rewind the cursor
-                    // rather than releasing the slot, so the next frame
-                    // appends to an empty buffer.
-                    st.slots[idx].send_len = 0;
-                    st.slots[idx].send_off = 0;
-                } else {
-                    // The whole buffer is handed over. An application's
-                    // response may have more to come, which the next compose
-                    // appends to an empty buffer; it decides the close. Any
-                    // other response is whole, and the stream now owes its
-                    // close, which the next stage emits.
-                    if st.slots[idx].state == H3StreamState::AppOpen {
-                        st.slots[idx].send_len = 0;
-                        st.slots[idx].send_off = 0;
-                    } else {
-                        st.slots[idx].close_pending = true;
-                    }
-                }
+            if let Some(si) = session_slot(st, st.slots[idx].session_id) {
+                st.sessions[si].room.sent(take);
+            }
+            // The whole buffer is handed over. A tunnel outlives its traffic,
+            // and an application's response may have more to come, which is
+            // composed into an empty buffer. Any other response is whole, and
+            // the stream now owes its close.
+            let slot = &mut st.slots[idx];
+            slot.room.sent(take);
+            slot.send_off += take;
+            slot.waits_ms = None;
+            if last && (slot.ws_active || slot.state == H3StreamState::AppOpen) {
+                slot.send_len = 0;
+                slot.send_off = 0;
+            } else if last {
+                slot.close_pending = true;
             }
         }
     }
@@ -3991,18 +4205,11 @@ fn session_next_out(st: &H3State, out: &mut [u8]) -> Option<(usize, H3Commit)> {
     // client the table never admitted is waiting on a connection that will
     // never answer.
     if st.refused_len > 0 {
-        let session = st.refused_sessions[0];
-        let plen = mux::SESSION_ID_BYTES + 1 + mux::APP_ERROR_BYTES;
-        if out.len() >= FRAME_HDR + plen {
-            out[0] = mux::CMD_MUX_SESSION_CLOSE;
-            out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-            mux::put_session_id(&mut out[FRAME_HDR..], session);
-            out[FRAME_HDR + 4] = mux::STATUS_OK;
-            // H3_REQUEST_REJECTED (RFC 9114 §8.1): the peer may retry
-            // elsewhere; nothing it sent was processed.
-            out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&H3_REQUEST_REJECTED.to_le_bytes());
-            return Some((FRAME_HDR + plen, H3Commit::RefusedCloseSent));
-        }
+        // H3_REQUEST_REJECTED (RFC 9114 §8.1): the peer may retry elsewhere;
+        // nothing it sent was processed.
+        let (session, code) = (st.refused_sessions[0], H3_REQUEST_REJECTED);
+        let n = h3_transport::close(out, session, mux::STATUS_OK, code)?;
+        return Some((n, H3Commit::RefusedCloseSent));
     }
     for step in 0..MAX_H3_SESSIONS {
         let si = (st.sess_cursor as usize + step) % MAX_H3_SESSIONS;
@@ -4040,7 +4247,7 @@ pub(crate) fn session_has_live_stream(st: &H3State, si: usize) -> bool {
     let session = st.sessions[si].session_id;
     let mut k = 0;
     while k < MAX_H3_STREAMS {
-        if st.slots[k].holds_work() && st.slots[k].session_id == session {
+        if st.slots[k].allocated && st.slots[k].session_id == session {
             return true;
         }
         k += 1;
@@ -4056,6 +4263,14 @@ pub(crate) fn session_has_live_stream(st: &H3State, si: usize) -> bool {
 /// closing first leaves the peer unable to tell a graceful shutdown from a
 /// connection that died, which is the difference between a client that
 /// reconnects and one that reports its requests failed.
+///
+/// It follows at once. A close with STATUS_OK is in order: the transport tells the
+/// peer of it once the peer has all that was sent before, the last answers among
+/// it, and gives it [`mux::SESSION_CLOSE_FLUSH_MS`] for that at most.
+///
+/// So the GOAWAY need not wait for [`Room`] either. The transport keeps it until
+/// there is some, and nothing comes behind it on the session that would have to
+/// wait for that.
 ///
 /// A session whose control stream never opened has nothing to send GOAWAY on
 /// and goes straight to the close.
@@ -4087,16 +4302,8 @@ fn session_drain_out(sess: &H3Session, out: &mut [u8]) -> Option<(usize, SessCom
         return Some((FRAME_HDR + plen, SessCommit::GoawaySent));
     }
 
-    let plen = mux::SESSION_ID_BYTES + 1 + mux::APP_ERROR_BYTES;
-    if out.len() < FRAME_HDR + plen {
-        return None;
-    }
-    out[0] = mux::CMD_MUX_SESSION_CLOSE;
-    out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-    mux::put_session_id(&mut out[FRAME_HDR..], session);
-    out[FRAME_HDR + 4] = mux::STATUS_OK;
-    out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&0u64.to_le_bytes());
-    Some((FRAME_HDR + plen, SessCommit::Closed))
+    let n = h3_transport::close(out, session, mux::STATUS_OK, H3_NO_ERROR)?;
+    Some((n, SessCommit::Closed))
 }
 
 /// The per-session half of the above, shared with the client.
@@ -4107,8 +4314,8 @@ fn session_drain_out(sess: &H3Session, out: &mut [u8]) -> Option<(usize, SessCom
 /// role interoperating and the other not.
 ///
 /// Returns `None` when the session owes nothing right now, including while
-/// an open is outstanding: nothing else may go out on the session until
-/// the transport has answered it.
+/// an open is outstanding, which the transport has to answer before the next is
+/// asked for, and while the peer has no room for a stream's first bytes.
 ///
 /// Nothing is mutated here. The frame is staged into `out` and the state
 /// change it implies is returned as a [`SessCommit`] for the caller to
@@ -4123,25 +4330,17 @@ pub(crate) fn session_preamble_out(
     // connection can be trusted, so there is no point finishing a preamble
     // or a response first.
     if sess.conn_error_pending {
-        let code = sess.conn_error;
-        let plen = mux::SESSION_ID_BYTES + 1 + mux::APP_ERROR_BYTES;
-        if out.len() < FRAME_HDR + plen {
-            return None;
-        }
-        out[0] = mux::CMD_MUX_SESSION_CLOSE;
-        out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-        mux::put_session_id(&mut out[FRAME_HDR..], session);
-        out[FRAME_HDR + 4] = mux::STATUS_PROTOCOL_ERROR;
-        out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&code.to_le_bytes());
-        return Some((FRAME_HDR + plen, SessCommit::ConnError));
+        let status = mux::STATUS_PROTOCOL_ERROR;
+        let n = h3_transport::close(out, session, status, sess.conn_error)?;
+        return Some((n, SessCommit::ConnError));
     }
 
     // Preamble, in order: control, QPACK encoder, QPACK decoder.
     for which in 0..3usize {
-        let uni = match which {
-            0 => sess.ctrl,
-            1 => sess.qpack_enc,
-            _ => sess.qpack_dec,
+        let (uni, stream_type) = match which {
+            0 => (sess.ctrl, H3_UNI_STREAM_CONTROL),
+            1 => (sess.qpack_enc, H3_UNI_STREAM_QPACK_ENCODER),
+            _ => (sess.qpack_dec, H3_UNI_STREAM_QPACK_DECODER),
         };
         match uni.state {
             LocalUniState::Idle => {
@@ -4162,7 +4361,7 @@ pub(crate) fn session_preamble_out(
                 // SETTINGS frame that must be its first.
                 let mut body = [0u8; 64];
                 let mut n = 0usize;
-                let vn = encode_varint(uni.stream_type, &mut body[n..]);
+                let vn = encode_varint(stream_type, &mut body[n..]);
                 if vn == 0 {
                     return None;
                 }
@@ -4175,7 +4374,7 @@ pub(crate) fn session_preamble_out(
                     n += sn;
                 }
                 let plen = mux::STREAM_DATA_PREFIX + n;
-                if out.len() < FRAME_HDR + plen {
+                if out.len() < FRAME_HDR + plen || n > uni.room.left().min(sess.room.left()) {
                     return None;
                 }
                 out[0] = mux::CMD_MUX_STREAM_SEND;
@@ -4183,7 +4382,7 @@ pub(crate) fn session_preamble_out(
                 mux::put_session_id(&mut out[FRAME_HDR..], session);
                 mux::put_stream_id(&mut out[FRAME_HDR..], uni.handle);
                 out[FRAME_HDR + 8..FRAME_HDR + 8 + n].copy_from_slice(&body[..n]);
-                return Some((FRAME_HDR + plen, SessCommit::UniReady(which as u8)));
+                return Some((FRAME_HDR + plen, SessCommit::UniReady(which as u8, n)));
             }
             // Done, or the transport had no capacity for it. A refused
             // critical stream is not retried: the pool is fixed, so the
@@ -4274,12 +4473,15 @@ pub fn stage_next_out(st: &H3State, out: &mut [u8]) -> Option<(usize, H3Commit)>
     if out.len() <= hdr {
         return None;
     }
-    // Session-scoped work first. A response cannot precede the control
-    // stream that carries our SETTINGS: RFC 9114 §6.2.1 makes SETTINGS the
-    // first frame an endpoint sends, and a peer that receives a response
-    // beforehand is entitled to treat the connection as broken.
+    // Session-scoped work first: the sooner a client has the SETTINGS, the
+    // better (RFC 9114 §6.2.1). An answer passes them all the same while the
+    // transport opens the control stream or the client has no room on it, and a
+    // client takes them in either order, for streams arrive in any.
     if let Some(staged) = session_next_out(st, out) {
         return Some(staged);
+    }
+    if let Some((n, what)) = st.owed.next(out) {
+        return Some((n, H3Commit::Owed(what)));
     }
     for step in 0..MAX_H3_SESSIONS {
         let idx = (st.datagram_cursor as usize + step) % MAX_H3_SESSIONS;
@@ -4311,109 +4513,48 @@ pub fn stage_next_out(st: &H3State, out: &mut [u8]) -> Option<(usize, H3Commit)>
     // Credit owed back to the transport goes first: it is what lets the peer
     // send more, and a stream released with credit unreturned would shrink
     // the connection's window for good.
-    for step in 0..MAX_H3_STREAMS {
-        let idx = (st.emit_cursor as usize + step) % MAX_H3_STREAMS;
-        let slot = &st.slots[idx];
-        if !slot.allocated || slot.ack_owed == 0 {
-            continue;
-        }
-        let plen = mux::STREAM_DATA_PREFIX + 4;
-        if out.len() < FRAME_HDR + plen {
-            return None;
-        }
-        out[0] = mux::CMD_MUX_STREAM_ACK;
-        out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-        mux::put_session_id(&mut out[FRAME_HDR..], slot.session_id);
-        mux::put_stream_id(&mut out[FRAME_HDR..], slot.stream_id as u32);
-        out[FRAME_HDR + 8..FRAME_HDR + 12].copy_from_slice(&slot.ack_owed.to_le_bytes());
-        return Some((
-            FRAME_HDR + plen,
-            H3Commit::AckSent {
-                idx,
-                bytes: slot.ack_owed,
-            },
-        ));
+    if let Some((idx, sl, stream)) = st.owing(|sl| sl.ack_owed != 0) {
+        let bytes = sl.ack_owed;
+        let n = h3_transport::credit(out, sl.session_id, stream, bytes)?;
+        return Some((n, H3Commit::AckSent { idx, bytes }));
     }
 
     // A stream that broke a rule owes a RESET_STREAM before anything else:
     // whatever was queued on it is not going to be sent, and the peer needs
     // the reason rather than silence.
-    for step in 0..MAX_H3_STREAMS {
-        let idx = (st.emit_cursor as usize + step) % MAX_H3_STREAMS;
-        if !st.slots[idx].allocated || st.slots[idx].reset_code == 0 {
-            continue;
-        }
-        let (session, stream, code) = {
-            let slot = &st.slots[idx];
-            (slot.session_id, slot.stream_id as u32, slot.reset_code)
-        };
-        let plen = mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY;
-        if out.len() < FRAME_HDR + plen {
-            return None;
-        }
-        out[0] = mux::CMD_MUX_STREAM_RESET;
-        out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-        mux::put_session_id(&mut out[FRAME_HDR..], session);
-        mux::put_stream_id(&mut out[FRAME_HDR..], stream);
-        out[FRAME_HDR + 8..FRAME_HDR + 16].copy_from_slice(&code.to_le_bytes());
-        return Some((FRAME_HDR + plen, H3Commit::ResetSent(idx)));
+    if let Some((idx, sl, stream)) = st.owing(|sl| sl.reset_code != 0) {
+        let kind = mux::CMD_MUX_STREAM_RESET;
+        let n = h3_transport::end(out, kind, sl.session_id, stream, sl.reset_code)?;
+        return Some((n, H3Commit::ResetSent(idx)));
     }
 
-    // A stream whose response is complete while its request is not asks the
-    // peer to stop sending the rest (RFC 9114 §4.1.1: H3_NO_ERROR).
-    for step in 0..MAX_H3_STREAMS {
-        let idx = (st.emit_cursor as usize + step) % MAX_H3_STREAMS;
-        let slot = &st.slots[idx];
-        if !slot.allocated || !slot.stop_owed {
-            continue;
-        }
-        let plen = mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY;
-        if out.len() < FRAME_HDR + plen {
-            return None;
-        }
-        out[0] = mux::CMD_MUX_STREAM_STOP_SENDING;
-        out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-        mux::put_session_id(&mut out[FRAME_HDR..], slot.session_id);
-        mux::put_stream_id(&mut out[FRAME_HDR..], slot.stream_id as u32);
-        out[FRAME_HDR + 8..FRAME_HDR + 16].copy_from_slice(&H3_NO_ERROR.to_le_bytes());
-        return Some((FRAME_HDR + plen, H3Commit::StopSent(idx)));
+    // A stream this end is done with asks the peer to stop sending the rest.
+    if let Some((idx, sl, stream)) = st.owing(|sl| sl.stop_code != 0) {
+        let kind = mux::CMD_MUX_STREAM_STOP_SENDING;
+        let n = h3_transport::end(out, kind, sl.session_id, stream, sl.stop_code)?;
+        return Some((n, H3Commit::StopSent(idx)));
     }
 
     // A stream whose response has drained still owes its close: RFC 9114 has
     // the response END the stream, and `mux` says so with CMD_MUX_STREAM_CLOSE.
     // Without it the peer waits for more body until its idle timeout.
-    for step in 0..MAX_H3_STREAMS {
-        let idx = (st.emit_cursor as usize + step) % MAX_H3_STREAMS;
-        if st.slots[idx].close_pending && st.slots[idx].pending_out() == 0 {
-            let (session, stream) = {
-                let slot = &st.slots[idx];
-                (slot.session_id, slot.stream_id as u32)
-            };
-            let plen = mux::STREAM_DATA_PREFIX + 1;
-            if out.len() < FRAME_HDR + plen {
-                return None;
-            }
-            out[0] = mux::CMD_MUX_STREAM_CLOSE;
-            out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
-            mux::put_session_id(&mut out[FRAME_HDR..], session);
-            mux::put_stream_id(&mut out[FRAME_HDR..], stream);
-            out[FRAME_HDR + 8] = mux::STATUS_OK;
-            return Some((FRAME_HDR + plen, H3Commit::CloseSent(idx)));
+    if let Some((idx, sl, stream)) = st.owing(|sl| sl.close_pending && sl.pending_out() == 0) {
+        let plen = mux::STREAM_DATA_PREFIX + 1;
+        if out.len() < FRAME_HDR + plen {
+            return None;
         }
+        out[0] = mux::CMD_MUX_STREAM_CLOSE;
+        out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
+        mux::put_session_id(&mut out[FRAME_HDR..], sl.session_id);
+        mux::put_stream_id(&mut out[FRAME_HDR..], stream);
+        out[FRAME_HDR + 8] = mux::STATUS_OK;
+        return Some((FRAME_HDR + plen, H3Commit::CloseSent(idx)));
     }
 
-    for step in 0..MAX_H3_STREAMS {
-        let idx = (st.emit_cursor as usize + step) % MAX_H3_STREAMS;
-        let pending = st.slots[idx].pending_out();
-        if pending == 0 {
-            continue;
-        }
-        let take = pending.min(max_payload);
-        let (session, stream) = {
-            let slot = &st.slots[idx];
-            (slot.session_id, slot.stream_id as u32)
-        };
-        let last = take == pending;
+    if let Some((idx, sl, stream)) = st.owing(|sl| st.sendable(sl) != 0) {
+        let session = sl.session_id;
+        let take = st.sendable(sl).min(max_payload);
+        let last = take == sl.pending_out();
 
         let plen = mux::STREAM_DATA_PREFIX + take;
         out[0] = mux::CMD_MUX_STREAM_SEND;
@@ -4428,37 +4569,6 @@ pub fn stage_next_out(st: &H3State, out: &mut [u8]) -> Option<(usize, H3Commit)>
     None
 }
 
-// ----------------------------------------------------------------------
-// Stream-multiplexed pump
-// ----------------------------------------------------------------------
-//
-// The transport seam. Everything above is per-frame or per-request; this is
-// what a QUIC provider drives, and it is deliberately I/O-free: no syscalls, no
-// channels, no clock. A transport module hands it stream-addressed bytes and
-// takes stream-addressed bytes back, exactly as `ws_stream` does for WebSocket
-// frames, so the protocol logic stays testable without a socket and the
-// transport stays free of protocol knowledge.
-//
-// WHY THIS LIVES IN WAVE. `docs/specification.md` puts QUIC transport, streams
-// and packet protection in Fluxor, and HTTP/3 request/response semantics and
-// QPACK in Wave. Fluxor's `quic` module currently carries its own h3 dispatcher
-// as well — and its own comment records the cost: it "processes only the legacy
-// stream id 0 for request-bearing traffic", because its `extra_streams` table
-// is 6 slots of 256 bytes, "too small for full HEADERS+DATA flights". A single
-// in-flight request is not HTTP/3; multiplexing is the protocol's reason to
-// exist. This pump is per-stream from the start.
-
-/// Fluxor's `mux` contract — the multiplexed session surface, consumed
-/// verbatim rather than restated. `../fluxor/crates/fluxor-abi/src/contracts/net/mux.rs` names QUIC as its
-/// canonical provider and says exactly what this module needs: "a transport
-/// exposes many logical streams over one association" and "the app owns the
-/// protocol".
-///
-/// Frames share the `[msg_type u8][len u16 LE][payload]` TLV header with
-/// net_proto and the datagram surface, and the mux opcode range (0xB0..0xCF) is
-/// disjoint from theirs — which is why h3 needs no new ports: one channel pair
-/// carries both contracts unambiguously.
-/// `state` must point at a `module_state` buffer initialised by `module_new`.
 /// Decode and dispatch with an injected template-scratch bound, for host tests.
 ///
 /// # Safety
@@ -4545,8 +4655,8 @@ unsafe fn log_h3(s: &super::super::HttpState, msg: &[u8]) {
     super::super::dev_log(&*s.syscalls, 3, msg.as_ptr(), msg.len());
 }
 
-/// Fire the idle deadline on every session that has no request stream open
-/// and has received nothing for the keepalive limit.
+/// Keep every session's clock, and fire the idle deadline on one that has no
+/// request stream open and has had nothing to do for the keepalive limit.
 ///
 /// The limit is the server's (`keepalive_limit_ms`, pressure-aware), so an
 /// HTTP/3 session is held to exactly what an h1 keepalive or an h2
@@ -4554,35 +4664,27 @@ unsafe fn log_h3(s: &super::super::HttpState, msg: &[u8]) {
 /// alone: a stream is admitted work, and the stall clock for it is the
 /// stream's own transport-level flow. Counted as `conns_timeout_idle`.
 unsafe fn sweep_idle_sessions(s: &mut super::super::HttpState) {
-    let limit = super::keepalive_limit_ms(s) as u64;
-    if limit == 0 {
-        return;
-    }
+    let limit = u64::from(super::keepalive_limit_ms(s));
     let now = s.server.now_ms;
     let Some(st) = h3_state(s) else {
         return;
     };
-    let mut si = 0;
-    while si < MAX_H3_SESSIONS {
-        let sess = &st.sessions[si];
-        if sess.allocated
-            && sess.is_h3
-            && !sess.idle_close
-            && !st.draining
-            && !session_has_live_stream(st, si)
-            && now.saturating_sub(sess.progress_ms) >= limit
-        {
-            st.sessions[si].idle_close = true;
+    for si in 0..MAX_H3_SESSIONS {
+        if !st.sessions[si].allocated || !st.sessions[si].is_h3 {
+            continue;
+        }
+        let live = session_has_live_stream(st, si);
+        let sess = &mut st.sessions[si];
+        if live {
+            sess.progress_ms = now;
+        } else if limit == 0 || sess.closing(st.draining) {
+            continue;
+        } else if now.saturating_sub(sess.progress_ms) >= limit {
+            sess.idle_close = true;
             super::count_deadline(s, super::DeadlineKind::Idle);
-        } else if sess.allocated
-            && sess.is_h3
-            && !sess.idle_close
-            && !st.draining
-            && !session_has_live_stream(st, si)
-        {
+        } else {
             super::super::wake_after(s, sess.progress_ms, limit);
         }
-        si += 1;
     }
 }
 
@@ -4606,14 +4708,25 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
         s.server.requests_host_refused = s.server.requests_host_refused.wrapping_add(refused);
     }
     sweep_idle_sessions(s);
+    // What the templates are rendered from.
+    super::cache::drain_variables(s);
 
     // The application's records, for every stream at once.
     #[cfg(feature = "app")]
     super::app::drain_responses(s);
 
     // Ingress: drain everything available this step. A bounded loop, because
-    // the channel is bounded — this cannot spin.
+    // the channel is bounded — this cannot spin. What the next frame leaves
+    // owing must have a place, so it ends early when the transport takes nothing.
+    let mut unheard = false;
     loop {
+        let room = h3_state(s).is_some_and(|st| {
+            st.owed.has_room() && (st.refused_len as usize) < st.refused_sessions.len()
+        });
+        if !room && !egress(s) {
+            unheard = true;
+            break;
+        }
         let poll = (sys.channel_poll)(in_chan, super::super::POLL_IN);
         if poll <= 0 || (poll as u32 & super::super::POLL_IN) == 0 {
             break;
@@ -4656,126 +4769,33 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
             n,
         );
 
-        // QUIC DATAGRAMs are unreliable by design, but they still need a
-        // typed seam to the application: a DATAGRAM record naming the session.
-        // Dropped when nothing is wired or `request_out` is full — the transport
-        // promised nothing more.
         if msg_type == mux::MSG_MUX_DATAGRAM_RX {
             #[cfg(feature = "app")]
-            if n >= 4 {
-                let session_id = mux::session_id(&frame[..n]);
-                if let Some((context_id, data)) = h3_datagram::parse_quic_payload(&frame[4..n]) {
-                    use super::app::{app_origin, AppId};
-                    let id = AppId {
-                        origin: app_origin::QUIC,
-                        conn: session_id,
-                        stream: 0,
-                    };
-                    // Within the negotiated record bound, like every
-                    // record on `request_out`; one past it is dropped, as an
-                    // unreliable datagram may be.
-                    let mut rec = [0u8; super::super::exchange::RECORD_MAX];
-                    let limit = super::app::record_limit(s);
-                    if let Some(len) = super::super::exchange::write_datagram(
-                        &id.exchange_id(),
-                        context_id,
-                        data,
-                        &mut rec[..limit],
-                    ) {
-                        super::app::write_out(s, &rec[..len]);
-                    }
-                }
-            }
+            forward_datagram(s, &frame[..n]);
             continue;
         }
 
         let Some(st) = h3_state(s) else {
             return StepReturn::error(-1);
         };
-        let mut outcome = pump_mux_frame(st, s, msg_type, &frame[..n]);
-        // A session event may have been the peer's SETTINGS, which is what
-        // a request held back by `responses_gated` was waiting for.
-        if matches!(outcome, H3StreamOutcome::SessionEvent) {
-            if let Some(o) = retry_gated_streams(st, s) {
-                outcome = o;
-            }
-        }
-        if matches!(outcome, H3StreamOutcome::WebSocketUpgraded(_))
-            && msg_type == mux::MSG_MUX_STREAM_RX
-            && n >= mux::STREAM_DATA_PREFIX
-        {
-            let session = mux::session_id(&frame[..n]);
-            let stream = u64::from(mux::stream_id(&frame[..n]));
-            tunnel_seat(s, session, stream);
-        }
-        match outcome {
-            H3StreamOutcome::StreamError(e) => {
-                // Reset the stream with the RFC 9114 §8.1 code. The peer
-                // learns WHICH rule its request broke, rather than watching
-                // a stream go quiet — which it cannot distinguish from a
-                // slow server.
-                let _ = e;
-                log_h3(s, b"[http] h3 stream error");
-            }
-            H3StreamOutcome::ConnectionError(_) => {
-                // The session has already been failed; `session_next_out`
-                // emits the close carrying the code.
-                log_h3(s, b"[http] h3 connection error");
-            }
-            H3StreamOutcome::SlotsExhausted => log_h3(s, b"[http] h3 slots exhausted"),
-            H3StreamOutcome::DrainRefused => log_h3(s, b"[http] h3 draining - stream refused"),
-            H3StreamOutcome::ResponseTooLarge => log_h3(s, b"[http] h3 response too large"),
-            H3StreamOutcome::HandlerNotShared(_) => {
-                s.server.h3_handler_unavailable = s.server.h3_handler_unavailable.wrapping_add(1);
-                log_h3(s, b"[http] h3 501 - handler not served over h3")
-            }
-            H3StreamOutcome::PeerFieldLimit => {
-                s.server.h3_field_limit_refused = s.server.h3_field_limit_refused.wrapping_add(1);
-                log_h3(
-                    s,
-                    b"[http] h3 peer max_field_section_size too small to answer",
-                )
-            }
-            _ => {}
-        }
+        let outcome = pump_mux_frame(st, s, msg_type, &frame[..n]);
+        note_outcome(s, outcome);
+    }
+    // Requests that had to wait for the peer's SETTINGS.
+    while let Some(outcome) = h3_state(s).and_then(|st| retry_gated_streams(st, s)) {
+        note_outcome(s, outcome);
     }
 
     // The session anchor's control plane runs from here in h3 mode — the h1
     // server step, which pumps it otherwise, never runs — then the fan-out
-    // tunnels: seats released, frames across the seam, envelopes queued
-    // onto streams.
+    // tunnels: seats taken and released, frames across the seam, envelopes
+    // queued onto streams.
     super::session::pump(s);
     tunnel_pump(s);
     // Request streams: bodies past their ceiling answered, application
-    // exchanges moved on in both directions.
-    pump_streams(s);
-
-    // Egress: hand back as much as the channel will take, all-or-nothing per
-    // frame (a partial mux frame would desync the transport's reader).
-    loop {
-        let poll = (sys.channel_poll)(out_chan, super::super::POLL_OUT);
-        if poll <= 0 || (poll as u32 & super::super::POLL_OUT) == 0 {
-            s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
-            break;
-        }
-        let mut frame = [0u8; FRAME_HDR + mux::STREAM_DATA_PREFIX + mux::MUX_QUIC_STREAM_SEND_MAX];
-        let Some(st) = h3_state(s) else {
-            return StepReturn::error(-1);
-        };
-        let Some((n, what)) = stage_next_out(st, &mut frame) else {
-            break;
-        };
-        if (sys.channel_write)(out_chan, frame.as_ptr(), n) <= 0 {
-            // The write failed after the poll said ready — POLL_OUT reports
-            // capacity, not that a whole frame fits. Staging moved nothing,
-            // so the commit is simply not applied and the identical frame is
-            // staged again next step.
-            s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
-            break;
-        }
-        commit_out(st, what);
-        s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add((n - FRAME_HDR) as u32);
-    }
+    // exchanges moved on in both directions, clocks kept.
+    pump_streams(s, unheard);
+    egress(s);
 
     let Some(st) = h3_state(s) else {
         return StepReturn::error(-1);
@@ -4786,28 +4806,135 @@ pub(crate) unsafe fn step_mux(s: &mut super::super::HttpState) -> StepReturn {
     StepReturn::Continue
 }
 
+/// Count and log what a frame from the transport came to, or a request served.
+unsafe fn note_outcome(s: &mut super::super::HttpState, outcome: H3StreamOutcome) {
+    match outcome {
+        // The peer learns WHICH rule its request broke from the RFC 9114 §8.1
+        // code its stream is reset with, rather than watching the stream go
+        // quiet, which it cannot distinguish from a slow server.
+        H3StreamOutcome::StreamError(_) => log_h3(s, b"[http] h3 stream error"),
+        // The session has already been failed; `session_next_out` emits the
+        // close carrying the code.
+        H3StreamOutcome::ConnectionError(_) => log_h3(s, b"[http] h3 connection error"),
+        H3StreamOutcome::SlotsExhausted => log_h3(s, b"[http] h3 slots exhausted"),
+        H3StreamOutcome::DrainRefused => log_h3(s, b"[http] h3 draining - stream refused"),
+        H3StreamOutcome::ResponseTooLarge => log_h3(s, b"[http] h3 response too large"),
+        H3StreamOutcome::HandlerNotShared(_) => {
+            s.server.h3_handler_unavailable = s.server.h3_handler_unavailable.wrapping_add(1);
+            log_h3(s, b"[http] h3 501 - handler not served over h3")
+        }
+        H3StreamOutcome::PeerFieldLimit => {
+            s.server.h3_field_limit_refused = s.server.h3_field_limit_refused.wrapping_add(1);
+            log_h3(
+                s,
+                b"[http] h3 peer max_field_section_size too small to answer",
+            )
+        }
+        _ => {}
+    }
+}
+
+/// Hand a datagram from the peer to the application, as a DATAGRAM record of its
+/// session. Dropped when nothing is wired, `request_out` is full, or it is past
+/// the record bound: the transport promised nothing more.
+#[cfg(feature = "app")]
+unsafe fn forward_datagram(s: &mut super::super::HttpState, payload: &[u8]) {
+    use super::app::{app_origin, AppId};
+    if payload.len() < mux::SESSION_ID_BYTES {
+        return;
+    }
+    let conn = mux::session_id(payload);
+    let data = &payload[mux::SESSION_ID_BYTES..];
+    let Some((context_id, data)) = h3_datagram::parse_quic_payload(data) else {
+        return;
+    };
+    let Some(st) = h3_state(s) else {
+        return;
+    };
+    let Some(sess) = session_slot(st, conn)
+        .map(|si| &mut st.sessions[si])
+        .filter(|sess| sess.is_h3 && sess.conn_error == 0)
+    else {
+        return;
+    };
+    let stream = *sess.datagrams.get_or_insert_with(|| {
+        let number = s.server.app_gen_next;
+        s.server.app_gen_next = number.wrapping_add(1);
+        number
+    });
+    let id = AppId {
+        origin: app_origin::QUIC,
+        conn,
+        stream,
+    };
+    let mut rec = [0u8; super::super::exchange::RECORD_MAX];
+    let limit = super::app::record_limit(s);
+    if let Some(len) = super::super::exchange::write_datagram(
+        &id.exchange_id(),
+        context_id,
+        data,
+        &mut rec[..limit],
+    ) {
+        super::app::write_out(s, &rec[..len]);
+    }
+}
+
+/// Hand the transport as much of what there is for it as the channel takes,
+/// all-or-nothing per frame (a partial mux frame would desync the transport's
+/// reader). False when there is more than it took.
+unsafe fn egress(s: &mut super::super::HttpState) -> bool {
+    let sys = &*s.syscalls;
+    let out_chan = s.net_out_chan;
+    loop {
+        let poll = (sys.channel_poll)(out_chan, super::super::POLL_OUT);
+        if poll <= 0 || (poll as u32 & super::super::POLL_OUT) == 0 {
+            s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
+            return false;
+        }
+        let mut frame = [0u8; FRAME_HDR + mux::STREAM_DATA_PREFIX + mux::MUX_QUIC_STREAM_SEND_MAX];
+        let Some(st) = h3_state(s) else {
+            return true;
+        };
+        let Some((n, what)) = stage_next_out(st, &mut frame) else {
+            return true;
+        };
+        if (sys.channel_write)(out_chan, frame.as_ptr(), n) <= 0 {
+            // The write failed after the poll said ready — POLL_OUT reports
+            // capacity, not that a whole frame fits. Staging moved nothing,
+            // so the commit is simply not applied and the identical frame is
+            // staged again next step.
+            s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
+            return false;
+        }
+        commit_out(st, what);
+        s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add((n - FRAME_HDR) as u32);
+    }
+}
+
 /// Terminate what a drain cannot wait out, so the module can reach a state
 /// where nothing is owed.
 ///
 /// Two kinds of work never end on their own. A WebSocket tunnel is long-lived
 /// by construction, so waiting for the peer to close it is waiting forever; it
 /// is told `1001 going away`, which is what lets a client reconnect instead of
-/// reporting a broken connection. And a session this module owes nothing on —
+/// reporting a broken connection. One that is an application's ends with its
+/// stream, and the application is told. And a session this module owes nothing on —
 /// one that never negotiated HTTP/3, or one already closed with a connection
 /// error — is released rather than left holding the drain open for a peer that
 /// is not listening.
 ///
 /// # Safety
 ///
-/// `st` must be a live `H3State`; `ws_queue_close` writes through its slot
-/// buffers.
+/// `st` must be a live `H3State`; the CLOSE is written into its slots' buffers.
 unsafe fn begin_drain(st: &mut H3State) {
-    let mut idx = 0;
-    while idx < MAX_H3_STREAMS {
-        if st.slots[idx].allocated && st.slots[idx].ws_active && st.slots[idx].pending_out() == 0 {
-            ws_queue_close(st, idx, super::super::wire::ws::CLOSE_GOING_AWAY);
+    for sl in st.slots.iter_mut().filter(|sl| sl.allocated) {
+        if sl.tunnel_open() {
+            close_tunnel(sl, super::super::wire::ws::CLOSE_GOING_AWAY);
+        } else if sl.opens_session() && sl.reads() {
+            // The application's own, whose bytes this module knows nothing of.
+            let why = super::super::exchange::abort::DRAINING;
+            sl.fail(H3_NO_ERROR, why);
         }
-        idx += 1;
     }
     let mut si = 0;
     while si < MAX_H3_SESSIONS {
@@ -4831,7 +4958,7 @@ unsafe fn begin_drain(st: &mut H3State) {
 fn drained(st: &H3State) -> bool {
     let mut k = 0;
     while k < MAX_H3_STREAMS {
-        if st.slots[k].holds_work() {
+        if st.slots[k].allocated {
             return false;
         }
         k += 1;

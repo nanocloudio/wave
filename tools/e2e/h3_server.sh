@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # HTTP/3 end to end: aioquic -> Fluxor `quic` -> Wave `http`.
 #
-# The complement to `linux_graph_run.sh` (which does h1/h2 over TCP). Boots
+# The complement to `linux_graph.sh` (which does h1/h2 over TCP). Boots
 # examples/linux/wave_h3.yaml in a REAL Fluxor graph and drives it with
 # **aioquic** — an independent HTTP/3 implementation, no shared lineage with
 # either repository — so the verdict comes from an outside party rather than

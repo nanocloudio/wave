@@ -89,10 +89,15 @@ pub mod smtp_core;
 #[path = "../../common/smtp_core.rs"]
 pub mod smtp_core;
 use smtp_core::{
-    contains_nul, smtp_auth_plain, smtp_data, smtp_ehlo, smtp_mail_from, smtp_offers_auth_plain,
-    smtp_on_reply, smtp_phase_code, smtp_quit, smtp_rcpt_to, smtp_reply_accepts, smtp_reply_line,
-    smtp_reply_text, smtp_stuff, smtp_stuff_end, SmtpAuthPlan, SmtpCmd, SmtpPhase, SmtpStuff,
+    contains_nul, smtp_address_ok, smtp_auth_plain, smtp_data, smtp_ehlo, smtp_mail_from,
+    smtp_offers_auth_plain, smtp_on_reply, smtp_phase_code, smtp_quit, smtp_rcpt_to,
+    smtp_reply_accepts, smtp_reply_line, smtp_reply_text, smtp_stuff, smtp_stuff_end, SmtpAuthPlan,
+    SmtpCmd, SmtpPhase, SmtpStuff,
 };
+
+#[path = "../../common/dials.rs"]
+pub mod dials;
+use dials::{Dials, Unclaimed, DIALS_MOST};
 
 #[cfg(not(feature = "host-test"))]
 #[path = "../../common/smtp_wire.rs"]
@@ -122,8 +127,8 @@ use abi::contracts::secret;
 // rather than a wrong answer.
 use abi::contracts::net::net_proto::{
     self, CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
-    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED,
-    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA,
+    MSG_ERROR as NET_MSG_ERROR,
 };
 
 /// The port a dial takes when `authority` names none: SMTP submission's
@@ -322,6 +327,14 @@ struct SmtpState {
     /// to land in slot 0, leaking a transport slot per failure. Same split the
     /// HTTP client carries for the same reason.
     conn_present: u8,
+    /// The dials with no answer yet, those of submissions that are over
+    /// included.
+    dials: Dials,
+    /// This submission's dial.
+    dial: net_proto::DialId,
+    /// Connections still to be closed that are nobody's: what a dial given up
+    /// opened after all, and one whose CLOSE was refused.
+    unclaimed: Unclaimed<{ DIALS_MOST + 1 }>,
     tag: net_proto::RequesterTag,
     started_ms: u64,
     draining: u8,
@@ -1194,12 +1207,34 @@ unsafe fn drain_replies(s: &mut SmtpState, now: u64) {
     }
 }
 
-/// Close the transport connection, if one is open.
+/// Close the transport connection, if one is open. A refused CLOSE stays owed
+/// ([`close_unclaimed`]): the server would hold the session, and the transport
+/// the connection, until one of them tired of it.
 unsafe fn close_connection(s: &mut SmtpState) {
     if s.conn_present == 0 {
         return;
     }
-    let close = net_proto::close(s.conn_id, false);
+    if !write_close(s, s.conn_id, false) {
+        s.unclaimed.add(s.conn_id);
+    }
+    s.conn_id = 0;
+    s.conn_present = 0;
+}
+
+/// Close the connections that are nobody's, as far as the channel takes it.
+unsafe fn close_unclaimed(s: &mut SmtpState) {
+    while let Some(conn) = s.unclaimed.first() {
+        if !write_close(s, conn, true) {
+            return;
+        }
+        s.unclaimed.done(conn);
+    }
+}
+
+/// Ask the transport to close `conn`, at once (`abort`) or once all that was
+/// sent on it is delivered. Whether the channel took the request.
+unsafe fn write_close(s: &mut SmtpState, conn: u16, abort: bool) -> bool {
+    let close = net_proto::close(conn, abort);
     net_write_frame(
         &*s.syscalls,
         s.net_out,
@@ -1208,9 +1243,87 @@ unsafe fn close_connection(s: &mut SmtpState) {
         close.len(),
         s.nbuf.as_mut_ptr(),
         NET_BUF,
-    );
-    s.conn_id = 0;
-    s.conn_present = 0;
+    ) != 0
+}
+
+/// Whether this module has as many of the transport's connections as it may
+/// take without using them: one for each dial that has no answer yet, and those
+/// still to be closed.
+fn dials_spent(s: &SmtpState, now: u64) -> bool {
+    s.dials.out(now) + s.unclaimed.len() >= DIALS_MOST
+}
+
+/// The connection or the dial of the submission in hand failed.
+unsafe fn link_failed(s: &mut SmtpState, outcome: u8, line: &[u8]) {
+    if matches!(s.phase, SmtpPhase::Done | SmtpPhase::Failed) {
+        return;
+    }
+    let reached = s.phase;
+    s.phase = SmtpPhase::Failed;
+    s.errors = s.errors.wrapping_add(1);
+    // Never over an acceptance: a server that closes after taking the message
+    // has still taken it.
+    emit_result(s, outcome, reached);
+    emit_status(s, line);
+}
+
+/// Take one record off `net_in`, `payload` of it, `whole` when all of it was
+/// read. The lane may be shared, so what is on it is told apart by the dial or
+/// the connection it names, never by this module's phase.
+unsafe fn on_net_record(s: &mut SmtpState, msg: u8, payload: &[u8], whole: bool, now: u64) {
+    if let Some(answer) = s.dials.answer(s.tag, msg, payload) {
+        let mine = s.phase == SmtpPhase::Connecting && answer.is_for(s.dial);
+        match answer.result {
+            Ok(c) if mine => {
+                s.conn_id = c.conn_id;
+                s.conn_present = 1;
+                s.phase = SmtpPhase::Greet; // await 220
+                s.started_ms = now;
+            }
+            // The submission it was dialled for is over.
+            Ok(c) => s.unclaimed.add(c.conn_id),
+            Err(_) if mine => link_failed(s, SMTP_OUT_CONNECT_FAILED, b"smtp: network error\n"),
+            Err(_) => {}
+        }
+        return;
+    }
+    let ours = |s: &SmtpState, conn: u16| s.conn_present != 0 && conn == s.conn_id;
+    match msg {
+        NET_MSG_DATA => match net_proto::data_parts(payload) {
+            Some((conn, data)) if ours(s, conn) => {
+                let at = s.acc_len as usize;
+                let take = data.len().min(ACC_BUF - at);
+                s.acc[at..at + take].copy_from_slice(&data[..take]);
+                s.acc_len += take as u32;
+                drain_replies(s, now);
+                if !whole {
+                    // The stream has a hole, so the next reply is not to be had.
+                    link_failed(s, SMTP_OUT_CLOSED, b"smtp: network error\n");
+                }
+            }
+            _ => {}
+        },
+        NET_MSG_CLOSED => {
+            let Some((conn, kind)) = net_proto::closed_parts(payload) else {
+                return;
+            };
+            if kind != net_proto::CLOSED_PEER_FIN {
+                s.unclaimed.done(conn);
+            }
+            if ours(s, conn) {
+                link_failed(s, SMTP_OUT_CLOSED, b"smtp: connection closed\n");
+                // Its id is held for this module until it is given back.
+                close_connection(s);
+            }
+        }
+        NET_MSG_ERROR => match net_proto::error_parts(payload) {
+            Some((net_proto::ErrorOf::Conn(conn), _)) if ours(s, conn) => {
+                link_failed(s, SMTP_OUT_CLOSED, b"smtp: network error\n");
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 /// Retire a finished submission so the next one can start.
@@ -1373,6 +1486,8 @@ unsafe fn take_record(s: &mut SmtpState, now: u64) {
                 || h.flags & flag::BROADCAST != 0
                 || from.is_empty()
                 || h.target.is_empty()
+                || !smtp_address_ok(from)
+                || !smtp_address_ok(h.target)
                 // Somewhere to send it: the account's server, or the graph's.
                 // A field naming nothing is a malformed account, not a request
                 // to be sent as the graph.
@@ -1490,12 +1605,25 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // The dials of submissions that are over are answered in their own
+        // time, and each may take a connection of the transport's until then.
+        let waits = ready && dials_spent(s, now);
+        if waits {
+            ready = false;
+            if now.wrapping_sub(s.started_ms) > REPLY_TIMEOUT_MS {
+                emit_result(s, SMTP_OUT_TIMEOUT, s.phase);
+                emit_status(s, b"smtp: timeout\n");
+                s.phase = SmtpPhase::Failed;
+                s.errors = s.errors.wrapping_add(1);
+            }
+        }
+
         // Connect once a submission is in hand. Nothing to send yet — the
         // server speaks first (220 greeting), which flips us to Greet.
         if ready {
             // The authority was parsed at construction, or the account's host
-            // as it was read, so this always composes; the tag is what lets a
-            // fanned `net_out` hand this module only its own connection.
+            // as it was read, so this always composes.
+            let dial = s.dials.next(s.tag);
             let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
             let n = match dial_target(s) {
                 Some(target) => net_proto::write_connect_to(
@@ -1505,7 +1633,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         flags: 0,
                         port: s.dial_port,
                         target,
-                        requester_tag: s.tag,
+                        dial,
                     },
                 ),
                 None => 0,
@@ -1528,6 +1656,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             {
                 s.phase = SmtpPhase::Connecting;
                 s.started_ms = now;
+                s.dials.asked(now, dial);
+                s.dial = dial.id;
             }
         }
 
@@ -1537,94 +1667,17 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
                 }
-                let (msg, plen) = net_read_frame(sys, s.net_in, s.nbuf.as_mut_ptr(), NET_BUF);
+                let (msg, plen, sent) =
+                    net_read_frame_sized(sys, s.net_in, s.nbuf.as_mut_ptr(), NET_BUF);
                 if msg == 0 {
                     break;
                 }
                 let payload = core::slice::from_raw_parts(s.nbuf.as_ptr().add(NET_FRAME_HDR), plen);
-                match msg {
-                    NET_MSG_CONNECTED if s.phase == SmtpPhase::Connecting => {
-                        if let Some(c) =
-                            net_proto::connected_parts(payload).filter(|c| c.requester_tag == s.tag)
-                        {
-                            s.conn_id = c.conn_id;
-                            s.conn_present = 1;
-                            s.phase = SmtpPhase::Greet; // await 220
-                            s.started_ms = now;
-                        }
-                    }
-                    NET_MSG_DATA
-                        if !matches!(s.phase, SmtpPhase::Disconnected | SmtpPhase::Connecting) =>
-                    {
-                        if plen > 2 && net_proto::conn_id(payload) == s.conn_id {
-                            let data_len = plen - 2;
-                            let space = ACC_BUF - s.acc_len as usize;
-                            let take = if data_len < space { data_len } else { space };
-                            core::ptr::copy_nonoverlapping(
-                                payload.as_ptr().add(2),
-                                s.acc.as_mut_ptr().add(s.acc_len as usize),
-                                take,
-                            );
-                            s.acc_len += take as u32;
-                            drain_replies(s, now);
-                        }
-                    }
-                    NET_MSG_CLOSED if !matches!(s.phase, SmtpPhase::Disconnected) => {
-                        if plen >= 2
-                            && net_proto::conn_id(payload) == s.conn_id
-                            && !matches!(s.phase, SmtpPhase::Done)
-                        {
-                            s.phase = SmtpPhase::Failed;
-                            s.errors = s.errors.wrapping_add(1);
-                            // Never over an acceptance: a server that closes
-                            // after taking the message has still taken it.
-                            emit_result(s, SMTP_OUT_CLOSED, s.phase);
-                            emit_status(s, b"smtp: connection closed\n");
-                            s.conn_id = 0;
-                            s.conn_present = 0;
-                        }
-                    }
-                    NET_MSG_ERROR => {
-                        // A connect-phase failure is matched on the TAG ALONE:
-                        // the contract states its `conn_id` is meaningless (0
-                        // when the dial failed before a slot was allocated,
-                        // indistinguishable from a valid id 0). The
-                        // established-connection clause is gated on
-                        // `conn_present`, not on the phase — during
-                        // `Connecting` this module's `conn_id` is still
-                        // zero-initialised, so a peer's failed dial carrying
-                        // conn_id 0 would otherwise be claimed here.
-                        // The established clause additionally requires the
-                        // error to be UNTAGGED: a tagged error is some
-                        // module's connect failure, and its meaningless
-                        // conn_id colliding with ours must not read as our
-                        // established connection failing.
-                        let parts = net_proto::error_parts(payload);
-                        let connecting = s.phase == SmtpPhase::Connecting
-                            && parts.is_some_and(|(_, _, tag)| tag == s.tag);
-                        let established = s.conn_present != 0
-                            && parts.is_some_and(|(cid, _, tag)| {
-                                tag == net_proto::REQUESTER_TAG_NONE && cid == s.conn_id
-                            });
-                        if (connecting || established)
-                            && !matches!(s.phase, SmtpPhase::Done | SmtpPhase::Failed)
-                        {
-                            let outcome = if connecting {
-                                SMTP_OUT_CONNECT_FAILED
-                            } else {
-                                SMTP_OUT_CLOSED
-                            };
-                            let reached = s.phase;
-                            s.phase = SmtpPhase::Failed;
-                            s.errors = s.errors.wrapping_add(1);
-                            emit_result(s, outcome, reached);
-                            emit_status(s, b"smtp: network error\n");
-                        }
-                    }
-                    _ => {}
-                }
+                on_net_record(s, msg, payload, plen == sent, now);
             }
         }
+
+        close_unclaimed(s);
 
         // Feed the message to the wire while the server waits for it.
         pump_body(s, now);
@@ -1704,11 +1757,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             finish_op(s);
         }
 
-        // Quiescence means every result has been delivered and the CLOSE has
-        // been taken — not merely that the FSM reached a terminal phase.
-        // Reporting earlier tears the instance down with the one outcome it
-        // promised still in its own buffer, and with a CLOSE the peer never
-        // receives.
+        // Quiescence means every result has been delivered and the transport
+        // holds nothing for this module: every CLOSE has been taken, and every
+        // dial answered, for nobody else would close what it opens. Reporting
+        // earlier tears the instance down with the one outcome it promised
+        // still in its own buffer, and with a CLOSE the peer never receives.
         if s.draining == 1
             && s.res_owed == 0
             && s.status_len == 0
@@ -1716,26 +1769,18 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             && s.refusal == 0
             && s.ctl_len == 0
         {
-            if s.conn_present != 0 {
-                let close = net_proto::close(s.conn_id, false);
-                if net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                ) == 0
-                {
-                    return StepReturn::Continue;
+            close_connection(s);
+            if s.unclaimed.is_empty() {
+                if s.dials.out(now) == 0 {
+                    return StepReturn::Done;
                 }
-                s.conn_id = 0;
-                s.conn_present = 0;
+                wake_at(sys, now, s.dials.lost_at());
+                return StepReturn::Continue;
             }
-            return StepReturn::Done;
         }
-        arm_wake(s, now);
+        // The answer it waited for came after its dial was considered.
+        let turn = waits && !dials_spent(s, now);
+        arm_wake(s, now, turn);
         StepReturn::Continue
     }
 }
@@ -1746,12 +1791,13 @@ const WAIT_MAX_MS: u64 = 60_000;
 /// Arm what the next step waits on.
 ///
 /// Work this step left for the next: request records still unread, a credit
-/// grant decided after the records were taken, and the next span of a body
-/// once the last one went. Otherwise the module sleeps to the deadline of the
+/// grant decided after the records were taken, the next span of a body once
+/// the last one went, and a dial whose turn has come (`turn`). Otherwise the
+/// module sleeps to the deadline of the
 /// phase it is in: the account read, the connect or the reply awaited. A
 /// write a full channel refused wakes it when the channel drains, and an
 /// account the provider is still reading when the provider completes.
-unsafe fn arm_wake(s: &SmtpState, now: u64) {
+unsafe fn arm_wake(s: &SmtpState, now: u64, turn: bool) {
     let sys = &*s.syscalls;
     let takes = s.request_in >= 0 && s.response_out >= 0 && s.ctl_len == 0 && s.refusal == 0;
     let records = takes && {
@@ -1768,7 +1814,7 @@ unsafe fn arm_wake(s: &SmtpState, now: u64) {
         } else {
             s.chunk_len != 0 || s.more_body == 0
         };
-    if records || credit || body {
+    if records || credit || body || turn {
         dev_wake_self(sys);
         return;
     }
@@ -1776,15 +1822,20 @@ unsafe fn arm_wake(s: &SmtpState, now: u64) {
         return;
     }
     let budget = match s.phase {
-        SmtpPhase::Disconnected if s.res_produced == 0 && s.account_len != 0 => REPLY_TIMEOUT_MS,
+        SmtpPhase::Disconnected
+            if s.res_produced == 0 && (s.account_len != 0 || dials_spent(s, now)) =>
+        {
+            REPLY_TIMEOUT_MS
+        }
         SmtpPhase::Disconnected | SmtpPhase::Done | SmtpPhase::Failed => return,
         SmtpPhase::Connecting => CONNECT_TIMEOUT_MS,
         _ => REPLY_TIMEOUT_MS,
     };
     // A budget is exceeded once strictly more than it has passed.
-    let due = s.started_ms.saturating_add(budget + 1);
-    dev_wake_in(
-        sys,
-        (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
-    );
+    wake_at(sys, now, s.started_ms.saturating_add(budget + 1));
+}
+
+/// Step the module again at `at`, as `now` counts.
+unsafe fn wake_at(sys: &SyscallTable, now: u64, at: u64) {
+    dev_wake_in(sys, (at.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000);
 }

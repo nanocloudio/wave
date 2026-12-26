@@ -21,9 +21,9 @@ Three reasons:
   pacing must revisit that — folding RTCP in would downgrade the attestation
   for every graph that locks `rtp` today, and cost it admission to a
   variable-cadence domain it currently qualifies for.
-- **Its own cost.** `rtp.fmod` on rp2350 is the smallest artefact in the tree.
-  An always-on control plane roughly doubles it, on the target least able to
-  pay, for something an embedded transmitter may not want at all.
+- **Its own cost.** An always-on control plane takes flash and state on the
+  target least able to pay, for something an embedded transmitter may not want
+  at all.
 
 This is the split `jitter` already uses: a separate realtime adapter over
 `rtp`'s validated records.
@@ -35,27 +35,30 @@ record kinds:
 
 | Tag | Record | Emitted |
 | --- | --- | --- |
-| 1 `RX` | `[seq: u16 LE][rtp_ts: u32 LE]` | Once per accepted packet |
+| 3 `RX_META` | `[seq: u16 LE][rtp_ts: u32 LE][ssrc: u32 LE]` | Once per accepted packet |
 | 2 `TX` | `[packets: u32 LE][octets: u32 LE][rtp_ts: u32 LE]` | After each packet sent |
+
+Tag 1, a receive record without the SSRC, is read as well; `rtp` does not send
+it.
 
 Neither carries a wall-clock time, because `rtp` reads no clock; this module
 stamps time from its own.
 
-For the RX record that is **exact**. RFC 3550 §A.8 estimates jitter from a
+For the receive record that is **exact**. RFC 3550 §A.8 estimates jitter from a
 *difference of differences* — `D(i,j) = (Rj - Ri) - (Sj - Si)` — so a constant
 offset between `rtp` seeing a packet and this module reading the record cancels
 completely. What would not cancel is a *varying* offset, which is why the
 records are drained every step rather than in batches on a timer.
 
-For the TX record it is an **approximation, and a stated one**: a Sender
+For the transmit record it is an **approximation, and a stated one**: a Sender
 Report's NTP/RTP pair is read as "these two were simultaneous", and here they
 are simultaneous to within one scheduler pass rather than exactly.
 
 The link is best-effort on `rtp`'s side: a record the channel cannot take is
 dropped and counted, never retried. Media must not stall because a report
-consumer fell behind. A dropped RX record perturbs a smoothed estimate; a
-dropped TX record costs nothing at all, because it is a latest-value that the
-next packet supersedes.
+consumer fell behind. A dropped receive record perturbs a smoothed estimate; a
+dropped transmit record costs nothing at all, because it is a latest-value that
+the next packet supersedes.
 
 A record whose tag this module does not know **stops the drain** rather than
 being skipped. Its length is unknown, so skipping it would misalign every
@@ -68,7 +71,7 @@ jitter, the failure mode hardest to notice.
 | --- | --- | --- | --- | --- |
 | `net_in` | 0 | input | `OctetStream` | `MSG_DG_BOUND` / `MSG_DG_RX_FROM` |
 | `net_out` | 0 | output | `OctetStream` | `CMD_DG_BIND` / `CMD_DG_SEND_TO` |
-| `rtp_stats` | 1 | input | `OctetStream` | `[seq: u16 LE][rtp_ts: u32 LE]` from `rtp`'s out[2] |
+| `rtp_stats` | 1 | input | `OctetStream` | The records above, from `rtp`'s out[2] |
 | `reports_out` | 1 | output | `OctetStream` | What the peer reported about **our** stream |
 
 ## Parameters
@@ -76,18 +79,22 @@ jitter, the failure mode hardest to notice.
 | Id | Name | Default | Meaning |
 | --- | --- | --- | --- |
 | 1 | `port` | 5005 | Local RTCP port (RFC 3550 §11: RTP's port + 1) |
-| 2 | `peer_ip` | 0 | u32 LE of the peer's IPv4 address; zero sends nothing |
-| 3 | `peer_port` | 5005 | The peer's RTCP port |
 | 4 | `ssrc` | `0x46585254` | This participant's synchronisation source |
 | 5 | `cname` | `wave@rt` | Canonical name carried in every compound |
 | 6 | `bandwidth_bps` | 64000 | Session bandwidth the §6.2 interval divides |
+| 7 | `ntp_epoch_offset_s` | 0 | Seconds from the local clock's zero to the NTP epoch; zero leaves a local timebase (below) |
+| 8 | `clock_rate_hz` | 8000 | RTP clock rate of the stream reported on; it must match what `rtp` carries |
+| 13 | `authority` | (none) | Where the reports go, as `host[:port]`, port 5005: a DNS name or a v4 literal. Without one nothing is sent |
+
+Ids 2, 3 and 9 to 12 are closed — the ids are wire positions, so a gap stays a
+gap rather than being reused.
 
 ## What it sends
 
 One compound per interval: a report, then `SDES(CNAME)` — the minimum §6.1
 admits.
 
-**Which report depends on whether this participant has sent media.** A TX
+**Which report depends on whether this participant has sent media.** A transmit
 record makes it a Sender Report, carrying the NTP/RTP pair and the packet and
 octet counts §6.4.1 defines; without one it is a Receiver Report. That is the
 whole of §6.4's split: only a participant that has transmitted has a timestamp
@@ -162,5 +169,6 @@ Not implemented: SDES items beyond CNAME, APP packets beyond being skipped, RFC 
 and the full §6.3 membership/reconsideration algorithm — the interval here
 assumes the two-party session `rtp` and `sip` compose.
 
-**Nothing here encrypts.** SRTCP is a separate mechanism and its absence is
-stated, not implied.
+**Nothing here encrypts.** Reports travel in the clear and this module takes no
+key. SRTCP is the network path's to apply, as SRTP is for the media
+(`docs/specification.md`).

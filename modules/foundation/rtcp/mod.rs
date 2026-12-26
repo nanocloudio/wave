@@ -19,8 +19,8 @@
 //!
 //! **What this module is not.** It decides nothing. Rate adaptation, call
 //! teardown on a BYE, and quality policy read these numbers and act; this
-//! module produces them. Nothing here encrypts — SRTCP is a separate mechanism
-//! and its absence is stated, not implied.
+//! module produces them. Nothing here encrypts: reports travel in the clear,
+//! and SRTCP is the network path's to apply, where the keys are held.
 //!
 //! Ports:  net_in/net_out (the RTCP datagram surface), rtp_stats (in[1], from
 //!         `rtp`'s out[2]), reports_out (out[1], what the peer said about us).
@@ -71,13 +71,6 @@ use rtcp_core::{
     rtcp_write_rr, rtcp_write_sdes_cname, rtcp_write_sr, write_rtcp_report_record, RtcpPacket,
     RtcpReceiverStats, RtcpReportBlock, RtcpSenderInfo, RTCP_PT_BYE, RTCP_PT_RR, RTCP_PT_SR,
 };
-
-#[cfg(not(feature = "host-test"))]
-#[path = "../../common/srtp_core.rs"]
-pub mod srtp_core;
-#[cfg(feature = "host-test")]
-#[path = "../../common/srtp_core.rs"]
-pub mod srtp_core;
 
 const NET_BUF: usize = 1600;
 const MSG_BUF: usize = 1536;
@@ -162,18 +155,6 @@ struct RtcpState {
     pub(crate) nacks_received: u32,
     pub(crate) plis_received: u32,
 
-    /// Optional SRTCP AES-128-GCM context. Keys are installed by the DTLS
-    /// owner through the same bounded parameter path as RTP; index and replay
-    /// state stay local to this RTCP association.
-    srtp_key: [u8; 16],
-    srtp_salt: [u8; 12],
-    srtp_set: u8,
-    dtls_export: [u8; 56],
-    dtls_export_set: u8,
-    dtls_role: u8,
-    srtcp_index: u32,
-    srtcp_replay: srtp_core::SrtpReplay,
-
     msg: [u8; MSG_BUF],
     net_buf: [u8; NET_BUF],
 
@@ -184,26 +165,6 @@ struct RtcpState {
     draining: u8,
 }
 
-fn install_dtls_export(s: &mut RtcpState) {
-    if s.dtls_export_set == 0 {
-        return;
-    }
-    let (key_off, salt_off) = if s.dtls_role == 0 { (0, 32) } else { (16, 44) };
-    let mut master_key = [0u8; 16];
-    let mut master_salt = [0u8; 12];
-    master_key.copy_from_slice(&s.dtls_export[key_off..key_off + 16]);
-    master_salt.copy_from_slice(&s.dtls_export[salt_off..salt_off + 12]);
-    srtp_core::derive_aead_key_salt(
-        &master_key,
-        &master_salt,
-        3,
-        5,
-        &mut s.srtp_key,
-        &mut s.srtp_salt,
-    );
-    s.srtp_set = 1;
-}
-
 /// The port the peer's authority takes when it names none.
 const DEFAULT_PEER_PORT: u16 = 5005;
 
@@ -212,7 +173,7 @@ fluxor_rt::define_params! {
 
     1, port, u16, 5005
         => |s, d, len| { s.port = p_u16(d, len, 0, 5005); };
-    // Tags 2 and 3 are retired; the next allocation is 14.
+    // Tags 2, 3 and 9 to 12 are retired; the next allocation is 14.
     13, authority, str, 0
         => |s, d, len| { s.peer.set(core::slice::from_raw_parts(d, len)); };
     4, ssrc, u32, 0x46585254
@@ -229,23 +190,6 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.ntp_epoch_offset_s = p_u32(d, len, 0, 0); };
     8, clock_rate_hz, u32, 8000
         => |s, d, len| { s.clock_rate_hz = p_u32(d, len, 0, 8_000).max(1); };
-    9, srtp_key, u8, 0 => |s, d, len| {
-        if len == 16 { unsafe { core::ptr::copy_nonoverlapping(d, s.srtp_key.as_mut_ptr(), 16); } }
-    };
-    10, srtp_salt, u8, 0 => |s, d, len| {
-        if len == 12 { unsafe { core::ptr::copy_nonoverlapping(d, s.srtp_salt.as_mut_ptr(), 12); s.srtp_set = 1; } }
-    };
-    11, dtls_srtp_export, u8, 0 => |s, d, len| {
-        if len == 56 {
-            unsafe { core::ptr::copy_nonoverlapping(d, s.dtls_export.as_mut_ptr(), 56); }
-            s.dtls_export_set = 1;
-            install_dtls_export(s);
-        }
-    };
-    12, dtls_srtp_role, u8, 0 => |s, d, len| {
-        s.dtls_role = p_u8(d, len, 0, 0).min(1);
-        install_dtls_export(s);
-    };
 }
 
 fluxor_rt::module_facts! { state: RtcpState }
@@ -306,14 +250,6 @@ pub unsafe extern "C" fn module_new(
         s.last_sr_ntp = 0;
         s.last_sr_at_ms = 0;
         s.report_owed = 0;
-        s.srtp_key = [0; 16];
-        s.srtp_salt = [0; 12];
-        s.srtp_set = 0;
-        s.dtls_export = [0; 56];
-        s.dtls_export_set = 0;
-        s.dtls_role = 0;
-        s.srtcp_index = 0;
-        s.srtcp_replay = srtp_core::SrtpReplay::new();
         s.reports_sent = 0;
         s.reports_received = 0;
         s.dropped = 0;
@@ -530,23 +466,7 @@ unsafe fn send_report(s: &mut RtcpState, now: u64) {
     };
     at += added;
 
-    let send_len = if s.srtp_set != 0 {
-        let Some(n) = srtp_core::protect_srtcp_aes128_gcm(
-            &s.srtp_key,
-            &s.srtp_salt,
-            &mut out,
-            at,
-            s.srtcp_index,
-        ) else {
-            return;
-        };
-        s.srtcp_index = s.srtcp_index.wrapping_add(1) & 0x7fff_ffff;
-        n
-    } else {
-        at
-    };
-
-    let sent = send_to_peer(s, out.as_ptr(), send_len);
+    let sent = send_to_peer(s, out.as_ptr(), at);
     if sent != 0 {
         s.reports_sent = s.reports_sent.wrapping_add(1);
     }
@@ -751,23 +671,6 @@ unsafe fn pump_net(s: &mut RtcpState, now: u64) {
     s.peer.learn(ip);
     let data_len = raw_len.min(MSG_BUF);
     core::ptr::copy_nonoverlapping(data_ptr, s.msg.as_mut_ptr(), data_len);
-    let data_len = if s.srtp_set != 0 {
-        let Some((plain_len, index)) = srtp_core::unprotect_srtcp_aes128_gcm(
-            &s.srtp_key,
-            &s.srtp_salt,
-            &mut s.msg[..data_len],
-        ) else {
-            s.dropped = s.dropped.wrapping_add(1);
-            return;
-        };
-        if !s.srtcp_replay.accept(index as u64) {
-            s.dropped = s.dropped.wrapping_add(1);
-            return;
-        }
-        plain_len
-    } else {
-        data_len
-    };
     if !rtcp_is_plausible(&s.msg[..data_len]) {
         s.dropped = s.dropped.wrapping_add(1);
         return;

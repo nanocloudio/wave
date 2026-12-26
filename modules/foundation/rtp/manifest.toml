@@ -54,8 +54,8 @@ max_payload = 4096
 name = "net_out"
 direction = "output"
 content_type = "NetProto"
-# A datagram of the largest packet sent (header, `TX_MTU`, SRTP tag and a
-# TURN envelope) under the longest named destination fits it.
+# A datagram of the largest packet sent (header, `TX_MTU` and a TURN
+# envelope) under the longest named destination fits it.
 max_record = 1603
 
 # Validated receive records (out[1]): metadata-bearing `[seq,timestamp,ssrc,PT,

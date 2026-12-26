@@ -25,8 +25,9 @@
 
 use super::routes::{HANDLER_FS_FILE, HANDLER_FS_LIST};
 
+use super::super::heap_realloc;
 use super::{
-    dev_log, fmt_u32_raw, heap_realloc, log, p_u16, p_u32, p_u8, HttpState, DEFAULT_BODY_POOL_SIZE,
+    dev_log, fmt_u32_raw, log, p_u16, p_u32, p_u8, HttpState, DEFAULT_BODY_POOL_SIZE,
     MAX_CONTENT_TYPE, MAX_DYN_PREFIX, MAX_FS_PATH, MAX_PATH, MAX_ROUTES, TABLE_VOLUME_MAX,
 };
 use fluxor_abi::answer;

@@ -16,9 +16,10 @@
 
 use super::super::connection::net_proto::Target;
 use super::super::route_key;
+use super::super::wire::h1;
 use super::{
-    cur_slot, dyn_field, dyn_u32, HttpState, TableSink, MAX_CONTENT_TYPE, MAX_DYN_KEY,
-    MAX_DYN_ROUTES, MAX_FS_PATH, MAX_PATH, MAX_ROUTE_BACKENDS,
+    cur_slot, dyn_field, dyn_u32, HttpState, ServerState, TableSink, MAX_CONTENT_TYPE, MAX_DYN_KEY,
+    MAX_DYN_ROUTES, MAX_FS_PATH, MAX_PATH, MAX_ROUTES, MAX_ROUTE_BACKENDS,
 };
 
 // ── Handler kinds (stored in Route.handler) ───────────────────────────────
@@ -152,112 +153,144 @@ pub(crate) unsafe fn match_route(s: &HttpState) -> i8 {
     match_route_path(s, cur.req_path.as_ptr(), cur.req_path_len as usize)
 }
 
+/// How much of a request's target is its path: what stands before the query.
+///
+/// # Safety
+/// `target` must be valid for `len` bytes.
+pub(crate) unsafe fn path_before_query(target: *const u8, len: usize) -> usize {
+    let mut n = 0usize;
+    while n < len && *target.add(n) != b'?' {
+        n += 1;
+    }
+    n
+}
+
+impl Route {
+    fn path(&self) -> &[u8] {
+        &self.path[..usize::from(self.path_len)]
+    }
+
+    /// Whether the route takes what lies below its path too, and not that path
+    /// alone.
+    ///
+    /// One that ends in `/` does (`/api/` takes `/api/foo`), except a bare `/`:
+    /// it would swallow every path nothing else matches, `/favicon.ico` for one,
+    /// and answer it with the wrong body. An application route has no body of its
+    /// own to be wrong with, so there a bare `/` is everything. A directory
+    /// listing serves the files of the directory below its path, however that is
+    /// written.
+    fn takes_below(&self) -> bool {
+        match self.path() {
+            [.., b'/'] => self.path_len > 1 || self.handler == HANDLER_APP,
+            _ => self.handler == HANDLER_FS_LIST,
+        }
+    }
+
+    /// How well the route fits the path of `target` as the most lenient of
+    /// servers reads it ([`h1::LenientPath`]): not at all is 0, below its own path
+    /// is more the longer that is, and the same path is the most.
+    #[inline(never)]
+    fn lenient_fit(&self, target: &[u8]) -> usize {
+        match h1::lies_under(target, self.path()) {
+            _ if self.path_len == 0 => 0,
+            Some((_, true)) => usize::MAX,
+            Some((len, false)) if self.takes_below() => len,
+            _ => 0,
+        }
+    }
+}
+
+/// The static routes there are.
+fn fixed_routes(server: &ServerState) -> &[Route] {
+    &server.routes[..usize::from(server.route_count).min(MAX_ROUTES)]
+}
+
 /// Path-based variant of `match_route` for callers that need to
 /// resolve a route without mutating `cur_slot.req_path` first
 /// (notably H2's `needs_exclusive_for_request`, which must check
 /// the same matching rules dispatch will apply but is called
 /// before the active slot is committed to a particular stream's
 /// path). Returns the route index, or -1 if no route matches.
+///
+/// A route's own path wins outright, then the longest that takes what lies
+/// below it ([`Route::takes_below`]); ties go to the lower index. A route names
+/// a path and the query is no part of it: `/api?timeout=32s`, the form a
+/// Kubernetes client uses for discovery, is a request for `/api`.
+///
+/// # Safety
+/// `req` must be valid for `plen` bytes.
 pub(crate) unsafe fn match_route_path(s: &HttpState, req: *const u8, plen: usize) -> i8 {
-    // Routes are exact-match by default. A route that ends in '/' is
-    // treated as a prefix match (so `/api/` matches `/api/foo`), but a
-    // bare `/` is exact-only — otherwise it would swallow every
-    // unmatched path including `/favicon.ico`, returning the wrong
-    // body on requests that should have 404'd. Among prefix-eligible
-    // candidates the longest-matching wins; ties resolve to the lower
-    // index. Returns -1 when no route matches → caller returns 404.
-    // A route names a PATH; the query is not part of it. `/api?timeout=32s`
-    // is a request for `/api` — the form a Kubernetes client uses for
-    // discovery — so matching stops at the first `?`.
-    let mut q = 0usize;
-    while q < plen && *req.add(q) != b'?' {
-        q += 1;
-    }
-    let plen = q;
-    let mut best: i8 = -1;
-    let mut best_len: usize = 0;
-    let mut i = 0u8;
-    while (i as usize) < s.server.route_count as usize {
-        let route = &*s.server.routes.as_ptr().add(i as usize);
-        let rlen = route.path_len as usize;
-        if rlen == 0 {
-            i += 1;
+    let path = core::slice::from_raw_parts(req, path_before_query(req, plen));
+    let mut best = -1i8;
+    let mut best_len = 0usize;
+    for (i, route) in fixed_routes(&s.server).iter().enumerate() {
+        let own = route.path();
+        if own.is_empty() || !path.starts_with(own) {
             continue;
         }
-        let path_ptr = route.path.as_ptr();
-        // Exact match wins outright.
-        if rlen == plen {
-            let mut j = 0;
-            let mut ok = true;
-            while j < rlen {
-                if *req.add(j) != *path_ptr.add(j) {
-                    ok = false;
-                    break;
-                }
-                j += 1;
-            }
-            if ok {
-                return i as i8;
-            }
+        let below = &path[own.len()..];
+        if below.is_empty() {
+            return i as i8;
         }
-        // Prefix match: requires the route path to end with '/' AND
-        // the request to be strictly longer. Skips short root '/'.
-        //
-        // ...except for HANDLER_APP, where a bare `/` IS a catch-all. The
-        // exclusion exists because a bare `/` static route would swallow
-        // `/favicon.ico` and answer it with the wrong body — a hazard that
-        // needs a route to have a fixed body in the first place. An
-        // application route has none: it forwards the path and the
-        // application decides, so "everything under /" is a coherent and
-        // useful configuration rather than an accident.
-        let route_is_prefix =
-            (rlen >= 2 || route.handler == HANDLER_APP) && *path_ptr.add(rlen - 1) == b'/';
-        if route_is_prefix && plen > rlen && rlen > best_len {
-            let mut j = 0;
-            let mut ok = true;
-            while j < rlen {
-                if *req.add(j) != *path_ptr.add(j) {
-                    ok = false;
-                    break;
-                }
-                j += 1;
-            }
-            if ok {
-                best = i as i8;
-                best_len = rlen;
-            }
+        // Whole segments: what follows is `/` and a name, unless the route's own
+        // path has the `/` already.
+        let apart = own.ends_with(b"/") || (below[0] == b'/' && below.len() > 1);
+        if apart && own.len() > best_len && route.takes_below() {
+            best = i as i8;
+            best_len = own.len();
         }
-        // HANDLER_FS_LIST routes implicitly serve individual files at
-        // `<route_path>/<filename>` (in addition to the JSON listing
-        // they serve at the exact route path). The implicit-prefix
-        // matcher fires only when the route path does NOT already
-        // end in '/' (otherwise the explicit-prefix branch above
-        // covers it) and the next byte after the prefix is '/'
-        // (the listing-vs-file separator). The handler decides the
-        // listing-vs-file split based on whether req == route_path.
-        if !route_is_prefix
-            && route.handler == HANDLER_FS_LIST
-            && plen > rlen + 1
-            && rlen > best_len
-            && *req.add(rlen) == b'/'
-        {
-            let mut j = 0;
-            let mut ok = true;
-            while j < rlen {
-                if *req.add(j) != *path_ptr.add(j) {
-                    ok = false;
-                    break;
-                }
-                j += 1;
-            }
-            if ok {
-                best = i as i8;
-                best_len = rlen;
-            }
-        }
-        i += 1;
     }
     best
+}
+
+/// Whether some server reads the path of `target` as one that another route
+/// takes ahead of the one it goes by here: the static route `fixed` or, when
+/// that is negative, row `row` of the dynamic table.
+///
+/// A route is matched on the path as it is written. `/admin;x`, `/admin%2fx` and
+/// `//admin` are not under `/admin` then, and to some server or other each of
+/// them is. Relayed by the route that does take them, `/` say, they would reach
+/// that server past whatever the route for `/admin` puts in front of it.
+#[inline(never)]
+pub(crate) fn reads_as_another(
+    server: &ServerState,
+    target: &[u8],
+    fixed: i8,
+    row: Option<usize>,
+) -> bool {
+    if h1::reads_one_way(target) {
+        return false;
+    }
+    let routes = fixed_routes(server);
+    let own = usize::try_from(fixed)
+        .ok()
+        .and_then(|i| routes.get(i))
+        .map_or(0, |r| r.lenient_fit(target));
+    if routes.iter().any(|r| r.lenient_fit(target) > own) {
+        return true;
+    }
+    #[cfg(feature = "dyn_tables")]
+    if let Some(own) = row.and_then(|i| server.dyn_routes.live.get(i)) {
+        let fit = |r: &DynRoute| h1::lies_under(target, r.path()).map_or(0, |(len, _)| len);
+        return server
+            .dyn_routes
+            .live
+            .iter()
+            .any(|r| r.used == 1 && r.host() == own.host() && fit(r) > fit(own));
+    }
+    #[cfg(not(feature = "dyn_tables"))]
+    let _ = row;
+    false
+}
+
+/// What a static or a template route's page is said to be: the type the route
+/// names, of `len` bytes, or HTML.
+#[inline(never)]
+pub(crate) fn page_type(named: &[u8; MAX_CONTENT_TYPE], len: u8) -> &[u8] {
+    match named.get(..usize::from(len)) {
+        Some(named) if !named.is_empty() => named,
+        _ => b"text/html",
+    }
 }
 
 /// Map a request path's file-extension suffix to a MIME type.
@@ -442,35 +475,26 @@ impl DynRoute {
         &self.path[..self.path_len as usize]
     }
 
-    /// Weighted round-robin over `ready` backends with `weight > 0`.
-    /// Advances `rr_cursor` by one each call; over `total_weight` calls
-    /// the distribution matches the weights. Returns the chosen backend's
-    /// index into `backends`, or `None` when no backend is ready.
-    pub fn select_backend(&mut self) -> Option<usize> {
-        let mut total: u32 = 0;
-        for b in &self.backends[..self.backend_count as usize] {
-            if b.ready && b.weight > 0 {
-                total += b.weight as u32;
+    /// Weighted round-robin over the `ready` backends with `weight > 0` whose
+    /// authority may be `asked`. Advances `rr_cursor` by one each call; over
+    /// `total_weight` calls the distribution matches the weights. Returns the
+    /// chosen backend's index into `backends`, or `None` when there is none.
+    pub fn select_backend(&mut self, asked: impl Fn(&[u8]) -> bool) -> Option<usize> {
+        let mut weights = [0u32; MAX_ROUTE_BACKENDS];
+        let backends = &self.backends[..usize::from(self.backend_count)];
+        for (weight, b) in weights.iter_mut().zip(backends) {
+            if b.ready && asked(b.authority()) {
+                *weight = u32::from(b.weight);
             }
         }
-        if total == 0 {
-            return None;
-        }
-        let mut target = self.rr_cursor as u32 % total;
+        let total: u32 = weights.iter().sum();
+        let mut target = u32::from(self.rr_cursor).checked_rem(total)?;
         self.rr_cursor = self.rr_cursor.wrapping_add(1);
-        for (i, b) in self.backends[..self.backend_count as usize]
-            .iter()
-            .enumerate()
-        {
-            if b.ready && b.weight > 0 {
-                let w = b.weight as u32;
-                if target < w {
-                    return Some(i);
-                }
-                target -= w;
-            }
-        }
-        None
+        weights.iter().position(|weight| {
+            let chosen = target < *weight;
+            target = target.wrapping_sub(*weight);
+            chosen
+        })
     }
 
     /// The authority of backend `i`, as `select_backend` chose it.
@@ -529,13 +553,15 @@ pub(crate) fn parse_backend(seg: &[u8]) -> Option<(&[u8], u32, u32)> {
 /// Fill a `DynRoute` slot from `key` + compact `value`
 /// (`host=…;path=…;be=<authority>:<w>:<r>,…`). Returns the number of
 /// backends dropped: past `MAX_ROUTE_BACKENDS`, or refused by
-/// `parse_backend`. `None` when the route itself is refused: a `host=` that
-/// does not canonicalise or whose canonical form is past `MAX_DYN_HOST`.
+/// `parse_backend`. `None` when the route itself is refused: a key past
+/// `MAX_DYN_KEY`, a `host=` that does not canonicalise or whose canonical form is
+/// past `MAX_DYN_HOST`, a `path=` past `MAX_PATH`. Each is refused and never cut:
+/// a route by half its key is one that a change or a delete does not find again,
+/// and half a path takes in paths the whole one does not.
 fn dyn_fill(dst: &mut DynRoute, key: &[u8], value: &[u8]) -> Option<u32> {
     *dst = DynRoute::new();
-    let kn = key.len().min(MAX_DYN_KEY);
-    dst.key[..kn].copy_from_slice(&key[..kn]);
-    dst.key_len = kn as u8;
+    dst.key.get_mut(..key.len())?.copy_from_slice(key);
+    dst.key_len = key.len() as u8;
 
     if let Some(h) = dyn_field(value, b"host=") {
         if !h.is_empty() {
@@ -545,9 +571,8 @@ fn dyn_fill(dst: &mut DynRoute, key: &[u8], value: &[u8]) -> Option<u32> {
         }
     }
     if let Some(p) = dyn_field(value, b"path=") {
-        let n = p.len().min(MAX_PATH);
-        dst.path[..n].copy_from_slice(&p[..n]);
-        dst.path_len = n as u8;
+        dst.path.get_mut(..p.len())?.copy_from_slice(p);
+        dst.path_len = p.len() as u8;
     }
 
     let mut dropped = 0u32;
@@ -692,8 +717,10 @@ impl DynRoutes {
 /// Match a request `host`/`path` against the dynamic-route table: host
 /// must match exactly (byte-wise, both sides already in the canonical
 /// `host[:port]` spelling `dyn_fill` stores and `proxy` derives), then the
-/// longest path prefix wins (an empty route path matches any path). Returns
-/// the live index, or `-1` when none match. Consulted after the static arena.
+/// longest path prefix wins (an empty route path matches any path). A prefix
+/// matches whole segments: `/public` takes `/public`, `/public/a` and
+/// `/public?a`, never `/publicity`. Returns the live index, or `-1` when none
+/// match. Consulted after the static arena.
 pub fn match_dyn_route(dyn_routes: &DynRoutes, host: &[u8], path: &[u8]) -> i32 {
     let mut best: i32 = -1;
     let mut best_len: usize = 0;
@@ -702,7 +729,10 @@ pub fn match_dyn_route(dyn_routes: &DynRoutes, host: &[u8], path: &[u8]) -> i32 
             continue;
         }
         let rp = r.path();
-        let matches = rp.is_empty() || (path.len() >= rp.len() && &path[..rp.len()] == rp);
+        let matches = path.starts_with(rp)
+            && (rp.is_empty()
+                || rp.ends_with(b"/")
+                || matches!(path.get(rp.len()), None | Some(b'/' | b'?')));
         if matches && (best < 0 || rp.len() > best_len) {
             best = i as i32;
             best_len = rp.len();

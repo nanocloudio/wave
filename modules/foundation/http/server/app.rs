@@ -30,9 +30,9 @@
 //!
 //! **Correlation is the record's id, never the connection alone.** Under h2 a
 //! connection carries many requests at once and an application may answer
-//! them in any order. Under h1 the id's stream is a request generation:
-//! connection ids are recycled by the transport, and a late answer to a
-//! connection's previous holder must not reach the next one.
+//! them in any order. Connection ids and stream ids are given out again, and a
+//! late answer to one peer must not reach the next, so the id also has a number
+//! of its own ([`AppId`]).
 //!
 //! **A body that is already here travels in the HEAD.** When the whole request
 //! body has arrived and fits one record, it rides inline in the request HEAD
@@ -41,15 +41,16 @@
 //! application's credit.
 
 use super::super::exchange::{
-    abort as abort_reason, flag, link, meta_field_len, meta_get, op, request_inline_room,
-    seal_body, write_abort, write_credit, write_request_head, ExchangeId, MetaWriter, Record,
-    RequestHead, ResponseRecord, BODY_MAX, HDR, PAYLOAD_MAX, RECORD_MAX,
+    abort as abort_reason, flag, link, meta_field_len, meta_fields, meta_get, op,
+    request_inline_room, seal_body, write_abort, write_credit, write_request_head, ExchangeId,
+    MetaWriter, Record, RequestHead, ResponseRecord, BODY_MAX, HDR, PAYLOAD_MAX, RECORD_MAX,
 };
 use super::super::exchange_http::{self as http_binding, Http};
+use super::super::wire::h1::{decimal, is_field};
 use super::super::wire::method;
 use super::{
     cur_slot, cur_slot_mut, find_slot_by_conn_id, heap_alloc, heap_free, HttpState,
-    MAX_CONCURRENT_CONNS, SEND_BUF_SIZE,
+    MAX_CONCURRENT_CONNS, RECV_BUF_SIZE, SEND_BUF_SIZE,
 };
 use fluxor_rt::StepReturn;
 
@@ -134,8 +135,11 @@ pub(crate) mod app_origin {
 }
 
 /// What this server packs into an exchange id: the transport, the connection
-/// (or QUIC session) and the stream (an h1 request generation, an h2 stream
-/// id, an h3 stream handle). The layout is this module's own — the contract
+/// (or QUIC session) and the exchange's own number, drawn from one count
+/// (`app_gen_next`) whatever the generation. Connection ids and stream ids
+/// both come round again, on another peer's connection as easily as on this
+/// one's; the number does not, so a late answer finds nobody rather than
+/// whoever holds the ids now. The layout is this module's own — the contract
 /// makes the id opaque to the application, which only echoes it — and fills
 /// all 14 bytes: `[origin u8][0 u8][conn u32][stream u64]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,8 +253,7 @@ pub(crate) mod ex {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Exchange {
-    /// The id's stream half: an h1 request generation, an h2 stream id, an
-    /// h3 stream handle.
+    /// The id's stream half: this exchange's number (`app_gen_next`).
     pub(crate) stream: u64,
     /// `dev_millis` past which the application has failed to make progress;
     /// 0 when the application does not hold the turn.
@@ -1012,7 +1015,7 @@ pub(crate) unsafe fn h1_begin(
         Some(c) => (
             c.conn_id.max(0) as u16,
             c.req_method,
-            (c.recv_cap as u64).saturating_sub(c.header_end_off as u64),
+            (RECV_BUF_SIZE as u64).saturating_sub(c.header_end_off as u64),
             c.body_declared,
         ),
         None => return Emit::Unwired,
@@ -1020,10 +1023,10 @@ pub(crate) unsafe fn h1_begin(
     if s.server.app_out_chan < 0 {
         return Emit::Unwired;
     }
-    // A request generation, not a connection-scoped counter: the id must
+    // From one count for the server, not for the connection: the id must
     // differ from any a previous holder of this connection id was given.
     let stream = s.server.app_gen_next;
-    let peer: &[u8] = match super::peer_svid(s, conn_id) {
+    let peer: &[u8] = match super::peers::current(s) {
         Some(p) => core::slice::from_raw_parts(p.as_ptr(), p.len()),
         None => &[],
     };
@@ -1412,12 +1415,18 @@ unsafe fn h1_compose(s: &mut HttpState) {
     }
     let slot: *mut super::ConnSlot = s.server.slots.as_mut_ptr().add(idx as usize);
     let id = h1_id(s);
+    // The credit it is owed for what has gone to the peer, when there was no
+    // room for that at the time.
+    let mut x = (*slot).app;
+    grant(s, &id, &mut x, (*slot).app_queue.is_empty());
+    (*slot).app = x;
     while let Some(rec) = (*slot).app_queue.front() {
         let (body, is_head) = record_body(rec);
         if is_head && !(*slot).app_queue.front_head_done() {
             if !h1_compose_head(s, rec) {
-                // A head the connection buffer cannot hold. Nothing has gone
-                // out, so the server answers for the application.
+                // A head the connection buffer cannot hold, or one with a
+                // field that would end its own line. Nothing has gone out, so
+                // the server answers for the application.
                 s.server.app_violations = s.server.app_violations.wrapping_add(1);
                 h1_fail(s, Some(abort_reason::UNDELIVERABLE));
                 return;
@@ -1466,11 +1475,14 @@ unsafe fn h1_compose(s: &mut HttpState) {
 }
 
 /// Write a response HEAD's status line and headers into `send_buf`. False when
-/// they do not fit.
+/// they do not fit, or a field cannot go out.
 unsafe fn h1_compose_head(s: &mut HttpState, rec: &[u8]) -> bool {
     let Some(Record::Head(h)) = parse_response(rec) else {
         return false;
     };
+    if !fields_sendable(h.meta) {
+        return false;
+    }
     let verb = cur_slot(s).map(|c| c.req_method).unwrap_or(0);
     let status = http_binding::status_of(&h);
     let carries = status_allows_body(status, verb);
@@ -1515,24 +1527,18 @@ unsafe fn h1_compose_head(s: &mut HttpState, rec: &[u8]) -> bool {
     ok
 }
 
+/// Whether every field of an application's response head can go out as it
+/// stands, `content-type` among them. A line end in a value would make two
+/// fields of one, or two responses: for the client over HTTP/1.1, and over
+/// HTTP/2 and HTTP/3 for whatever passes the response on in lines. The binding's
+/// own `:` fields never go out.
+pub(crate) fn fields_sendable(meta: &[u8]) -> bool {
+    meta_fields(meta).all(|(name, value)| name.first() == Some(&b':') || is_field(name, value))
+}
+
 /// The `content-length` an application declared in its response meta.
 pub(crate) fn declared_response_length(meta: &[u8]) -> Option<u64> {
     decimal(meta_get(meta, b"content-length")?)
-}
-
-/// A `content-length` value: decimal digits only.
-fn decimal(v: &[u8]) -> Option<u64> {
-    if v.is_empty() {
-        return None;
-    }
-    let mut n: u64 = 0;
-    for &c in v {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add((c - b'0') as u64)?;
-    }
-    Some(n)
 }
 
 /// Whether a status code is allowed to carry a body at all (RFC 9110 §6.4.1).

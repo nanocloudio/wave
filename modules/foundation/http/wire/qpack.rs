@@ -374,6 +374,88 @@ pub struct QpackFieldRanges {
     pub consumed: usize,
 }
 
+/// A name or a value as a field line has it.
+#[derive(Clone, Copy)]
+struct Text<'a> {
+    raw: &'a [u8],
+    huffman: bool,
+}
+
+impl<'a> Text<'a> {
+    fn plain(raw: &'a [u8]) -> Self {
+        let huffman = false;
+        Self { raw, huffman }
+    }
+
+    /// The one that begins `block`: the flag for Huffman coding, its length in
+    /// the `bits` below that, and its bytes. With it, how much of the block that
+    /// is.
+    fn cut(block: &'a [u8], bits: u8) -> Option<(Self, usize)> {
+        let huffman = block.first()? & (1 << bits) != 0;
+        let (len, at) = qpack_decode_int(block, bits)?;
+        let end = at.checked_add(usize::try_from(len).ok()?)?;
+        let raw = block.get(at..end)?;
+        Some((Self { raw, huffman }, end))
+    }
+
+    /// Put it into `scratch` behind the `used` bytes there are, decoded, and say
+    /// where it is.
+    fn stash(self, scratch: &mut [u8], used: usize) -> Option<(usize, usize)> {
+        let room = scratch.get_mut(used..)?;
+        let n = if self.huffman {
+            super::super::huffman::huffman_decode(self.raw, room).ok()?
+        } else {
+            room.get_mut(..self.raw.len())?.copy_from_slice(self.raw);
+            self.raw.len()
+        };
+        Some((used, used + n))
+    }
+
+    /// The most it can come to, decoded: no Huffman code is shorter than five
+    /// bits.
+    fn most(self) -> usize {
+        if self.huffman {
+            self.raw.len() * 8 / 5
+        } else {
+            self.raw.len()
+        }
+    }
+}
+
+/// The name and the value of the field line that begins `block`, and how much of
+/// it that is. `None` for one that is malformed, and for a reference to the
+/// dynamic table: this module advertises
+/// `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`.
+#[inline(never)]
+fn cut_field_line(block: &[u8]) -> Option<(Text<'_>, Text<'_>, usize)> {
+    let first = *block.first()?;
+    if first & 0x80 != 0 {
+        // Indexed Field Line — 1 T I I I I I I. T=1 selects the static table.
+        if first & 0x40 == 0 {
+            return None;
+        }
+        let (index, n) = qpack_decode_int(block, 6)?;
+        let (name, value) = qpack_static_lookup(u32::try_from(index).ok()?)?;
+        return Some((Text::plain(name), Text::plain(value), n));
+    }
+    let (name, at) = if first & 0x40 != 0 {
+        // Literal Field Line WITH Name Reference — 0 1 N T I I I I.
+        if first & 0x10 == 0 {
+            return None;
+        }
+        let (index, n) = qpack_decode_int(block, 4)?;
+        let (name, _) = qpack_static_lookup(u32::try_from(index).ok()?)?;
+        (Text::plain(name), n)
+    } else if first & 0x20 != 0 {
+        // Literal Field Line WITHOUT Name Reference — 0 0 1 N H (3-bit len).
+        Text::cut(block, 3)?
+    } else {
+        return None;
+    };
+    let (value, n) = Text::cut(block.get(at..)?, 7)?;
+    Some((name, value, at + n))
+}
+
 /// Decode one field line, resolving Huffman-coded names and values.
 ///
 /// A decoder borrowing from the block could not represent a Huffman string.
@@ -386,103 +468,31 @@ pub struct QpackFieldRanges {
 /// in `codec_conformance.rs`, which is what makes this verifiable without a
 /// live HTTP/3 peer.
 ///
-/// Returns `None` on a malformed field, a dynamic-table reference (this module
-/// advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`), or a scratch buffer too
-/// small to hold the decoded name and value.
+/// Returns `None` on a malformed field, a reference to the dynamic table, or a
+/// scratch buffer too small to hold the decoded name and value
+/// ([`qpack_long_field`]).
 pub fn qpack_decode_field_into(block: &[u8], scratch: &mut [u8]) -> Option<QpackFieldRanges> {
-    let first = *block.first()?;
-    let mut used = 0usize;
+    let (name, value, consumed) = cut_field_line(block)?;
+    let name = name.stash(scratch, 0)?;
+    let value = value.stash(scratch, name.1)?;
+    Some(QpackFieldRanges {
+        name,
+        value,
+        consumed,
+    })
+}
 
-    // Copy `src` into scratch, Huffman-decoding it first when `huff` is set.
-    // Returns the range it occupies.
-    fn stash(
-        scratch: &mut [u8],
-        used: &mut usize,
-        src: &[u8],
-        huff: bool,
-    ) -> Option<(usize, usize)> {
-        let start = *used;
-        let n = if huff {
-            super::super::huffman::huffman_decode(src, scratch.get_mut(start..)?)?
-        } else {
-            let dst = scratch.get_mut(start..start.checked_add(src.len())?)?;
-            dst.copy_from_slice(src);
-            src.len()
-        };
-        *used = start.checked_add(n)?;
-        Some((start, *used))
-    }
-
-    if first & 0x80 != 0 {
-        // Indexed Field Line — 1 T I I I I I I. T=1 selects the static table.
-        if first & 0x40 == 0 {
-            return None; // dynamic table reference
-        }
-        let (idx, n) = qpack_decode_int(block, 6)?;
-        let (name, value) = qpack_static_lookup(u32::try_from(idx).ok()?)?;
-        let name_r = stash(scratch, &mut used, name, false)?;
-        let value_r = stash(scratch, &mut used, value, false)?;
-        return Some(QpackFieldRanges {
-            name: name_r,
-            value: value_r,
-            consumed: n,
-        });
-    }
-
-    if first & 0x40 != 0 {
-        // Literal Field Line WITH Name Reference — 0 1 N T I I I I.
-        if first & 0x10 == 0 {
-            return None; // dynamic table name reference
-        }
-        let (idx, n_name) = qpack_decode_int(block, 4)?;
-        let (name, _) = qpack_static_lookup(u32::try_from(idx).ok()?)?;
-        let after = block.get(n_name..)?;
-        let h_value = after.first()? & 0x80 != 0;
-        let (vlen, n_vlen) = qpack_decode_int(after, 7)?;
-        let vlen = usize::try_from(vlen).ok()?;
-        let raw = after.get(n_vlen..n_vlen.checked_add(vlen)?)?;
-
-        let name_r = stash(scratch, &mut used, name, false)?;
-        let value_r = stash(scratch, &mut used, raw, h_value)?;
-        return Some(QpackFieldRanges {
-            name: name_r,
-            value: value_r,
-            consumed: n_name.checked_add(n_vlen)?.checked_add(vlen)?,
-        });
-    }
-
-    if first & 0x20 != 0 {
-        // Literal Field Line WITHOUT Name Reference — 0 0 1 N H (3-bit len).
-        let h_name = first & 0x08 != 0;
-        let (nlen, n_nlen) = qpack_decode_int(block, 3)?;
-        let nlen = usize::try_from(nlen).ok()?;
-        let raw_name = block.get(n_nlen..n_nlen.checked_add(nlen)?)?;
-
-        let after = block.get(n_nlen.checked_add(nlen)?..)?;
-        let h_value = after.first()? & 0x80 != 0;
-        let (vlen, n_vlen) = qpack_decode_int(after, 7)?;
-        let vlen = usize::try_from(vlen).ok()?;
-        let raw_value = after.get(n_vlen..n_vlen.checked_add(vlen)?)?;
-
-        let name_r = stash(scratch, &mut used, raw_name, h_name)?;
-        let value_r = stash(scratch, &mut used, raw_value, h_value)?;
-        return Some(QpackFieldRanges {
-            name: name_r,
-            value: value_r,
-            consumed: n_nlen
-                .checked_add(nlen)?
-                .checked_add(n_vlen)?
-                .checked_add(vlen)?,
-        });
-    }
-
-    None
+/// How much of `block` the field line that begins it takes, when it did not
+/// decode because `room` bytes are too few for it. `None` when that is not why.
+pub fn qpack_long_field(block: &[u8], room: usize) -> Option<usize> {
+    let (name, value, consumed) = cut_field_line(block)?;
+    (name.most() + value.most() > room).then_some(consumed)
 }
 
 /// Decode the block prefix (Required Insert Count + Sign + Delta Base)
 /// per RFC 9204 §4.5.1. Returns bytes consumed, or None on failure.
-/// We expect both fields to be zero — anything else is rejected as
-/// QPACK_DECOMPRESSION_FAILED.
+/// Without a dynamic table no insert can be required, and the base means
+/// nothing, but it may not be before the first entry.
 pub fn qpack_decode_block_prefix(block: &[u8]) -> Option<usize> {
     let (ric, n1) = qpack_decode_int(block, 8)?;
     if ric != 0 {
@@ -492,8 +502,8 @@ pub fn qpack_decode_block_prefix(block: &[u8]) -> Option<usize> {
     if after.is_empty() {
         return None;
     }
-    let (db, n2) = qpack_decode_int(after, 7)?;
-    if db != 0 {
+    let (_, n2) = qpack_decode_int(after, 7)?;
+    if after[0] & 0x80 != 0 {
         return None;
     }
     Some(n1 + n2)

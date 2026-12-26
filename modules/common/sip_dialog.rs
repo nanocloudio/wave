@@ -140,11 +140,21 @@ impl SipDialogFsm {
     }
 
     /// Advance a retransmitting state on timer expiry: resend until the attempt
-    /// limit, then give up to `Ready`.
+    /// limit, then give up to `Ready`. Media starts with the answer to an
+    /// `INVITE`, so an answer nobody confirmed ends it.
     fn on_timeout(&mut self) -> SipStep {
         if self.retransmit_count >= SIP_MAX_RETRANSMIT {
+            let media = if self.state == SipState::WaitAck {
+                MediaCmd::Stop
+            } else {
+                MediaCmd::None
+            };
             self.state = SipState::Ready;
-            SipStep::NONE
+            SipStep {
+                send: None,
+                media,
+                reset_timer: false,
+            }
         } else {
             self.retransmit_count += 1;
             SipStep {

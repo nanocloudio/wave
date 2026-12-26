@@ -46,10 +46,14 @@ include!("../../common/ws_core.rs");
 // rather than a wrong answer.
 use abi::contracts::net::net_proto::{
     self, CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
-    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED,
-    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA,
+    MSG_ERROR as NET_MSG_ERROR,
 };
 use abi::contracts::net::ws_frame as wsf;
+
+#[path = "../../common/dials.rs"]
+pub mod dials;
+use dials::{Dials, Unclaimed, DIALS_MOST};
 
 /// The port a dial takes when `authority` names none.
 const DEFAULT_PORT: u16 = 80;
@@ -59,13 +63,17 @@ const REQ_BUF: usize = 512;
 const ACC_BUF: usize = 8192;
 const NAME_BUF: usize = 128;
 const MESSAGE_MAX: usize = 2048;
-/// How many WebSockets one connector carries at once. Four, to match the
-/// connection table of the network adapters that sit under it: a consumer
-/// that can hold four sockets open should not find the protocol above them
-/// the narrower of the two.
 const CLOSE_TIMEOUT_MS: u64 = 5000;
+/// The link ended without a CLOSE from the peer (RFC 6455 §7.1.5).
+const NO_CLOSE: u16 = 1006;
+/// The peer's CLOSE carried no code.
+const NO_STATUS: u16 = 1005;
 const CONNECT_TIMEOUT_MS: u64 = 10_000;
 const REPLY_TIMEOUT_MS: u64 = 15_000;
+
+/// The most dials out at a time: one for each link, and those given up that a
+/// module with one connection may have besides.
+const DIALS_OUT_MOST: usize = WS_LINKS + DIALS_MOST - 1;
 
 /// The largest `WsFrame` envelope either direction.
 const WSF_ENVELOPE_MAX: usize = 8 + MESSAGE_MAX;
@@ -99,10 +107,13 @@ struct WsState {
 
     tag: net_proto::RequesterTag,
     draining: u8,
-    sent_msg: u8,
     request_opcode: u8,
 
     links: [Link; WS_LINKS],
+    /// The dials with no answer yet, those their links gave up included.
+    dials: Dials,
+    /// Connections still to be closed that such a dial opened after all.
+    unclaimed: Unclaimed<DIALS_OUT_MOST>,
 
     nbuf: [u8; NET_BUF],
     /// One envelope read from `ws_in` and not yet framed onto its link.
@@ -138,6 +149,8 @@ struct Link {
     /// consumer asks -- which is what lets one connector serve a program that
     /// decides at run time whether it wants a socket at all.
     wanted: u8,
+    /// The dial this link waits for while it is connecting.
+    dial: net_proto::DialId,
     conn_id: u16,
     /// 1 once `MSG_CONNECTED` established a connection, 0 otherwise. Tracks
     /// connection PRESENCE separately from `conn_id`'s value because the net
@@ -167,13 +180,19 @@ struct Link {
     assembled_ready: u8,
     /// 1 closes after sending (peer close/protocol error); 2 awaits peer close.
     closing: u8,
+    /// The code the peer's CLOSE carried, or the one this end closed for. 0 until
+    /// there is one.
+    close_code: u16,
     close_started_ms: u64,
 }
 
 impl Link {
+    /// All zero, so that clearing a link is a fill. Any other value would put the
+    /// whole link, buffers and all, into the module as a constant to copy.
     const EMPTY: Link = Link {
         phase: WsPhase::Disconnected,
         wanted: 0,
+        dial: net_proto::DIAL_NONE,
         conn_id: 0,
         conn_present: 0,
         started_ms: 0,
@@ -191,8 +210,18 @@ impl Link {
         assembled_opcode: 0,
         assembled_ready: 0,
         closing: 0,
+        close_code: 0,
         close_started_ms: 0,
     };
+
+    /// What the consumer is told this link ended with.
+    fn ended_with(&self) -> u16 {
+        if self.close_code == 0 {
+            NO_CLOSE
+        } else {
+            self.close_code
+        }
+    }
 }
 
 fluxor_rt::define_params! {
@@ -294,9 +323,10 @@ pub unsafe extern "C" fn module_new(
         s.port = 0;
         s.message_len = 0;
         s.links = [Link::EMPTY; WS_LINKS];
+        s.dials = Dials::NEW;
+        s.unclaimed = Unclaimed::NEW;
         s.tag = dev_requester_tag(sys);
         s.draining = 0;
-        s.sent_msg = 0;
         s.request_opcode = ws_op::TEXT;
         s.frames = 0;
         s.errors = 0;
@@ -344,13 +374,35 @@ unsafe fn next_mask(s: &WsState) -> Option<[u8; 4]> {
     (dev_csprng_fill(&*s.syscalls, key.as_mut_ptr(), key.len()) == 0).then_some(key)
 }
 
-/// Keep the connection identity until the transport accepted its close.
+/// Close link `i`'s connection, once what was sent on it is delivered. The link
+/// keeps it until the transport accepted its close.
 unsafe fn close_transport(s: &mut WsState, i: usize) -> bool {
     if s.links[i].conn_present == 0 {
         return true;
     }
-    let close = net_proto::close(s.links[i].conn_id, false);
-    if net_write_frame(
+    if !write_close(s, s.links[i].conn_id, false) {
+        return false;
+    }
+    s.links[i].conn_present = 0;
+    s.links[i].conn_id = 0;
+    true
+}
+
+/// Close the connections no link waits for, as far as the transport takes it.
+unsafe fn close_unclaimed(s: &mut WsState) {
+    while let Some(conn) = s.unclaimed.first() {
+        if !write_close(s, conn, true) {
+            return;
+        }
+        s.unclaimed.done(conn);
+    }
+}
+
+/// Ask the transport to close `conn`, at once (`abort`) or once all that was
+/// sent on it is delivered. Whether it took the request.
+unsafe fn write_close(s: &mut WsState, conn: u16, abort: bool) -> bool {
+    let close = net_proto::close(conn, abort);
+    net_write_frame(
         &*s.syscalls,
         s.net_out,
         NET_CMD_CLOSE,
@@ -358,13 +410,7 @@ unsafe fn close_transport(s: &mut WsState, i: usize) -> bool {
         close.len(),
         s.nbuf.as_mut_ptr(),
         NET_BUF,
-    ) == 0
-    {
-        return false;
-    }
-    s.links[i].conn_present = 0;
-    s.links[i].conn_id = 0;
-    true
+    ) != 0
 }
 
 /// Application output is a complete bounded message, retained on refusal.
@@ -457,26 +503,31 @@ unsafe fn control(s: &mut WsState, i: usize, opcode: u8, payload: &[u8], now: u6
 unsafe fn protocol_close(s: &mut WsState, i: usize, code: u16, now: u64) {
     if control(s, i, ws_op::CLOSE, &code.to_be_bytes(), now) {
         s.links[i].closing = 1;
+        s.links[i].close_code = code;
         s.links[i].close_started_ms = now;
         s.errors = s.errors.wrapping_add(1);
         s.links[i].acc_len = 0;
     }
 }
 
-fn valid_close(payload: &[u8]) -> Result<(), u16> {
-    if payload.len() == 1 {
+/// The code in a CLOSE frame's payload, or the one to answer a payload that is
+/// wrong with.
+fn close_code(payload: &[u8]) -> Result<u16, u16> {
+    let [hi, lo, reason @ ..] = payload else {
+        return if payload.is_empty() {
+            Ok(NO_STATUS)
+        } else {
+            Err(1002)
+        };
+    };
+    let code = u16::from_be_bytes([*hi, *lo]);
+    if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
         return Err(1002);
     }
-    if payload.len() >= 2 {
-        let code = u16::from_be_bytes([payload[0], payload[1]]);
-        if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
-            return Err(1002);
-        }
-        if !valid_utf8(&payload[2..]) {
-            return Err(1007);
-        }
+    if !valid_utf8(reason) {
+        return Err(1007);
     }
-    Ok(())
+    Ok(code)
 }
 
 unsafe fn drain_messages(s: &mut WsState, i: usize, now: u64) {
@@ -509,10 +560,13 @@ unsafe fn drain_messages(s: &mut WsState, i: usize, now: u64) {
             let mut payload = [0u8; 125];
             let n = h.payload_len as usize;
             payload[..n].copy_from_slice(&s.links[i].acc[h.header_len..total]);
-            if let Err(code) = valid_close(&payload[..n]) {
-                protocol_close(s, i, code, now);
-                return;
-            }
+            let code = match close_code(&payload[..n]) {
+                Ok(code) => code,
+                Err(code) => {
+                    protocol_close(s, i, code, now);
+                    return;
+                }
+            };
             if s.links[i].closing == 2 {
                 s.links[i].closing = 1;
             } else if control(s, i, ws_op::CLOSE, &payload[..n], now) {
@@ -521,6 +575,7 @@ unsafe fn drain_messages(s: &mut WsState, i: usize, now: u64) {
             } else {
                 return;
             }
+            s.links[i].close_code = code;
         } else if h.opcode == ws_op::PING {
             if s.links[i].closing == 0 {
                 let mut payload = [0u8; 125];
@@ -569,10 +624,16 @@ unsafe fn drain_messages(s: &mut WsState, i: usize, now: u64) {
     }
 }
 
+/// Whether the dials out, and the connections still to be closed, are as many as
+/// this connector may have at a time.
+fn dials_spent(s: &WsState, now: u64) -> bool {
+    s.dials.out(now) + s.unclaimed.len() >= DIALS_OUT_MOST
+}
+
 /// Compose the `CMD_CONNECT_TO` for this connector's authority into
-/// `payload`, tagged with its requester tag, answering the length. Zero only
-/// for an authority no dial carries, which construction already refused.
-fn connect_payload(s: &WsState, payload: &mut [u8]) -> usize {
+/// `payload`, answering the length. Zero only for an authority no dial
+/// carries, which construction already refused.
+fn connect_payload(s: &WsState, dial: net_proto::Dial, payload: &mut [u8]) -> usize {
     match net_proto::Target::parse(&s.authority[..s.authority_len as usize]) {
         Some((target, _)) => net_proto::write_connect_to(
             payload,
@@ -581,7 +642,7 @@ fn connect_payload(s: &WsState, payload: &mut [u8]) -> usize {
                 flags: 0,
                 port: s.port,
                 target,
-                requester_tag: s.tag,
+                dial,
             },
         ),
         None => 0,
@@ -596,8 +657,9 @@ unsafe fn feed(s: &mut WsState, i: usize, sys: &SyscallTable, ev: WsEv, now: u64
             s.links[i].assembled_opcode = 0;
             s.links[i].assembled_ready = 0;
             s.links[i].closing = 0;
+            let dial = s.dials.next(s.tag);
             let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
-            let n = connect_payload(s, &mut payload);
+            let n = connect_payload(s, dial, &mut payload);
             if n == 0 {
                 feed(s, i, sys, WsEv::NetError, now);
                 return;
@@ -617,6 +679,8 @@ unsafe fn feed(s: &mut WsState, i: usize, sys: &SyscallTable, ev: WsEv, now: u64
                 // nothing has been asked of the peer yet.
                 return;
             }
+            s.dials.asked(now, dial);
+            s.links[i].dial = dial.id;
             s.links[i].started_ms = now;
         }
         WsAct::SendUpgrade => {
@@ -666,17 +730,16 @@ unsafe fn feed(s: &mut WsState, i: usize, sys: &SyscallTable, ev: WsEv, now: u64
         // messages: one that did has ended, one that did not never opened,
         // and a consumer waiting to send has to be able to tell those apart.
         let (kind, code) = if s.links[i].phase == WsPhase::Ready {
-            (event::CLOSED, 1006u16)
+            (event::CLOSED, s.links[i].ended_with())
         } else {
             (event::FAILED, 0u16)
         };
         s.links[i].wanted = 0;
         emit_event(s, i, kind, code);
     }
-    // The configured message belongs to the link the graph opened, and only
-    // to the first upgrade on it: a link a consumer opened sends what the
-    // consumer sends and nothing of its own.
-    if next == WsPhase::Ready && s.links[i].phase != WsPhase::Ready && s.message_len > 0 {
+    // The configured message belongs to the link the graph opened: a link a
+    // consumer opened sends what the consumer sends and nothing of its own.
+    if next == WsPhase::Ready && s.links[i].phase != WsPhase::Ready && s.open_in < 0 {
         let ml = s.message_len as usize;
         let mut msg = [0u8; NAME_BUF];
         msg[..ml].copy_from_slice(&s.message[..ml]);
@@ -688,7 +751,6 @@ unsafe fn feed(s: &mut WsState, i: usize, sys: &SyscallTable, ev: WsEv, now: u64
         if let Some(n) = ws_frame(ws_op::TEXT, &msg[..ml], mask, &mut out) {
             s.links[i].req[..n].copy_from_slice(&out[..n]);
             stage(s, i, n);
-            s.sent_msg = 1;
         }
         // The upgrade reader retained any coalesced WebSocket bytes.
         // They belong to the new session and must survive this transition.
@@ -710,6 +772,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // The transport lane is shared by every link, so it is drained once
         // and each frame is given to the link it belongs to. The send lane is
         // shared for the same reason and drained the same way.
+        close_unclaimed(s);
         pump_net_in(s, sys, now);
         pump_ws_in(s, sys, now);
 
@@ -725,7 +788,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             i += 1;
         }
-        if done {
+        // So is every dial, for nobody else would close what one opens.
+        if done && s.unclaimed.is_empty() && s.dials.out(now) == 0 {
             StepReturn::Done
         } else {
             arm_wake(s, sys, now);
@@ -809,7 +873,7 @@ unsafe fn arm_wake(s: &WsState, sys: &SyscallTable, now: u64) {
         // A dial the transport refused waits for it to drain: the poll that
         // finds it full arms that wake.
         more = more
-            || (dialling(s).is_none()
+            || (!dials_spent(s, now)
                 && (0..WS_LINKS)
                     .any(|i| s.links[i].phase == WsPhase::Disconnected && s.links[i].wanted != 0)
                 && writable(sys, s.net_out));
@@ -826,6 +890,11 @@ unsafe fn arm_wake(s: &WsState, sys: &SyscallTable, now: u64) {
         return;
     }
     let mut due = u64::MAX;
+    // A drain waits for the dials still out, and so may a link that wants one.
+    // An answer brings a step of its own, one that is lost does not.
+    if s.dials.out(now) != 0 {
+        due = s.dials.lost_at();
+    }
     for l in s.links.iter() {
         match l.phase {
             // A budget is exceeded once strictly more than it has passed.
@@ -847,39 +916,6 @@ unsafe fn arm_wake(s: &WsState, sys: &SyscallTable, now: u64) {
             (due.saturating_sub(now).min(WAIT_MAX_MS) as u32) * 1000,
         );
     }
-}
-
-/// Which link a transport frame belongs to.
-///
-/// `MSG_CONNECTED` and a tagged `MSG_ERROR` answer a dial, and the requester
-/// tag names this module rather than one of its links -- so they are matched
-/// to the dial in flight, and only one link dials at a time (`dialling`) so
-/// that there is only ever one to match. Everything else carries a connection
-/// id, which is the link's own.
-unsafe fn link_for(s: &WsState, msg: u8, payload: &[u8], plen: usize) -> Option<usize> {
-    match msg {
-        NET_MSG_CONNECTED => {
-            let c = net_proto::connected_parts(payload)?;
-            (c.requester_tag == s.tag).then(|| dialling(s)).flatten()
-        }
-        NET_MSG_ERROR => {
-            let (cid, _errno, tag) = net_proto::error_parts(payload)?;
-            if tag == s.tag {
-                dialling(s)
-            } else if tag == net_proto::REQUESTER_TAG_NONE {
-                established(s, cid)
-            } else {
-                None
-            }
-        }
-        NET_MSG_DATA | NET_MSG_CLOSED if plen >= 2 => established(s, net_proto::conn_id(payload)),
-        _ => None,
-    }
-}
-
-/// The link waiting on a dial, if one is.
-fn dialling(s: &WsState) -> Option<usize> {
-    (0..WS_LINKS).find(|&i| s.links[i].phase == WsPhase::Connecting)
 }
 
 /// Whether every link has room for whatever the next transport frame turns
@@ -976,94 +1012,121 @@ unsafe fn pump_net_in(s: &mut WsState, sys: &SyscallTable, now: u64) {
             if poll <= 0 || (poll as u32 & 0x01) == 0 {
                 break;
             }
-            let (msg, plen) = net_read_frame(sys, s.net_in, s.nbuf.as_mut_ptr(), NET_BUF);
+            let (msg, plen, sent) =
+                net_read_frame_sized(sys, s.net_in, s.nbuf.as_mut_ptr(), NET_BUF);
             if msg == 0 {
                 break;
             }
             let payload = core::slice::from_raw_parts(s.nbuf.as_ptr().add(NET_FRAME_HDR), plen);
-            // One transport lane carries every link's traffic, so the
-            // frame says which link it is for -- by connection id, or by
-            // the dial in flight for the frames that answer a connect.
-            let Some(i) = link_for(s, msg, payload, plen) else {
+            // One transport lane carries every link's traffic, and may carry
+            // other consumers' too: a frame says which link it is for by the
+            // dial or the connection it names.
+            if let Some(answer) = s.dials.answer(s.tag, msg, payload) {
+                let link = (0..WS_LINKS).find(|&i| {
+                    s.links[i].phase == WsPhase::Connecting && answer.is_for(s.links[i].dial)
+                });
+                match (answer.result, link) {
+                    (Ok(c), Some(i)) => {
+                        s.links[i].conn_id = c.conn_id;
+                        s.links[i].conn_present = 1;
+                        feed(s, i, sys, WsEv::Connected, now);
+                    }
+                    (Err(_), Some(i)) => feed(s, i, sys, WsEv::NetError, now),
+                    // The link gave the dial up.
+                    (Ok(c), None) => {
+                        s.unclaimed.add(c.conn_id);
+                        close_unclaimed(s);
+                    }
+                    (Err(_), None) => {}
+                }
                 continue;
-            };
+            }
             match msg {
-                NET_MSG_CONNECTED => {
-                    let Some(c) = net_proto::connected_parts(payload) else {
+                NET_MSG_DATA => {
+                    let Some((conn, data)) = net_proto::data_parts(payload) else {
                         continue;
                     };
-                    s.links[i].conn_id = c.conn_id;
-                    s.links[i].conn_present = 1;
-                    feed(s, i, sys, WsEv::Connected, now);
-                }
-                NET_MSG_DATA => {
-                    if plen > 2 {
-                        let data_len = plen - 2;
-                        let space = ACC_BUF - s.links[i].acc_len as usize;
-                        let take = if data_len < space { data_len } else { space };
-                        core::ptr::copy_nonoverlapping(
-                            payload.as_ptr().add(2),
-                            s.links[i].acc.as_mut_ptr().add(s.links[i].acc_len as usize),
-                            take,
-                        );
-                        s.links[i].acc_len += take as u32;
-                        if s.links[i].phase == WsPhase::AwaitUpgrade {
-                            let al = s.links[i].accept_len as usize;
-                            let mut acc = [0u8; 32];
-                            acc[..al].copy_from_slice(&s.links[i].accept[..al]);
-                            if let Some(ok) = ws_verify_upgrade(
-                                &s.links[i].acc[..s.links[i].acc_len as usize],
-                                &acc[..al],
-                            ) {
-                                // Consume the header block; keep any trailing frame bytes.
-                                let mut at = 0;
-                                let mut hend = s.links[i].acc_len as usize;
-                                while at + 3 < s.links[i].acc_len as usize {
-                                    if &s.links[i].acc[at..at + 4] == b"\r\n\r\n" {
-                                        hend = at + 4;
-                                        break;
-                                    }
-                                    at += 1;
-                                }
-                                let rem = s.links[i].acc_len as usize - hend;
-                                let mut k = 0;
-                                while k < rem {
-                                    s.links[i].acc[k] = s.links[i].acc[hend + k];
-                                    k += 1;
-                                }
-                                s.links[i].acc_len = rem as u32;
-                                feed(
-                                    s,
-                                    i,
-                                    sys,
-                                    if ok {
-                                        WsEv::Upgraded
-                                    } else {
-                                        WsEv::UpgradeFailed
-                                    },
-                                    now,
-                                );
-                            }
-                        }
-                        drain_messages(s, i, now);
+                    let Some(i) = established(s, conn) else {
+                        continue;
+                    };
+                    if plen != sent {
+                        // The stream has a hole.
+                        feed(s, i, sys, WsEv::NetError, now);
+                        continue;
                     }
+                    on_data(s, i, sys, data, now);
                 }
                 NET_MSG_CLOSED => {
-                    feed(s, i, sys, WsEv::PeerClosed, now);
+                    let Some((conn, kind)) = net_proto::closed_parts(payload) else {
+                        continue;
+                    };
+                    if let Some(i) = established(s, conn) {
+                        feed(s, i, sys, WsEv::PeerClosed, now);
+                    } else if kind != net_proto::CLOSED_PEER_FIN {
+                        gone(s, conn);
+                    }
                 }
                 NET_MSG_ERROR => {
-                    // `link_for` has already decided this error is this
-                    // link's: a tagged one answers its dial, an untagged
-                    // one names its established connection. The contract
-                    // states a tagged error's conn_id is meaningless, which
-                    // is why the two are told apart by the tag and not by
-                    // the id.
-                    feed(s, i, sys, WsEv::NetError, now);
+                    if let Some((net_proto::ErrorOf::Conn(conn), _)) =
+                        net_proto::error_parts(payload)
+                    {
+                        if let Some(i) = established(s, conn) {
+                            feed(s, i, sys, WsEv::NetError, now);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// `conn`, which no open link holds, is gone: its id may be another's before
+/// there is room for the close it is still owed.
+fn gone(s: &mut WsState, conn: u16) {
+    s.unclaimed.done(conn);
+    for l in s.links.iter_mut() {
+        if l.conn_present != 0 && l.conn_id == conn {
+            l.conn_present = 0;
+        }
+    }
+}
+
+/// Bytes from link `i`'s peer: the answer to its upgrade, then frames.
+unsafe fn on_data(s: &mut WsState, i: usize, sys: &SyscallTable, data: &[u8], now: u64) {
+    let at = s.links[i].acc_len as usize;
+    let take = data.len().min(ACC_BUF - at);
+    s.links[i].acc[at..at + take].copy_from_slice(&data[..take]);
+    s.links[i].acc_len += take as u32;
+    if s.links[i].phase == WsPhase::AwaitUpgrade {
+        let al = s.links[i].accept_len as usize;
+        let mut acc = [0u8; 32];
+        acc[..al].copy_from_slice(&s.links[i].accept[..al]);
+        if let Some(ok) =
+            ws_verify_upgrade(&s.links[i].acc[..s.links[i].acc_len as usize], &acc[..al])
+        {
+            // Consume the header block; keep any trailing frame bytes.
+            let mut at = 0;
+            let mut hend = s.links[i].acc_len as usize;
+            while at + 3 < s.links[i].acc_len as usize {
+                if &s.links[i].acc[at..at + 4] == b"\r\n\r\n" {
+                    hend = at + 4;
+                    break;
+                }
+                at += 1;
+            }
+            let held = s.links[i].acc_len as usize;
+            s.links[i].acc.copy_within(hend..held, 0);
+            s.links[i].acc_len = (held - hend) as u32;
+            let ev = if ok {
+                WsEv::Upgraded
+            } else {
+                WsEv::UpgradeFailed
+            };
+            feed(s, i, sys, ev, now);
+        }
+    }
+    drain_messages(s, i, now);
 }
 
 /// One link's own work: its dial, its frames, its close.
@@ -1072,12 +1135,10 @@ unsafe fn pump_link(s: &mut WsState, i: usize, sys: &SyscallTable, now: u64) -> 
         if s.links[i].phase == WsPhase::Disconnected && !close_transport(s, i) {
             return 0;
         }
-        // A dial is answered by a frame carrying this module's requester tag
-        // and nothing finer, so only one link may have one outstanding.
         if s.links[i].phase == WsPhase::Disconnected
             && s.draining == 0
             && s.links[i].wanted != 0
-            && dialling(s).is_none()
+            && !dials_spent(s, now)
         {
             feed(s, i, sys, WsEv::Start, now);
         }
@@ -1100,10 +1161,15 @@ unsafe fn pump_link(s: &mut WsState, i: usize, sys: &SyscallTable, now: u64) -> 
                     };
                     let len = path.len().min(NAME_BUF);
                     if s.links[want].wanted == 0 {
-                        s.links[want] = Link::EMPTY;
-                        s.links[want].path[..len].copy_from_slice(&path[..len]);
-                        s.links[want].path_len = len as u16;
-                        s.links[want].wanted = 1;
+                        let l = &mut s.links[want];
+                        // Its last connection may still be owed a close.
+                        let (conn_id, conn_present) = (l.conn_id, l.conn_present);
+                        *l = Link::EMPTY;
+                        l.conn_id = conn_id;
+                        l.conn_present = conn_present;
+                        l.path[..len].copy_from_slice(&path[..len]);
+                        l.path_len = len as u16;
+                        l.wanted = 1;
                     } else {
                         // The link is already spoken for. Saying so is better
                         // than opening a second one the consumer will address
@@ -1217,7 +1283,14 @@ unsafe fn pump_link(s: &mut WsState, i: usize, sys: &SyscallTable, now: u64) -> 
             // transport bytes are taken, so a link that left it set would stop
             // the other three being read from for as long as it stayed down.
             s.links[i].closing = 0;
-            s.draining = 1;
+            s.links[i].wanted = 0;
+            let code = s.links[i].ended_with();
+            emit_event(s, i, event::CLOSED, code);
+            // The one link a graph opened was what this connector was for. A
+            // consumer may open this one again, and has others.
+            if s.open_in < 0 {
+                s.draining = 1;
+            }
         }
         if s.draining != 0 && s.links[i].phase == WsPhase::Disconnected {
             return if close_transport(s, i) { 1 } else { 0 };

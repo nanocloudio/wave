@@ -143,8 +143,8 @@ pub(crate) unsafe fn build_header(s: &mut HttpState, status: &[u8], content_type
 /// fields `is_framing_field` names are NOT the application's to set — they
 /// describe this connection's framing and content, which this module emits
 /// itself — so they are not copied onto the wire, and neither is a binding
-/// field (a key starting `:`). A value holding a CR or LF would end its line
-/// and smuggle in another, so such a head is refused.
+/// field (a key starting `:`). Every field in it, and `content_type`, has passed
+/// `fields_sendable`.
 ///
 /// `content_length` is the framing the peer reads the body by; `None` makes
 /// the response close-delimited, and clears keep-alive. False when the head
@@ -194,10 +194,7 @@ pub(crate) unsafe fn build_app_header(
 
     // Application fields, line by line, skipping any that would contradict
     // the framing headers above.
-    off = match put_app_fields(dst, cap, off, meta) {
-        Some(at) => at,
-        None => cap,
-    };
+    off = put_app_fields(dst, cap, off, meta);
     off = put_bytes(dst, cap, off, b"\r\n");
     // A head that reached the end of the buffer was cut somewhere; one cut
     // head is a different response, so it is refused whole.
@@ -217,22 +214,19 @@ pub(crate) unsafe fn build_app_header(
 
 /// Append an application's meta fields as header lines, dropping any field
 /// that would contradict the framing headers this module emits and the
-/// binding's own `:` fields. `None` when a value holds a CR or LF.
+/// binding's own `:` fields.
 #[cfg(feature = "app")]
-unsafe fn put_app_fields(dst: *mut u8, cap: usize, mut off: usize, meta: &[u8]) -> Option<usize> {
+unsafe fn put_app_fields(dst: *mut u8, cap: usize, mut off: usize, meta: &[u8]) -> usize {
     for (name, value) in super::super::exchange::meta_fields(meta) {
         if name.first() == Some(&b':') || is_framing_field(name) {
             continue;
-        }
-        if value.iter().any(|&c| c == b'\r' || c == b'\n') {
-            return None;
         }
         off = put_bytes(dst, cap, off, name);
         off = put_bytes(dst, cap, off, b": ");
         off = put_bytes(dst, cap, off, value);
         off = put_bytes(dst, cap, off, b"\r\n");
     }
-    Some(off)
+    off
 }
 
 /// Whether a meta field (its key lower case) names something this module, not
@@ -318,9 +312,11 @@ pub(crate) unsafe fn build_header_with_len(
 }
 
 pub(crate) unsafe fn build_error(s: &mut HttpState, code: &[u8], body: &[u8]) {
-    // Error responses are close-delimited — keep wire + slot in sync.
+    // Error responses are close-delimited — keep wire + slot in sync. The
+    // connection ends with this one, so the peer's further bytes are nobody's.
     if let Some(cur) = cur_slot_mut(s) {
         cur.keepalive = 0;
+        cur.rx_discard = 1;
     }
     let len = h1::write_error_response(cur_send_buf_mut_ptr(s), SEND_BUF_SIZE, code, body);
     if let Some(cur) = cur_slot_mut(s) {

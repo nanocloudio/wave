@@ -16,13 +16,10 @@ modules/foundation/rtp/mod.rs|let addr = u32::from_le_bytes([|IP address — tra
 modules/foundation/http/server/ws.rs|let len_bytes = (payload_len as u16).to_le_bytes();|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&0u64.to_le_bytes());|mux close/reset reason code field, not an identity
-modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&code.to_le_bytes());|mux close/reset reason code field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 8..FRAME_HDR + 16].copy_from_slice(&code.to_le_bytes());|mux close/reset reason code field, not an identity
+modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/server/h3.rs|out[FRAME_HDR + 4..hdr].copy_from_slice(&stream.to_le_bytes());|mux STOP/RESET body fields past the accessor-owned prefix; layout is opcode-specific and named by mux consts
@@ -32,15 +29,17 @@ modules/foundation/http/server/h3.rs|v.extend_from_slice(&stream.to_le_bytes());
 modules/foundation/http/server/mod.rs|let peeked_payload_len = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;|TLV frame length field, not an identity
 modules/foundation/http/server/h1.rs|let count = u16::from_le_bytes([batch[0], batch[1]]) as usize;|storage-provider record field (readdir/stat/seek), not a net identity
 modules/foundation/http/server/h1.rs|let r_len = u16::from_le_bytes([*buf.add(2), *buf.add(3)]) as usize;|record length field of a Wave-local layout
-modules/foundation/http/client/h3.rs|open[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 5..FRAME_HDR + 13].copy_from_slice(&H3_REQUEST_REJECTED.to_le_bytes());|H3_REQUEST_REJECTED close-reason code on the refused-session close, not an identity
 modules/foundation/rtp/mod.rs|ssrc: u32::from_le_bytes([d[34], d[35], d[36], d[37]]),|SSRC of a negotiated route in rtp's own control record; this module owns the layout
 modules/foundation/rtp/mod.rs|u16::from_le_bytes([*buf.add(NET_FRAME_HDR + 6), *buf.add(NET_FRAME_HDR + 7)]);|source UDP port from the datagram prefix — transport addressing, not a connection identity
 modules/foundation/rtp/mod.rs|let port_bytes = dest_port.to_le_bytes();|TCP/UDP port — transport addressing, not a connection identity
-modules/foundation/http/client/h3.rs|frame[1..3].copy_from_slice(&plen.to_le_bytes());|TLV frame length field, not an identity
-modules/foundation/http/client/h3.rs|frame[FRAME_HDR + 5..].copy_from_slice(&0x10Cu64.to_le_bytes());|H3_REQUEST_CANCELLED close-reason code, not an identity
 modules/foundation/http/client/h3.rs|frame[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
 modules/foundation/http/client/h3.rs|close[1..3].copy_from_slice(&(plen as u16).to_le_bytes());|TLV frame length field, not an identity
+modules/foundation/http/h3_transport.rs|f[1..FRAME_HDR].copy_from_slice(&((n - FRAME_HDR) as u16).to_le_bytes());|TLV frame length field, not an identity
+modules/foundation/http/h3_transport.rs|f[FRAME_HDR + mux::STREAM_DATA_PREFIX..].copy_from_slice(&bytes.to_le_bytes());|credit count of CMD_MUX_STREAM_ACK after the session+stream ids, which go through mux::put_session_id/put_stream_id; not an identity
+modules/foundation/http/h3_transport.rs|f[FRAME_HDR + mux::STREAM_DATA_PREFIX..].copy_from_slice(&code.to_le_bytes());|application error code of CMD_MUX_STREAM_RESET/STOP_SENDING after the session+stream ids, which go through mux::put_session_id/put_stream_id; not an identity
+modules/foundation/http/h3_transport.rs|f[FRAME_HDR + mux::SESSION_ID_BYTES + 1..].copy_from_slice(&code.to_le_bytes());|application error code of CMD_MUX_SESSION_CLOSE after the session id, which goes through mux::put_session_id; not an identity
+modules/foundation/http/h3_transport.rs|u64::from_le_bytes(*b)|application error code of MSG_MUX_STREAM_RESET/STOPPED, past the session+stream ids, which are read through mux::session_id/stream_id; not an identity
+modules/foundation/http/client/h3.rs|open[1..3].copy_from_slice(&((mux::SESSION_ID_BYTES + 1) as u16).to_le_bytes());|TLV frame length field, not an identity
 
 modules/foundation/http/server/app.rs|core::ptr::copy_nonoverlapping((rec.len() as u32).to_le_bytes().as_ptr(), p, 4);|length prefix of a queued record in an exchange record queue, a layout private to this file; not an identity
 modules/foundation/http/server/app.rs|let n = u32::from_le_bytes(lb);|length prefix of a queued record in an exchange record queue, a layout private to this file; not an identity
@@ -48,8 +47,6 @@ modules/foundation/http/server/app.rs|b[2..6].copy_from_slice(&self.conn.to_le_b
 modules/foundation/http/server/app.rs|b[6..14].copy_from_slice(&self.stream.to_le_bytes());|the server's own packing of its exchange id (transport, connection, stream); this file owns that layout and the application treats the id as opaque
 modules/foundation/http/server/app.rs|conn: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),|the owning parser of the server's exchange-id packing; this file owns that layout
 modules/foundation/http/server/app.rs|stream: u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]),|the owning parser of the server's exchange-id packing; this file owns that layout
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 8..FRAME_HDR + 12].copy_from_slice(&slot.ack_owed.to_le_bytes());|credit count of CMD_MUX_STREAM_ACK after the session+stream ids, which go through mux::put_session_id/put_stream_id; not an identity
-modules/foundation/http/server/h3.rs|out[FRAME_HDR + 8..FRAME_HDR + 16].copy_from_slice(&H3_NO_ERROR.to_le_bytes());|application error code of CMD_MUX_STREAM_STOP_SENDING after the session+stream ids, which go through mux::put_session_id/put_stream_id; not an identity
 modules/foundation/ws_net/mod.rs|s.net_pending[1..3].copy_from_slice(&len.to_le_bytes());|net_proto TLV frame length field, not an identity; the conn id in the body goes through net_proto::put_conn_id
 modules/foundation/http/server/params.rs|d.heap_cap = u32::from_le_bytes([*v, *v.add(1), *v.add(2), *v.add(3)]);|params TLV heap-cap value (tag 0xEF, per-instance heap cap), not an identity
 modules/foundation/http/client/provider.rs|usize::from(u16::from_le_bytes([e[0], e[1]])),|exchange client request-queue entry header (len, credit, arrival time) in this module's own heap; Wave-local layout owned here, not an identity

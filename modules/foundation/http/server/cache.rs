@@ -3,46 +3,47 @@
 //! Unrelated in mechanism, adjacent in purpose: both hold bytes a renderer
 //! needs, and neither is on the request path's critical section.
 //!
-//! **The content cache** (`CacheEntry`, LRU) holds rendered or fetched route
-//! bodies in `body_pool`. Entries are refcounted (`retain`) rather than merely
-//! LRU-ordered, because a reader can outlive a tick — an h2 stream renders
-//! chunks across many ticks, and h1 `SendBody` crosses into `DrainSend` — so
-//! eviction must REFUSE a region someone is still reading from, not just prefer
-//! not to take it.
+//! **The content cache** ([`CacheEntry`]) holds the bodies of source-backed
+//! routes in `body_pool`, one behind the other, until the room is needed for
+//! another. An entry is counted while a response is rendered from it, which can
+//! take as long as its client takes to read, and is not evicted meanwhile. The
+//! others stay loadable beside it for as long as the pool has room for them.
 //!
 //! **The variable cache** (`VarEntry`) holds `{{name}}` substitutions drained
 //! from `in[1]` each tick. Keyed by hash, fixed capacity, last write wins.
 //!
-//! `cache_try_or_fetch` / `cache_fetch_step` are the phase-agnostic half: they
-//! answer "is this route's body here, and if not, is the fetch done yet?"
-//! without knowing which generation asked — which is what lets h1, h2 and h3
-//! share one fill path.
+//! [`cache_try_or_fetch`] and [`cache_fetch_step`] answer "is this route's body
+//! here, and if not, is the fetch done yet?" without knowing which generation
+//! asked, which is what lets h1 and h2 share one fill path.
 
 use super::{
-    file_select, msg_read, release_file_chan, source_state, try_acquire_file_chan, HttpState,
-    SourceState, MAX_ROUTES, MAX_VARS, MAX_VAR_VALUE, MSG_HDR_SIZE, POLL_IN, SEND_BUF_SIZE,
+    current_slot_index, file_select, msg_read, release_file_chan, source_state,
+    try_acquire_file_chan, HttpState, SourceState, MAX_VARS, MAX_VAR_VALUE, MSG_HDR_SIZE, POLL_IN,
+    SEND_BUF_SIZE,
 };
 
-/// The entry owns an allocated `body_pool` region for `route_index`.
-const CACHE_VALID: u8 = 0x01;
-/// The fill finished — the region holds the whole body, not a prefix.
-pub(crate) const CACHE_COMPLETE: u8 = 0x02;
-
+/// A route's body in `body_pool`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CacheEntry {
-    pub(crate) route_index: u8,
-    pub(crate) flags: u8,
-    pub(crate) lru_tick: u8,
-    /// Reader refcount. Bumped on cache hit / fill-complete, dropped
-    /// on emission end. `cache_alloc` refuses to evict an entry with
-    /// `retain > 0`, so a long-lived reader (h2 stream rendering
-    /// chunks across many ticks; h1 SendBody crossing into
-    /// DrainSend) can't have its `body_pool` region overwritten by
-    /// a sibling cache miss.
-    pub(crate) retain: u8,
-    pub(crate) arena_offset: u32,
-    pub(crate) length: u32,
+    route_index: u8,
+    state: Held,
+    /// How many responses are being rendered from it. As many as there are
+    /// streams: more than a byte counts, and one lost would let go of a body
+    /// that is still read.
+    readers: u16,
+    arena_offset: u32,
+    length: u32,
+}
+
+/// What a [`CacheEntry`] holds.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    Nothing = 0,
+    /// The start of a body. Its region reaches to the end of the pool.
+    Part = 1,
+    Whole = 2,
 }
 
 #[repr(C)]
@@ -119,109 +120,135 @@ pub(crate) unsafe fn lookup_var(s: &HttpState, hash: u32) -> (*const u8, usize) 
     (core::ptr::null(), 0)
 }
 
-/// Find a fully-filled cache entry for `route_idx`. Used by the hit
-/// paths (`cache_try_or_fetch`, h1 inline `HANDLER_STATIC`/`TEMPLATE`)
-/// — returns -1 for entries that are still mid-fill so a sibling
-/// request doesn't render zero/partial bytes from `body_pool` while
-/// the original fetch is in flight.
-pub(crate) unsafe fn cache_lookup(s: &HttpState, route_idx: u8) -> i8 {
-    let mut i = 0usize;
-    while i < s.server.cache_count as usize {
-        let e = &*s.server.cache_entries.as_ptr().add(i);
-        let usable = e.flags & (CACHE_VALID | CACHE_COMPLETE);
-        if usable == (CACHE_VALID | CACHE_COMPLETE) && e.route_index == route_idx {
-            return i as i8;
-        }
-        i += 1;
-    }
-    -1
+/// The entry that holds route `route_idx`'s body, whole.
+unsafe fn cache_lookup(s: &HttpState, route_idx: u8) -> Option<usize> {
+    s.server
+        .cache_entries
+        .iter()
+        .position(|e| e.state == Held::Whole && e.route_index == route_idx)
 }
 
-/// Find any cache entry for `route_idx`, regardless of fill state.
-/// Used by `cache_retain_for_route` / `cache_release_for_route` so
-/// the refcount on an in-flight entry stays balanced even before
-/// the fill completes (e.g. a stream is closed mid-fetch).
-pub(crate) unsafe fn cache_lookup_any(s: &HttpState, route_idx: u8) -> i8 {
-    let mut i = 0usize;
-    while i < s.server.cache_count as usize {
-        let e = &*s.server.cache_entries.as_ptr().add(i);
-        if (e.flags & CACHE_VALID) != 0 && e.route_index == route_idx {
-            return i as i8;
-        }
-        i += 1;
+/// A response rendered from route `route_idx`'s entry is over.
+pub(crate) unsafe fn cache_release_for_route(s: &mut HttpState, route_idx: u8) {
+    if let Some(i) = cache_lookup(s, route_idx) {
+        let e = &mut s.server.cache_entries[i];
+        e.readers = e.readers.saturating_sub(1);
     }
-    -1
 }
 
-/// True when no cache entry is currently held by an in-flight
-/// reader. Callers that want to evict (or recycle the body_pool
-/// arena offsets) must check this first; an evict-while-reading
-/// would corrupt the reader's view of the body_pool region.
-unsafe fn cache_evictable(s: &HttpState) -> bool {
-    let mut i = 0usize;
-    while i < s.server.cache_count as usize {
-        let e = &*s.server.cache_entries.as_ptr().add(i);
-        if (e.flags & CACHE_VALID) != 0 && e.retain > 0 {
+/// Slot `idx` is done with the cache entry its response is rendered from, if it
+/// holds one. Every way a response ends comes through here, and however often
+/// it does, the entry is let go once.
+pub(crate) unsafe fn cache_release_for_slot(s: &mut HttpState, idx: usize) {
+    let slot = &mut *s.server.slots.as_mut_ptr().add(idx);
+    let held = slot.cache_retained != 0;
+    slot.cache_retained = 0;
+    if held && slot.matched_route >= 0 {
+        let route = slot.matched_route as u8;
+        cache_release_for_route(s, route);
+    }
+}
+
+/// The current slot has no more use for what its body comes from, the source or
+/// a cache entry. It need not hold either.
+pub(crate) unsafe fn release_body_source(s: &mut HttpState) {
+    release_file_chan(s);
+    if let Some(idx) = current_slot_index(s) {
+        cache_release_for_slot(s, idx);
+    }
+}
+
+/// Where the pool's inline bodies end, and the cache begins.
+unsafe fn inline_end(s: &HttpState) -> u32 {
+    s.server.routes[..s.server.route_count as usize]
+        .iter()
+        .filter(|r| r.source_index < 0 && r.body_len > 0)
+        .map(|r| r.body_offset + r.body_len)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Where the last entry ends.
+unsafe fn cache_end(s: &HttpState) -> u32 {
+    s.server
+        .cache_entries
+        .iter()
+        .filter(|e| e.state != Held::Nothing)
+        .map(|e| e.arena_offset + e.length)
+        .fold(inline_end(s), u32::max)
+}
+
+/// Begin an entry for route `route_idx` behind the others, whose filler holds
+/// `file_chan`. One that is there in part already was left by a client that is
+/// gone, and is dropped. Those nobody reads from make way when there is no room
+/// beside them. False when there is none beside those that are read from either:
+/// one must end first.
+///
+/// How long a body is, its source does not say. The route remembers how much it
+/// took the last time, or that what it was given was not enough
+/// ([`cache_fetch_step`]).
+unsafe fn cache_alloc(s: &mut HttpState, route_idx: u8) -> bool {
+    cache_drop_fill(s);
+    let needs = s.server.routes[usize::from(route_idx)].body_len.max(1);
+    let cap = s.server.body_pool_cap;
+    let mut evicted = false;
+    loop {
+        let start = cache_end(s);
+        let entries = &mut s.server.cache_entries;
+        // One that has the pool to itself needs no measuring.
+        let fits =
+            cap.saturating_sub(start) >= needs || entries.iter().all(|e| e.state == Held::Nothing);
+        if let Some(e) = entries
+            .iter_mut()
+            .find(|e| fits && e.state == Held::Nothing)
+        {
+            *e = CacheEntry {
+                route_index: route_idx,
+                state: Held::Part,
+                readers: 0,
+                arena_offset: start,
+                length: 0,
+            };
+            return true;
+        }
+        if evicted {
             return false;
         }
-        i += 1;
-    }
-    true
-}
-
-/// Decrement the reader refcount on the cache entry currently
-/// caching `route_idx`. No-op if no such entry exists or the
-/// counter is already zero (defensive — a misordered release
-/// shouldn't underflow).
-pub(crate) unsafe fn cache_release_for_route(s: &mut HttpState, route_idx: u8) {
-    let ci = cache_lookup_any(s, route_idx);
-    if ci < 0 {
-        return;
-    }
-    let e = &mut *s.server.cache_entries.as_mut_ptr().add(ci as usize);
-    if e.retain > 0 {
-        e.retain -= 1;
-    }
-}
-
-pub(crate) unsafe fn cache_evict_all(s: &mut HttpState) -> u32 {
-    s.server.cache_count = 0;
-    let mut inline_end: u32 = 0;
-    let mut i = 0usize;
-    while i < s.server.route_count as usize {
-        let r = &*s.server.routes.as_ptr().add(i);
-        if r.source_index < 0 && r.body_len > 0 {
-            let end = r.body_offset + r.body_len;
-            if end > inline_end {
-                inline_end = end;
-            }
+        for e in entries.iter_mut().filter(|e| e.readers == 0) {
+            e.state = Held::Nothing;
         }
-        i += 1;
+        evicted = true;
     }
-    inline_end
 }
 
-/// Returns -1 if any existing cache entry has `retain > 0` —
-/// caller must defer (treat as Busy) and retry on a later tick.
-/// Otherwise evicts all entries, allocates a fresh entry at idx 0
-/// for `route_idx`, and returns 0.
-pub(crate) unsafe fn cache_alloc(s: &mut HttpState, route_idx: u8) -> i32 {
-    if !cache_evictable(s) {
-        return -1;
+/// Drop the fill in flight: the partial body is never served. Its route, and
+/// the size of the region it had.
+#[inline(never)]
+unsafe fn cache_drop_fill(s: &mut HttpState) -> (u8, u32) {
+    let cap = s.server.body_pool_cap;
+    let mut dropped = (0, 0);
+    for e in s.server.cache_entries.iter_mut() {
+        if e.state == Held::Part {
+            e.state = Held::Nothing;
+            dropped = (e.route_index, cap.saturating_sub(e.arena_offset));
+        }
     }
-    let arena_end: u32 = cache_evict_all(s);
+    dropped
+}
 
-    let idx = 0usize;
-    let e = &mut *s.server.cache_entries.as_mut_ptr().add(idx);
-    e.route_index = route_idx;
-    e.flags = CACHE_VALID;
-    e.retain = 0;
-    s.server.cache_tick = s.server.cache_tick.wrapping_add(1);
-    e.lru_tick = s.server.cache_tick;
-    e.arena_offset = arena_end;
-    e.length = 0;
-    s.server.cache_count = 1;
-    idx as i32
+/// A `source:` file that could not be read whole: log it and drop the partial
+/// fill, so the next request for the route selects the file again.
+///
+/// # Safety
+/// `s.syscalls` is bound.
+#[inline(never)]
+unsafe fn cache_refuse_unread(s: &mut HttpState) {
+    let (route, _) = cache_drop_fill(s);
+    let mut m = super::params::LogLine::new();
+    m.push(b"[http] route ");
+    m.num(route as u64);
+    m.push(b": its source could not be read whole; not cached");
+    m.emit(s);
 }
 
 /// A `source:` file larger than the cache region: log it and drop the
@@ -232,10 +259,7 @@ pub(crate) unsafe fn cache_alloc(s: &mut HttpState, route_idx: u8) -> i32 {
 /// up front, and a prefix served as the body is a corrupt document that reads
 /// as a working route. The remedy the log names is an uncached file route,
 /// which streams from the source without holding the file.
-///
-/// # Safety
-/// `s.syscalls` is bound.
-pub(crate) unsafe fn cache_refuse_oversize(s: &mut HttpState) {
+unsafe fn cache_refuse_oversize(s: &mut HttpState) {
     let (route, region) = cache_drop_fill(s);
     let mut m = super::params::LogLine::new();
     m.push(b"[http] refused: route ");
@@ -246,106 +270,43 @@ pub(crate) unsafe fn cache_refuse_oversize(s: &mut HttpState) {
     m.emit(s);
 }
 
-/// A `source:` file that could not be read whole: log it and drop the partial
-/// fill, so the next request for the route selects the file again.
-///
-/// # Safety
-/// `s.syscalls` is bound.
-#[inline(never)]
-pub(crate) unsafe fn cache_refuse_unread(s: &mut HttpState) {
-    let (route, _) = cache_drop_fill(s);
-    let mut m = super::params::LogLine::new();
-    m.push(b"[http] route ");
-    m.num(route as u64);
-    m.push(b": its source could not be read whole; not cached");
-    m.emit(s);
-}
-
-/// Drop the fill in flight: its route, and the size of the region it had.
-#[inline(never)]
-unsafe fn cache_drop_fill(s: &mut HttpState) -> (u8, u32) {
-    let ce = &mut *s.server.cache_entries.as_mut_ptr();
-    let route = ce.route_index;
-    let region = (s.server.body_pool_cap).saturating_sub(ce.arena_offset);
-    ce.flags = 0;
-    ce.length = 0;
-    ce.retain = 0;
-    s.server.cache_count = 0;
-    (route, region)
-}
-
-#[cfg(feature = "h2")]
+/// What [`cache_try_or_fetch`] found.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum CacheLookup {
-    /// Cache hit; `route.body_offset` / `route.body_len` now point at
-    /// the cached arena region. Caller can render immediately.
+    /// `route.body_offset` / `route.body_len` point at the cached body, and
+    /// the caller counts as its reader until `cache_release_for_route`. It can
+    /// render immediately.
     Hit,
-    /// Cache miss; the route's source has been selected on `file_chan`.
-    /// Caller must run `cache_fetch_step` until it returns `Ready`.
+    /// The route's source has been selected on `file_chan`, which the caller
+    /// holds. `cache_fetch_step` reads it.
     Pending,
-    /// `file_chan` isn't wired or `source_index < 0` — caller should
-    /// fall back to inline body if any.
+    /// The route has no source, or there is none wired: its body is inline.
     NoSource,
-    /// `file_chan` is currently held by another slot. Caller should
-    /// mark the stream Fetching anyway and retry on subsequent ticks
-    /// — `drive_cache_fetch` re-attempts `cache_try_or_fetch` until
-    /// the lock frees, at which point it transitions to `Pending`
-    /// and the normal fetch flow resumes.
+    /// Another slot holds `file_chan`, or the pool is full of bodies that are
+    /// being read from. The caller asks again on a later tick.
     Busy,
     /// The source does not hold the route's item. Nothing is cached and
     /// `file_chan` is free; the caller answers 500.
     Failed,
 }
 
-#[cfg(feature = "h2")]
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum CacheStepResult {
-    Pending,
-    Ready,
-    Error,
-}
-
-/// h2-friendly entry point: try cache first, otherwise kick off a fetch.
-/// Mirrors the h1 path in `step()::DispatchRoute` for HANDLER_STATIC /
-/// HANDLER_TEMPLATE with `source_index >= 0`.
-#[cfg(feature = "h2")]
+/// Look route `route_idx`'s body up in the cache, or begin to read it in.
 pub(crate) unsafe fn cache_try_or_fetch(s: &mut HttpState, route_idx: i8) -> CacheLookup {
-    let r = &*s.server.routes.as_ptr().add(route_idx as usize);
-    let src_idx = r.source_index;
+    let ri = route_idx as usize;
+    let src_idx = s.server.routes[ri].source_index;
     if src_idx < 0 || s.server.file_chan < 0 {
         return CacheLookup::NoSource;
     }
-    let ci = cache_lookup(s, route_idx as u8);
-    if ci >= 0 {
-        let ce = &mut *s.server.cache_entries.as_mut_ptr().add(ci as usize);
-        s.server.cache_tick = s.server.cache_tick.wrapping_add(1);
-        ce.lru_tick = s.server.cache_tick;
-        // Retain the entry while emission is in flight — without
-        // this, a sibling cache miss could evict and reuse the
-        // body_pool region we're about to render from. Caller
-        // releases via `cache_release_for_route` at end-of-emission.
-        ce.retain = ce.retain.saturating_add(1);
-        let r = &mut *s.server.routes.as_mut_ptr().add(route_idx as usize);
-        r.body_offset = ce.arena_offset;
-        r.body_len = ce.length;
+    if let Some(i) = cache_lookup(s, ri as u8) {
+        cache_read(s, i);
         return CacheLookup::Hit;
     }
-    // Cross-slot serialisation: only one slot may hold `file_chan`
-    // at a time. If another slot is mid-fetch, return Busy without
-    // selecting or claiming a cache slot — caller marks the
-    // stream Fetching and `drive_cache_fetch` will retry on the
-    // next tick. Without this gate, two concurrent h2 streams or
-    // an h1 + h2 race would both call FLUSH/SELECT and shred each
-    // other's pending fetch.
+    // Only one slot may hold `file_chan` at a time: two that both issued
+    // FLUSH/SELECT would shred each other's fetch.
     if !try_acquire_file_chan(s) {
         return CacheLookup::Busy;
     }
-    // Cache_alloc returns -1 if the existing entry is retained by
-    // an in-flight reader — in that case we can't repurpose the
-    // body_pool region without corrupting the reader's view.
-    // Defer (Busy) and release the file_chan lock so progress can
-    // still happen elsewhere; we'll retry next tick.
-    if cache_alloc(s, route_idx as u8) < 0 {
+    if !cache_alloc(s, ri as u8) {
         release_file_chan(s);
         return CacheLookup::Busy;
     }
@@ -357,83 +318,90 @@ pub(crate) unsafe fn cache_try_or_fetch(s: &mut HttpState, route_idx: i8) -> Cac
     CacheLookup::Pending
 }
 
-/// Drive one tick of the cache fetch loop. Mirrors `Phase::CacheStream`
-/// without touching `s.server.phase`. On `Ready`, the matched route's
-/// `body_offset` / `body_len` are updated to point at the cached arena.
-#[cfg(feature = "h2")]
-pub(crate) unsafe fn cache_fetch_step(s: &mut HttpState) -> CacheStepResult {
-    if s.server.file_chan < 0 || s.server.cache_count == 0 {
-        return CacheStepResult::Error;
-    }
-    let before = source_state(s);
-    if before == SourceState::Waiting {
-        return CacheStepResult::Pending;
-    }
+/// Somebody is about to render the body in entry `i`.
+unsafe fn cache_read(s: &mut HttpState, i: usize) {
+    let e = &mut s.server.cache_entries[i];
+    e.readers = e.readers.saturating_add(1);
+    let (offset, length) = (e.arena_offset, e.length);
+    let r = &mut s.server.routes[usize::from(s.server.cache_entries[i].route_index)];
+    r.body_offset = offset;
+    r.body_len = length;
+}
 
-    let ce_idx = 0usize;
-    let ce = &mut *s.server.cache_entries.as_mut_ptr().add(ce_idx);
-    let arena_off = ce.arena_offset as usize;
-    let cur_len = ce.length as usize;
-    let pool_cap = s.server.body_pool_cap as usize;
-    let used = arena_off.saturating_add(cur_len);
-    let space = pool_cap.saturating_sub(used);
-    if space > 0 && !s.server.body_pool.is_null() && before == SourceState::Data {
-        let dst = s.server.body_pool.add(arena_off + cur_len);
-        let to_read = space.min(SEND_BUF_SIZE);
-        let n = ((*s.syscalls).channel_read)(s.server.file_chan, dst, to_read);
+/// What a step of the fill in flight came to. After any but `Waiting` and
+/// `Reading`, `file_chan` is free.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CacheStepResult {
+    /// The source has nothing to read yet.
+    Waiting,
+    /// Some of the body was read, and there may be more.
+    Reading,
+    /// All of it was, and the caller counts as its reader, as after a
+    /// [`CacheLookup::Hit`].
+    Ready,
+    /// It does not fit beside what else is cached. `cache_try_or_fetch` begins
+    /// again, with more room or when there is some.
+    Again,
+    /// It is larger than the pool has room for at all.
+    TooLarge,
+    /// The source failed, or ended the body short.
+    Failed,
+}
+
+/// Read what the source has for the fill in flight.
+pub(crate) unsafe fn cache_fetch_step(s: &mut HttpState) -> CacheStepResult {
+    let r = fetch_step(s);
+    if !matches!(r, CacheStepResult::Waiting | CacheStepResult::Reading) {
+        release_file_chan(s);
+    }
+    r
+}
+
+unsafe fn fetch_step(s: &mut HttpState) -> CacheStepResult {
+    let entries = &s.server.cache_entries;
+    let Some(i) = entries.iter().position(|e| e.state == Held::Part) else {
+        return CacheStepResult::Failed;
+    };
+    let mut state = source_state(s);
+    if state == SourceState::Waiting {
+        return CacheStepResult::Waiting;
+    }
+    let (offset, length) = (entries[i].arena_offset, entries[i].length);
+    let at = offset + length;
+    let room = s.server.body_pool_cap.saturating_sub(at) as usize;
+    if room > 0 && state == SourceState::Data {
+        let dst = s.server.body_pool.add(at as usize);
+        let n = ((*s.syscalls).channel_read)(s.server.file_chan, dst, room.min(SEND_BUF_SIZE));
         if n > 0 {
-            ce.length += n as u32;
+            s.server.cache_entries[i].length += n as u32;
             s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(n as u32);
         }
+        // Asked again after the read: the item is whole only once its end is
+        // stated and nothing is left to read.
+        state = source_state(s);
     }
-
-    // Asked again AFTER the read: the item is whole only once its end is
-    // stated and nothing is left to read (one read per tick is the plumbing
-    // limit). Mirrors the h1 `Phase::CacheStream` path.
-    let after = source_state(s);
-    if after == SourceState::Failed {
-        cache_refuse_unread(s);
-        return CacheStepResult::Error;
-    }
-    let in_after = after == SourceState::Data;
-    let eof = after == SourceState::Whole;
-
-    let new_len = ce.length as usize;
-    let full = (arena_off + new_len) >= pool_cap;
-    if full && !eof {
-        if in_after {
-            // Bytes remain past the region: the file is bigger than the
-            // cache can hold. Refused, never published as complete.
-            cache_refuse_oversize(s);
-            return CacheStepResult::Error;
+    match state {
+        SourceState::Failed => {
+            cache_refuse_unread(s);
+            CacheStepResult::Failed
         }
-        // Exactly full so far; the source has not yet said whether it
-        // ended here. Wait for HUP (complete) or more bytes (refused).
-        return CacheStepResult::Pending;
-    }
-    if eof {
-        ce.flags |= CACHE_COMPLETE;
-        // Retain on behalf of the imminent reader (the stream that
-        // requested this fetch). Without this, a sibling cache
-        // miss arriving in the same tick before the reader runs
-        // could evict and overwrite the body_pool region.
-        ce.retain = ce.retain.saturating_add(1);
-        // Resolve the route from the CACHE ENTRY, not from
-        // `cur_matched_route` on the active slot. h2's
-        // `dispatch_request` mutates the slot's matched_route every
-        // time it picks up a new pending stream; if the slot has
-        // moved on to dispatching another stream while this fetch
-        // was completing, `cur_matched_route` would point at the
-        // wrong route and we'd publish the cache body's offset/len
-        // there. The cache entry remembers which route it was
-        // allocated for — that's the canonical answer.
-        let ri = ce.route_index as usize;
-        if ri < MAX_ROUTES {
-            let r = &mut *s.server.routes.as_mut_ptr().add(ri);
-            r.body_offset = ce.arena_offset;
-            r.body_len = ce.length;
+        SourceState::Whole => {
+            s.server.cache_entries[i].state = Held::Whole;
+            cache_read(s, i);
+            CacheStepResult::Ready
         }
-        return CacheStepResult::Ready;
+        // Bytes remain past the region.
+        SourceState::Data
+            if s.server.cache_entries[i].length as usize >= room + length as usize =>
+        {
+            if offset == inline_end(s) {
+                cache_refuse_oversize(s);
+                return CacheStepResult::TooLarge;
+            }
+            let (route, region) = cache_drop_fill(s);
+            s.server.routes[usize::from(route)].body_len = region + 1;
+            CacheStepResult::Again
+        }
+        _ => CacheStepResult::Reading,
     }
-    CacheStepResult::Pending
 }

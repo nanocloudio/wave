@@ -24,20 +24,14 @@
 //!           pcmu, pcma, opus, h264 or vp8. TX refuses a stream of any other
 //!           codec; RX tags every receive record with it)
 //!   tag 7: rx_ssrc    (u32, default 0 — accept any inbound SSRC)
-//!   tag 8: srtp_key   (16 bytes, optional AES-128-GCM master key)
-//!   tag 9: srtp_salt  (12 bytes, optional AES-128-GCM master salt)
-//!   tag 10: srtp_auth_key (20 bytes, optional AES-CM/SHA1 auth key)
-//!   tag 11: srtp_cm_salt (14 bytes, optional AES-CM session salt)
-//!   tag 12: srtp_profile (u8, 0 = GCM, 1 = AES-CM/SHA1-80)
 //!   tag 23: turn_relay (str, `host[:port]` of an optional relay, port 3478)
 //!   tag 24: turn_peer (str, `host[:port]` permitted at the relay, port 5004)
-//!   tag 17: dtls_srtp_export (56 bytes, DTLS-SRTP exporter material)
-//!   tag 22: dtls_srtp_context (DTLS-SRTP context record: session, generation,
-//!           role, profile and exporter material; `dtls_srtp_wire.rs`)
-//!   tag 18: dtls_srtp_role (u8, 0 = client, 1 = server)
 //!   tag 19: route (38 bytes: mid_len, MID[32], PT, SSRC)
-//!   tag 20: dtls_srtp_cm_export (60 bytes, AES-CM master key/salt material)
 //!   tag 21: turn_channel (u16, optional bound TURN channel number)
+//!
+//! Media leaves and arrives here as plain RTP, which anyone on the path can
+//! read. SRTP is the network path's to apply, where the keys are held: this
+//! module takes no key.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -98,10 +92,8 @@ pub mod turn_wire {
 
 // Shared media-plane mechanics are mounted in the production RTP module as
 // well as the host harness. Keeping these bounded cores available here lets a
-// graph compose negotiated routing, packetization, pacing, feedback control,
-// clock alignment, and replay protection without duplicating state machines.
-#[path = "../../common/dtls_srtp_wire.rs"]
-pub mod dtls_srtp_wire;
+// graph compose negotiated routing, packetization, pacing, feedback control
+// and clock alignment without duplicating state machines.
 #[path = "../../common/rtp_congestion.rs"]
 pub mod rtp_congestion;
 #[path = "../../common/rtp_pacer.rs"]
@@ -112,8 +104,6 @@ pub mod rtp_payload;
 pub mod rtp_route;
 #[path = "../../common/rtp_sync.rs"]
 pub mod rtp_sync;
-#[path = "../../common/srtp_core.rs"]
-pub mod srtp_core;
 
 // `sframe_core` and `webrtc_sdp` are NOT mounted here. Nothing in this
 // module uses them, and a core mounted merely to give tests a production
@@ -159,8 +149,8 @@ unsafe fn __aeabi_memmove(dest: *mut u8, src: *const u8, n: usize) {
 const NET_BUF_SIZE: usize = NET_OUT_MAX_RECORD;
 
 /// Largest RTP payload we TRANSMIT. What we send is a policy choice: 1200
-/// bytes leaves room under a 1500-byte MTU for IP, UDP, SRTP and a TURN
-/// envelope, which is the budget WebRTC peers assume.
+/// bytes leaves room under a 1500-byte MTU for IP, UDP, a TURN envelope and
+/// the SRTP tag a secured path adds, which is the budget WebRTC peers assume.
 const TX_MTU: usize = 1200;
 
 /// What a TURN Send indication adds around the packet it carries: the STUN
@@ -169,12 +159,11 @@ const TX_MTU: usize = 1200;
 /// header, which this covers.
 const TURN_SEND_OVERHEAD: usize = turn_wire::STUN_HEADER_LEN + 12 + 4 + 3 + 8;
 
-/// Transmit packet buffer: the header, the largest payload, the SRTP tag, and
-/// the TURN envelope the relayed path writes around them in place. The
-/// packetizer writes each payload straight into it after the header, so there
-/// is no separate payload buffer to copy from.
-const PKT_BUF_SIZE: usize =
-    RTP_HEADER_SIZE + TX_MTU + srtp_core::SRTP_AUTH_TAG_LEN + TURN_SEND_OVERHEAD;
+/// Transmit packet buffer: the header, the largest payload, and the TURN
+/// envelope the relayed path writes around them in place. The packetizer
+/// writes each payload straight into it after the header, so there is no
+/// separate payload buffer to copy from.
+const PKT_BUF_SIZE: usize = RTP_HEADER_SIZE + TX_MTU + TURN_SEND_OVERHEAD;
 
 /// Largest `UNIT` fragment payload the media input accepts — the `max_payload`
 /// fact on `audio_in` / `video_in`. A larger access unit arrives as several
@@ -225,7 +214,6 @@ struct RxSsrcState {
     ssrc: u32,
     last_seq: u16,
     valid: u8,
-    replay: srtp_core::SrtpReplay,
 }
 
 impl RxSsrcState {
@@ -234,7 +222,6 @@ impl RxSsrcState {
             ssrc: 0,
             last_seq: 0,
             valid: 0,
-            replay: srtp_core::SrtpReplay::new(),
         }
     }
 }
@@ -363,30 +350,11 @@ struct RtpState {
     _pad_rx: u8,
     /// Inbound SSRC negotiated for this leg. Zero is the explicit wildcard.
     rx_ssrc: u32,
-    srtp_key: [u8; 16],
-    srtp_salt: [u8; 12],
-    srtp_key_set: u8,
-    srtp_salt_set: u8,
-    /// The AES-CM/SHA1-80 auth key with its HMAC pads already compressed:
-    /// built once where the key is installed, so a packet costs its own
-    /// SHA-1 blocks and not the key's. The key bytes are not kept.
-    srtp_auth: fluxor_sdk::crypto::hmac_sha1::HmacSha1Key,
-    srtp_cm_salt: [u8; 14],
-    srtp_auth_set: u8,
-    srtp_cm_salt_set: u8,
-    srtp_profile: u8,
     turn_relay_ip: u32,
     turn_relay_port: u16,
     turn_peer_ip: u32,
     turn_peer_port: u16,
     turn_channel: u16,
-    dtls_srtp_export: [u8; 56],
-    dtls_srtp_export_set: u8,
-    dtls_srtp_cm_export: [u8; 60],
-    dtls_srtp_cm_export_set: u8,
-    dtls_srtp_role: u8,
-    dtls_session: u32,
-    dtls_generation: u32,
     route_table: rtp_route::RtpRouteTable,
     rx_sources: [RxSsrcState; MAX_RX_SSRC],
     packets_received: u32,
@@ -413,7 +381,8 @@ struct RtpState {
     // Buffers
     ctrl_buf: [u8; CTRL_MSG_SIZE],
     /// The packet `send_rtp_packet` sends: header, then the payload the
-    /// packetizer wrote at `RTP_HEADER_SIZE`, then the tag or TURN envelope.
+    /// packetizer wrote at `RTP_HEADER_SIZE`; or the TURN envelope with both
+    /// inside.
     pkt_buf: [u8; PKT_BUF_SIZE],
     /// One inbound frame, then the receive record built over it in place —
     /// and that record while `pending_out` parks it on backpressure.
@@ -458,74 +427,6 @@ impl RtpState {
         None
     }
 
-    /// Install the RFC 5764/DTLS-SRTP AES-128-GCM exporter layout. The
-    /// exporter is supplied by the DTLS owner (typically Fluxor/Kagi); Wave
-    /// never performs a handshake or retains DTLS private state.
-    fn install_dtls_srtp_export(&mut self) {
-        if self.dtls_srtp_export_set == 0 {
-            return;
-        }
-        let (key_off, salt_off) = if self.dtls_srtp_role == 0 {
-            (0, 32)
-        } else {
-            (16, 44)
-        };
-        let mut master_key = [0u8; 16];
-        let mut master_salt = [0u8; 12];
-        master_key.copy_from_slice(&self.dtls_srtp_export[key_off..key_off + 16]);
-        master_salt.copy_from_slice(&self.dtls_srtp_export[salt_off..salt_off + 12]);
-        srtp_core::derive_aead_key_salt(
-            &master_key,
-            &master_salt,
-            0,
-            2,
-            &mut self.srtp_key,
-            &mut self.srtp_salt,
-        );
-        self.srtp_key_set = 1;
-        self.srtp_salt_set = 1;
-        self.srtp_profile = 0;
-    }
-
-    fn install_dtls_srtp_cm_export(&mut self) {
-        if self.dtls_srtp_cm_export_set == 0 {
-            return;
-        }
-        let (key_off, salt_off) = if self.dtls_srtp_role == 0 {
-            (0, 32)
-        } else {
-            (16, 46)
-        };
-        let mut master_key = [0u8; 16];
-        let mut master_salt = [0u8; 14];
-        master_key.copy_from_slice(&self.dtls_srtp_cm_export[key_off..key_off + 16]);
-        master_salt.copy_from_slice(&self.dtls_srtp_cm_export[salt_off..salt_off + 14]);
-        let mut auth_key = [0u8; 20];
-        srtp_core::derive_aes_cm_session_keys(
-            &master_key,
-            &master_salt,
-            &mut self.srtp_key,
-            &mut auth_key,
-            &mut self.srtp_cm_salt,
-        );
-        self.install_srtp_auth_key(&mut auth_key);
-        self.srtp_key_set = 1;
-        self.srtp_cm_salt_set = 1;
-        self.srtp_profile = 1;
-    }
-
-    /// Install the AES-CM/SHA1-80 session auth key: prepare its HMAC state
-    /// once, for every packet after. The caller's copy of the key is wiped
-    /// once prepared: only the prepared states remain.
-    fn install_srtp_auth_key(&mut self, key: &mut [u8; 20]) {
-        // The key it replaces is wiped first: its states are as good as
-        // that key, and an assignment drops them unwiped.
-        self.srtp_auth.wipe();
-        self.srtp_auth = fluxor_sdk::crypto::hmac_sha1::HmacSha1Key::new(key);
-        fluxor_sdk::crypto::zeroize::zeroize(key);
-        self.srtp_auth_set = 1;
-    }
-
     fn init(&mut self, syscalls: *const SyscallTable) {
         self.syscalls = syscalls;
         self.media_chan = -1;
@@ -558,28 +459,11 @@ impl RtpState {
         self.seq_valid = 0;
         self._pad_rx = 0;
         self.rx_ssrc = 0;
-        self.srtp_key = [0; 16];
-        self.srtp_salt = [0; 12];
-        self.srtp_key_set = 0;
-        self.srtp_salt_set = 0;
-        // No key yet: the states are zero, not those of some placeholder key.
-        self.srtp_auth.wipe();
-        self.srtp_cm_salt = [0; 14];
-        self.srtp_auth_set = 0;
-        self.srtp_cm_salt_set = 0;
-        self.srtp_profile = 0;
         self.turn_relay_ip = 0;
         self.turn_relay_port = 3478;
         self.turn_peer_ip = 0;
         self.turn_peer_port = 5004;
         self.turn_channel = 0;
-        self.dtls_srtp_export = [0; 56];
-        self.dtls_srtp_export_set = 0;
-        self.dtls_srtp_cm_export = [0; 60];
-        self.dtls_srtp_cm_export_set = 0;
-        self.dtls_srtp_role = 0;
-        self.dtls_session = 0;
-        self.dtls_generation = 0;
         self.route_table = rtp_route::RtpRouteTable::new();
         self.rx_sources = [RxSsrcState::empty(); MAX_RX_SSRC];
         self.packets_received = 0;
@@ -661,7 +545,6 @@ unsafe fn adopt_turn(s: &mut RtpState, sys: &SyscallTable) -> bool {
 }
 
 mod params_def {
-    use super::dtls_srtp_wire;
     use super::rtp_payload;
     use super::rtp_route;
     use super::RtpState;
@@ -671,7 +554,8 @@ mod params_def {
     fluxor_rt::define_params! {
         RtpState;
 
-        // Tags 1, 2 and 5 are retired; the next allocation is 27.
+        // Tags 1, 2, 5, 8 to 18, 20 and 22 are retired; the next allocation
+        // is 27.
         26, authority, str, 0
             => |s, d, len| { s.peer.set(core::slice::from_raw_parts(d, len)); };
 
@@ -697,83 +581,10 @@ mod params_def {
         7, rx_ssrc, u32, 0
             => |s, d, len| { s.rx_ssrc = p_u32(d, len, 0, 0); };
 
-        8, srtp_key, u8, 0
-            => |s, d, len| {
-                if len == 16 { core::ptr::copy_nonoverlapping(d, s.srtp_key.as_mut_ptr(), 16); s.srtp_key_set = 1; }
-            };
-
-        9, srtp_salt, u8, 0
-            => |s, d, len| {
-                if len == 12 { core::ptr::copy_nonoverlapping(d, s.srtp_salt.as_mut_ptr(), 12); s.srtp_salt_set = 1; }
-            };
-
-        10, srtp_auth_key, u8, 0
-            => |s, d, len| {
-                if len == 20 {
-                    let mut key = [0u8; 20];
-                    core::ptr::copy_nonoverlapping(d, key.as_mut_ptr(), 20);
-                    s.install_srtp_auth_key(&mut key);
-                }
-            };
-
-        11, srtp_cm_salt, u8, 0
-            => |s, d, len| {
-                if len == 14 { core::ptr::copy_nonoverlapping(d, s.srtp_cm_salt.as_mut_ptr(), 14); s.srtp_cm_salt_set = 1; }
-            };
-
-        12, srtp_profile, u8, 0
-            => |s, d, len| { s.srtp_profile = p_u8(d, len, 0, 0).min(1); };
-
-        // Tags 13, 14, 15 and 16 are retired.
         23, turn_relay, str, 0
             => |s, d, len| { s.turn_relay.set(core::slice::from_raw_parts(d, len)); };
         24, turn_peer, str, 0
             => |s, d, len| { s.turn_peer.set(core::slice::from_raw_parts(d, len)); };
-
-        17, dtls_srtp_export, u8, 0
-            => |s, d, len| {
-                if len == 56 {
-                    core::ptr::copy_nonoverlapping(d, s.dtls_srtp_export.as_mut_ptr(), 56);
-                    s.dtls_srtp_export_set = 1;
-                    s.install_dtls_srtp_export();
-                }
-            };
-
-        18, dtls_srtp_role, u8, 0
-            => |s, d, len| {
-                s.dtls_srtp_role = p_u8(d, len, 0, 0).min(1);
-                s.install_dtls_srtp_export();
-                s.install_dtls_srtp_cm_export();
-            };
-
-        20, dtls_srtp_cm_export, u8, 0 => |s, d, len| {
-            if len == 60 {
-                unsafe { core::ptr::copy_nonoverlapping(d, s.dtls_srtp_cm_export.as_mut_ptr(), 60); }
-                s.dtls_srtp_cm_export_set = 1;
-                s.install_dtls_srtp_cm_export();
-            }
-        };
-
-        22, dtls_srtp_context, u8, 0 => |s, d, len| {
-            if let Some(ctx) = dtls_srtp_wire::DtlsSrtpWireContext::decode(core::slice::from_raw_parts(d, len)) {
-                // A context is a generation fence: stale handshake output must
-                // never replace keys from a newer ICE/DTLS generation.
-                if ctx.session != 0 && s.dtls_session != 0 && ctx.session != s.dtls_session { return; }
-                if ctx.generation < s.dtls_generation { return; }
-                s.dtls_session = ctx.session;
-                s.dtls_generation = ctx.generation;
-                s.dtls_srtp_role = ctx.role;
-                if ctx.profile == dtls_srtp_wire::DTLS_SRTP_PROFILE_AES_CM_SHA1_80 {
-                    s.dtls_srtp_cm_export.copy_from_slice(&ctx.exporter);
-                    s.dtls_srtp_cm_export_set = 1;
-                    s.install_dtls_srtp_cm_export();
-                } else {
-                    s.dtls_srtp_export[..56].copy_from_slice(&ctx.exporter[..56]);
-                    s.dtls_srtp_export_set = 1;
-                    s.install_dtls_srtp_export();
-                }
-            }
-        };
 
         19, route, u8, 0
             => |s, d, len| {
@@ -1676,76 +1487,21 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
     // Validate the header and locate the payload — version, CSRC list, §5.3.1
     // extension and §5.1 padding, all in the shared core.
     let pkt = s.rx_buf.as_mut_ptr();
-    let Some(mut h) = rtp_parse(core::slice::from_raw_parts(pkt, media_len)) else {
+    let Some(h) = rtp_parse(core::slice::from_raw_parts(pkt, media_len)) else {
         return true;
     };
-    if h.payload_type != s.payload_type || (s.rx_ssrc != 0 && h.ssrc != s.rx_ssrc) {
-        return true;
-    }
-    // Keep replay and loss state independent for each admitted SSRC. A
-    // wildcard receiver may carry several tracks (for example audio and
-    // video); one global sequence window would reject valid packets and
-    // manufacture loss whenever the streams interleave.
-    let Some(source_idx) = s.rx_source(h.ssrc) else {
-        return true;
-    };
-    let mut authenticated_len = media_len;
-    if s.srtp_profile == 1 && s.srtp_key_set != 0 && s.srtp_auth_set != 0 && s.srtp_cm_salt_set != 0
-    {
-        let prior = s.rx_sources[source_idx]
-            .replay
-            .highest()
-            .unwrap_or(h.seq as u64);
-        let roc = srtp_core::estimate_roc(prior, h.seq) as u32;
-        let index = srtp_core::packet_index(roc, h.seq);
-        let Some(plain_len) = srtp_core::unprotect_aes_cm_sha1_80_keyed(
-            &s.srtp_key,
-            &s.srtp_auth,
-            &s.srtp_cm_salt,
-            h.ssrc,
-            index,
-            core::slice::from_raw_parts_mut(pkt, media_len),
-            RTP_HEADER_SIZE,
-        ) else {
-            return true;
-        };
-        if !s.rx_sources[source_idx].replay.accept(index) {
-            return true;
-        }
-        authenticated_len = plain_len;
-        h = match rtp_parse(core::slice::from_raw_parts(pkt, authenticated_len)) {
-            Some(v) => v,
-            None => return true,
-        };
-    } else if s.srtp_profile == 0 && s.srtp_key_set != 0 && s.srtp_salt_set != 0 {
-        let prior = s.rx_sources[source_idx]
-            .replay
-            .highest()
-            .unwrap_or(h.seq as u64);
-        let roc = srtp_core::estimate_roc(prior, h.seq) as u32;
-        let index = srtp_core::packet_index(roc, h.seq);
-        let Some(plain_len) = srtp_core::unprotect_aes128_gcm(
-            &s.srtp_key,
-            &s.srtp_salt,
-            h.ssrc,
-            index,
-            core::slice::from_raw_parts_mut(pkt, media_len),
-            RTP_HEADER_SIZE,
-        ) else {
-            return true;
-        };
-        if !s.rx_sources[source_idx].replay.accept(index) {
-            return true;
-        }
-        authenticated_len = plain_len;
-        h = match rtp_parse(core::slice::from_raw_parts(pkt, authenticated_len)) {
-            Some(header) => header,
-            None => return true,
-        };
-    }
     // Payload type and SSRC identify the negotiated media stream. Reject
     // mismatches before sequence/loss accounting so another codec or
     // participant cannot contaminate the admitted stream's statistics.
+    if h.payload_type != s.payload_type || (s.rx_ssrc != 0 && h.ssrc != s.rx_ssrc) {
+        return true;
+    }
+    // Keep loss state independent for each admitted SSRC. A wildcard receiver
+    // may carry several tracks (for example audio and video); one global
+    // sequence count would manufacture loss whenever the streams interleave.
+    let Some(source_idx) = s.rx_source(h.ssrc) else {
+        return true;
+    };
     let header_len = h.payload_start;
     let payload_end = h.payload_end;
     let seq = h.seq;
@@ -1784,7 +1540,7 @@ unsafe fn step_rx_one(s: &mut RtpState) -> bool {
 
     // One `packets` record, framed with the shared TLV so records never
     // concatenate on the byte-stream channel: payload is `[seq][audio]`.
-    let mid = rtp_mid(core::slice::from_raw_parts(pkt, authenticated_len), &h);
+    let mid = rtp_mid(core::slice::from_raw_parts(pkt, media_len), &h);
     if !s.route_table.is_empty() && s.route_table.resolve(mid, h.payload_type, h.ssrc).is_none() {
         return true;
     }
@@ -1907,53 +1663,14 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
 
     // Send packet via CMD_DG_SEND_TO:
     //   [0x21][len_lo][len_hi][ep_id:1][af:1=4][dst_addr:4 BE][dst_port:2 LE][rtp_packet...]
-    let plain_len = RTP_HEADER_SIZE + payload_len;
-    let total = if s.srtp_profile == 1
-        && s.srtp_key_set != 0
-        && s.srtp_auth_set != 0
-        && s.srtp_cm_salt_set != 0
-    {
-        // The packet and the tag's room behind it; `PKT_BUF_SIZE` holds a
-        // `TX_MTU` payload's.
-        let protected = plain_len + srtp_core::SRTP_AES_CM_TAG_LEN;
-        if protected <= PKT_BUF_SIZE {
-            srtp_core::protect_aes_cm_sha1_80_keyed(
-                &s.srtp_key,
-                &s.srtp_auth,
-                &s.srtp_cm_salt,
-                s.ssrc,
-                s.seq_num as u64,
-                core::slice::from_raw_parts_mut(pkt, protected),
-                RTP_HEADER_SIZE,
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        }
-    } else if s.srtp_profile == 0 && s.srtp_key_set != 0 && s.srtp_salt_set != 0 {
-        srtp_core::protect_aes128_gcm(
-            &s.srtp_key,
-            &s.srtp_salt,
-            s.ssrc,
-            s.seq_num as u64,
-            core::slice::from_raw_parts_mut(pkt, PKT_BUF_SIZE),
-            RTP_HEADER_SIZE,
-            plain_len,
-        )
-        .unwrap_or(0)
-    } else {
-        plain_len
-    };
-    if total == 0 {
-        return;
-    }
+    let total = RTP_HEADER_SIZE + payload_len;
     let mut wire_total = total;
     let mut dest_ip = s.peer_ip;
     let mut dest_port = s.peer_port;
     if s.turn_relay_ip != 0 && s.turn_peer_ip != 0 {
-        // Preserve the encrypted RTP while the packet buffer is reused for
-        // the TURN indication envelope. The relay receives the indication;
-        // its XOR-PEER-ADDRESS identifies the actual media peer.
+        // Hold the packet aside while its buffer is reused for the TURN
+        // indication around it. The relay receives the indication; its
+        // XOR-PEER-ADDRESS identifies the actual media peer.
         core::ptr::copy_nonoverlapping(pkt, s.net_buf.as_mut_ptr(), total);
         let mut txn = [0u8; 12];
         txn[..2].copy_from_slice(&s.seq_num.to_be_bytes());
@@ -1964,7 +1681,7 @@ unsafe fn send_rtp_packet(s: &mut RtpState, payload_len: usize) {
         wire_total = if s.turn_channel != 0 {
             // A bound channel uses the compact ChannelData framing. The
             // channel is selected only after TURN ChannelBind succeeds;
-            // otherwise retain the authenticated Send Indication path.
+            // otherwise the packet goes as a Send indication.
             turn_wire::write_channel_data(
                 s.turn_channel,
                 &s.net_buf[..total],

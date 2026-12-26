@@ -7,10 +7,10 @@
 # this is the complement, and `../standards/rig.md` §7 names it as the proxy a rig
 # graph should pass before it is worth booting silicon.
 #
-#   tools/e2e/linux_graph.sh              # plaintext
-#   tools/e2e/linux_graph.sh --tls        # TLS-terminated (tls -> http)
+#   tools/e2e/linux_graph.sh              # all three, one after the other
+#   tools/e2e/linux_graph.sh --plain      # plaintext
 #   tools/e2e/linux_graph.sh --app        # HANDLER_APP fan-out to a real module
-#   tools/e2e/linux_graph.sh --all        # all three, sequentially
+#   tools/e2e/linux_graph.sh --tls        # TLS-terminated (tls -> http)
 #
 # Exits non-zero on the first failure and prints the runtime log tail, so a
 # green line means the graph actually served bytes.
@@ -256,7 +256,10 @@ run_app() {
   assert_stream_size "$base/app/stream" 8192 "app: a streamed body exceeds send_buf"
 
   # HEAD: answered, with the headers a GET would carry and no body.
-  assert_head_without_body "$base/app/hello" "app: HEAD is answered without a body"
+  assert_head_without_body "$base/app/hello" \
+    "app: HEAD is answered without a body" --http1.1
+  assert_head_without_body "$base/app/hello" \
+    "app: h2c HEAD is answered without a body" --http2-prior-knowledge
 
   # h2c over the same listener, same application: an application module must
   # not be able to tell which generation carried the request.
@@ -284,21 +287,26 @@ assert_stream_size() {
 
 # HEAD must return the headers a GET would — Content-Length included — and no
 # body. curl --head reports only the head, so the body is checked by asking for
-# the transferred size.
+# the transferred size, and the length is compared with what a GET transfers.
+# Extra arguments go to curl, to name the HTTP generation.
 assert_head_without_body() {
   local url="$1" label="$2"
-  local head size
-  head="$(curl --silent --show-error --max-time 10 --http1.1 --head "$url" 2>"$WORK/curl.err")" \
+  shift 2
+  local head size want told
+  head="$(curl --silent --show-error --max-time 10 "$@" --head "$url" 2>"$WORK/curl.err")" \
     || fail "$label: curl failed — $(cat "$WORK/curl.err")"
-  case "$head" in
-    *"200"*) ;;
+  case "${head%%$'\r'*}" in
+    *" 200"*) ;;
     *) fail "$label: expected 200, got: ${head%%$'\r'*}" ;;
   esac
-  case "$head" in
-    *"Content-Length:"*) ;;
-    *) fail "$label: HEAD must report the Content-Length its GET would" ;;
-  esac
-  size="$(curl --silent --show-error --max-time 10 --http1.1 --head \
+  want="$(curl --silent --show-error --max-time 10 "$@" \
+    -o /dev/null -w '%{size_download}' "$url" 2>"$WORK/curl.err")" \
+    || fail "$label: curl failed — $(cat "$WORK/curl.err")"
+  told="$(printf '%s' "$head" | tr -d '\r' \
+    | awk 'tolower($1) == "content-length:" { print $2 }')"
+  [ "$told" = "$want" ] \
+    || fail "$label: HEAD reports a Content-Length of '$told', its GET carries $want"
+  size="$(curl --silent --show-error --max-time 10 "$@" --head \
     -o /dev/null -w '%{size_download}' "$url" 2>"$WORK/curl.err")" \
     || fail "$label: curl failed — $(cat "$WORK/curl.err")"
   [ "$size" = "0" ] || fail "$label: HEAD carried $size body bytes"
@@ -311,7 +319,7 @@ main() {
   require_runtime
   WORK="$(mktemp -d /tmp/wave-linux-graph-XXXXXX)"
 
-  case "${1:---plain}" in
+  case "${1:---all}" in
     --plain) run_plaintext ;;
     --tls)   run_tls ;;
     --app)   run_app ;;

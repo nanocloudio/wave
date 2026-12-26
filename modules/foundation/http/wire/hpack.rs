@@ -16,6 +16,12 @@
 //! treat those bytes as literal-without-indexing equivalents from a
 //! semantic standpoint, ignoring the indexing instruction.
 //!
+//! The one exception is the start of a connection. Until a peer has our
+//! SETTINGS it may use a table of the size every connection starts with, and
+//! a client that sends several requests as it connects does. A server keeps
+//! that table ([`FirstTable`]) until the client has acknowledged them. On a
+//! board it does not, and refuses the requests it cannot read without it.
+//!
 //! # Continuity invariant
 //!
 //! The absence of a dynamic table is load-bearing beyond flash and RAM:
@@ -25,8 +31,9 @@
 //! host without replaying the connection — so a connection carrying one
 //! can never be migrated (`docs/architecture/session_continuity.md` §HPACK and QPACK). With
 //! the encoder emitting static-table and literal forms only, and the
-//! decoder holding no state between blocks, the connection's header state
-//! is nothing, and its stream table and windows are a record of integers.
+//! decoder holding no state between blocks once the first round trip is
+//! over, the connection's header state is nothing, and its stream table and
+//! windows are a record of integers.
 //! A change that introduces a dynamic table here is therefore a change to
 //! connection continuity, not merely to compression ratios, and
 //! `tests/harness/tests/header_compression_invariant.rs` holds it.
@@ -142,7 +149,10 @@ pub(crate) unsafe fn decode_integer(
         if shift >= 32 {
             return Err(()); // overflow guard
         }
-        let add = chunk.checked_shl(shift).ok_or(())?;
+        let add = chunk << shift;
+        if add >> shift != chunk {
+            return Err(());
+        }
         value = value.checked_add(add).ok_or(())?;
         shift += 7;
         if (b & 0x80) == 0 {
@@ -209,7 +219,8 @@ pub(crate) unsafe fn decode_string(
     }
     let h_flag = (*buf & 0x80) != 0;
     let (slen, hdr) = decode_integer(buf, len, 7)?;
-    let total = hdr + slen as usize;
+    // The length is the peer's word: on a 32-bit target it can wrap this sum.
+    let total = hdr.checked_add(slen as usize).ok_or(())?;
     if total > len {
         return Err(());
     }
@@ -240,74 +251,315 @@ pub(crate) unsafe fn encode_string(
 
 // ── Header decoding ──────────────────────────────────────────────────────
 
+/// Why a header block cannot be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unreadable {
+    /// It is not HPACK, or names an entry its sender knows is not there.
+    Malformed,
+    /// It names an entry of the dynamic table, and there is no such table here.
+    Dynamic,
+}
+
+impl From<()> for Unreadable {
+    fn from(_: ()) -> Self {
+        Unreadable::Malformed
+    }
+}
+
+/// The size of the dynamic table both ends of a connection start with
+/// (RFC 9113 §6.5.2).
+const STARTING_SIZE: usize = 4096;
+/// Whether this build keeps one for a client ([`FirstTable`]). A board has no
+/// memory for it.
+const KEEPS_FIRST_TABLE: bool = super::super::connection::NET_BUF_SIZE >= STARTING_SIZE;
+/// The size of the table that is kept. 0 for none.
+pub const FIRST_TABLE_SIZE: usize = if KEEPS_FIRST_TABLE { STARTING_SIZE } else { 0 };
+/// What an entry counts for beside its name and value (RFC 7541 §4.1).
+const ENTRY_OVERHEAD: usize = 32;
+/// What it takes here beside them: their two lengths.
+const ENTRY_HEAD: usize = 4;
+/// As many entries as there can be, since each counts for the overhead.
+const ENTRIES: usize = STARTING_SIZE / ENTRY_OVERHEAD;
+/// The memory a [`FirstTable`] needs: its entries, and where each of them is.
+pub const FIRST_TABLE_BYTES: usize = if KEEPS_FIRST_TABLE {
+    FIRST_TABLE_SIZE + 2 * ENTRIES
+} else {
+    0
+};
+/// The index of the newest entry. Those of the static table come before it.
+const NEWEST: usize = 62;
+
+/// The dynamic table a peer may use until it has our SETTINGS, which say that
+/// there is none.
+///
+/// It is right only as long as every header block is read with it, in order,
+/// whatever becomes of the request. One that is not, or that puts in an entry
+/// too long to decode here, ends it ([`lose`](Self::lose)): the peer's indexes
+/// would name other entries than it means.
+///
+/// The entries lie in `buf` one behind the other, the oldest first, each as
+/// `[name length u16][value length u16][name][value]`. §4.1 counts more than
+/// that for each, so whatever the table may hold fits. Behind them is a ring of
+/// the places where they begin: a block of 8,000 indexes would otherwise have
+/// its sender's entries walked through 8,000 times.
+pub struct FirstTable {
+    /// [`FIRST_TABLE_BYTES`] bytes, or null when there is no table.
+    buf: *mut u8,
+    used: u16,
+    /// How many bytes and how many entries were dropped so far, modulo 2^16.
+    /// Places are counted as if none had been, so that they need not change
+    /// when the entries move up.
+    bytes_gone: u16,
+    entries_gone: u16,
+    count: u16,
+    /// The size its owner keeps it to (§4.2).
+    limit: u16,
+    lost: bool,
+}
+
+impl FirstTable {
+    /// No table: a block that names an entry of one cannot be read.
+    pub const NONE: Self = Self {
+        buf: core::ptr::null_mut(),
+        used: 0,
+        bytes_gone: 0,
+        entries_gone: 0,
+        count: 0,
+        limit: 0,
+        lost: true,
+    };
+
+    /// An empty table in `buf`.
+    ///
+    /// # Safety
+    /// `buf` holds [`FIRST_TABLE_BYTES`] bytes for as long as this is used.
+    pub unsafe fn on(buf: *mut u8) -> Self {
+        Self {
+            buf,
+            limit: FIRST_TABLE_SIZE as u16,
+            lost: false,
+            ..Self::NONE
+        }
+    }
+
+    /// The memory it was given, to be freed; null when it was given none.
+    pub fn buf(&self) -> *mut u8 {
+        self.buf
+    }
+
+    /// It is not known any more what the peer's table holds.
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
+
+    /// Where the ring keeps the place of the `n`th entry, the oldest being 0.
+    unsafe fn place(&self, n: u16) -> *mut [u8; 2] {
+        let slot = usize::from(self.entries_gone.wrapping_add(n)) % ENTRIES;
+        self.buf.add(FIRST_TABLE_SIZE + 2 * slot).cast()
+    }
+
+    /// The lengths of the name and the value of the entry at `at`.
+    unsafe fn lengths(&self, at: usize) -> (usize, usize) {
+        let p = self.buf.add(at);
+        (
+            usize::from(u16::from_le_bytes([*p, *p.add(1)])),
+            usize::from(u16::from_le_bytes([*p.add(2), *p.add(3)])),
+        )
+    }
+
+    /// The entry `idx` names, static ones included.
+    unsafe fn entry(&self, idx: u32) -> Result<(&[u8], &[u8]), Unreadable> {
+        if let Some(fixed) = static_lookup(idx) {
+            return Ok(fixed);
+        }
+        let Some(newer) = (idx as usize).checked_sub(NEWEST) else {
+            return Err(Unreadable::Malformed);
+        };
+        if !KEEPS_FIRST_TABLE || self.lost {
+            return Err(Unreadable::Dynamic);
+        }
+        if newer >= usize::from(self.count) {
+            return Err(Unreadable::Malformed);
+        }
+        let place = *self.place(self.count - 1 - newer as u16);
+        let at = usize::from(u16::from_le_bytes(place).wrapping_sub(self.bytes_gone));
+        let (name, value) = self.lengths(at);
+        let p = self.buf.add(at + ENTRY_HEAD);
+        Ok((
+            core::slice::from_raw_parts(p, name),
+            core::slice::from_raw_parts(p.add(name), value),
+        ))
+    }
+
+    /// Drop the oldest entries until the others count for `most` at the most.
+    unsafe fn shrink(&mut self, most: usize) {
+        let used = usize::from(self.used);
+        let mut from = 0;
+        while used - from + usize::from(self.count) * (ENTRY_OVERHEAD - ENTRY_HEAD) > most {
+            let (name, value) = self.lengths(from);
+            from += ENTRY_HEAD + name + value;
+            self.count -= 1;
+            self.entries_gone = self.entries_gone.wrapping_add(1);
+        }
+        if from > 0 {
+            core::ptr::copy(self.buf.add(from), self.buf, used - from);
+            self.used = (used - from) as u16;
+            self.bytes_gone = self.bytes_gone.wrapping_add(from as u16);
+        }
+    }
+
+    /// The peer keeps its table to `size` from here on (§6.3).
+    unsafe fn resize(&mut self, size: u32) {
+        if !KEEPS_FIRST_TABLE || self.lost {
+            return;
+        }
+        if size as usize > FIRST_TABLE_SIZE {
+            self.lose();
+            return;
+        }
+        self.limit = size as u16;
+        self.shrink(size as usize);
+    }
+
+    /// Put an entry in, in the room the oldest ones make for it. One that is
+    /// larger than the table empties it and is not kept (§4.4). Neither slice
+    /// may be of this table.
+    unsafe fn insert(&mut self, name: &[u8], value: &[u8]) {
+        if self.lost {
+            return;
+        }
+        let limit = usize::from(self.limit);
+        let size = name.len() + value.len() + ENTRY_OVERHEAD;
+        self.shrink(limit.saturating_sub(size));
+        if size > limit {
+            return;
+        }
+        *self.place(self.count) = self.bytes_gone.wrapping_add(self.used).to_le_bytes();
+        let p = self.buf.add(usize::from(self.used));
+        let [a, b] = (name.len() as u16).to_le_bytes();
+        let [c, d] = (value.len() as u16).to_le_bytes();
+        for (i, byte) in [a, b, c, d].into_iter().enumerate() {
+            *p.add(i) = byte;
+        }
+        let p = p.add(ENTRY_HEAD);
+        core::ptr::copy_nonoverlapping(name.as_ptr(), p, name.len());
+        core::ptr::copy_nonoverlapping(value.as_ptr(), p.add(name.len()), value.len());
+        self.used += (ENTRY_HEAD + name.len() + value.len()) as u16;
+        self.count += 1;
+    }
+}
+
+/// What a list of fields may come to, decoded: their names and values, and
+/// [`FIELD_COST`] for each. A byte can name a table entry of thousands, so what
+/// a block may take to read is not bounded by its own length.
+pub const LIST_MAX: usize = 32 * 1024;
+/// What RFC 9113 §6.5.2 counts for a field beyond its name and value.
+const FIELD_COST: usize = 32;
+
+/// Decode an HPACK header block fragment that names no entry of a dynamic
+/// table. See [`decode_block_with`].
+pub unsafe fn decode_block<F>(buf: *const u8, len: usize, sink: F) -> Result<usize, Unreadable>
+where
+    F: FnMut(&[u8], &[u8]),
+{
+    let mut none = FirstTable::NONE;
+    decode_block_with(buf, len, &mut none, sink)
+}
+
 /// Decode an HPACK header block fragment. The `sink` closure is called
 /// once per decoded header with `(name, value)` byte slices. Generic
 /// over the closure type so we never construct a `&mut dyn FnMut` —
 /// PIC modules can't reliably relocate the vtable that a trait-object
 /// closure call would dispatch through.
 ///
-/// Returns `Err(())` on any malformed input; callers respond with a
-/// connection-level COMPRESSION_ERROR GOAWAY. We don't maintain a
-/// dynamic table — `SETTINGS_HEADER_TABLE_SIZE = 0` is advertised at
-/// connection setup. Dynamic-table-size-update directives (§6.3) are
-/// still parsed and discarded so non-conforming peers see a clean
-/// accept.
-pub unsafe fn decode_block<F>(buf: *const u8, len: usize, mut sink: F) -> Result<(), ()>
+/// Returns how many headers it left out: those whose Huffman-coded name or
+/// value is longer than it can decode ([`HUFF_SCRATCH`], [`HUFF_VALUE_SCRATCH`]),
+/// and those past [`LIST_MAX`]. A server must not treat the rest as the whole
+/// request.
+///
+/// Returns an error on any input it cannot read; callers respond with a
+/// connection-level COMPRESSION_ERROR GOAWAY, but see [`Unreadable::Dynamic`].
+/// With no `table` ([`FirstTable::NONE`]) nothing is kept of what the block
+/// puts in one, and dynamic-table-size-update directives (§6.3) are
+/// parsed and discarded.
+pub unsafe fn decode_block_with<F>(
+    buf: *const u8,
+    len: usize,
+    table: &mut FirstTable,
+    mut sink: F,
+) -> Result<usize, Unreadable>
 where
     F: FnMut(&[u8], &[u8]),
 {
+    let (mut size, mut past) = (0usize, 0usize);
+    let mut sink = |name: &[u8], value: &[u8]| {
+        size += FIELD_COST + name.len() + value.len();
+        if size <= LIST_MAX {
+            sink(name, value);
+        } else {
+            past += 1;
+        }
+    };
     let mut i = 0usize;
+    let mut left_out = 0usize;
     while i < len {
         let b = *buf.add(i);
         if (b & 0x80) != 0 {
             // §6.1 Indexed Header Field
             let (idx, n) = decode_integer(buf.add(i), len - i, 7)?;
             i += n;
-            let (name, value) = static_lookup(idx).ok_or(())?;
+            let (name, value) = table.entry(idx)?;
             sink(name, value);
         } else if (b & 0xC0) == 0x40 {
             // §6.2.1 Literal Header Field with Incremental Indexing
-            i += decode_literal(buf, len, i, 6, &mut sink)?;
+            i += decode_literal(buf, len, i, 6, table, &mut left_out, &mut sink)?;
         } else if (b & 0xE0) == 0x20 {
-            // §6.3 Dynamic Table Size Update — parse and discard
-            let (_sz, n) = decode_integer(buf.add(i), len - i, 5)?;
+            // §6.3 Dynamic Table Size Update
+            let (size, n) = decode_integer(buf.add(i), len - i, 5)?;
+            table.resize(size);
             i += n;
-        } else if (b & 0xF0) == 0x10 {
-            // §6.2.3 Literal Header Field Never Indexed
-            i += decode_literal(buf, len, i, 4, &mut sink)?;
         } else {
-            // §6.2.2 Literal Header Field without Indexing
-            i += decode_literal(buf, len, i, 4, &mut sink)?;
+            // §6.2.2 Literal Header Field without Indexing, and
+            // §6.2.3 Literal Header Field Never Indexed
+            i += decode_literal(buf, len, i, 4, table, &mut left_out, &mut sink)?;
         }
     }
-    Ok(())
+    Ok(left_out + past)
 }
 
-// RFC 7541 Appendix B Huffman table + decoder, shared with QPACK (h3). See
+// RFC 7541 Appendix B Huffman code + decoder, shared with QPACK (h3). See
 // modules/common/huffman_core.rs for why it is one file rather than two
 // transcriptions.
-// The table lives in the module root's `huffman` so QPACK (h3) can reach it
+// It lives in the module root's `huffman` so QPACK (h3) can reach it
 // without pulling in h2, and is re-exported here because
 // `hpack::huffman_decode` is the name the conformance vectors and the bounds
 // sweep pin.
-pub use super::super::huffman::{huffman_decode, huffman_table_valid};
+pub use super::super::huffman::{huffman_decode, HuffmanError};
 pub(crate) use super::super::huffman::{HUFF_SCRATCH, HUFF_VALUE_SCRATCH};
 
 /// Decode a literal-form header (§6.2.x). `prefix_bits` is the integer
 /// prefix used to encode the indexed name (6 for incremental, 4 for
-/// never/without). Returns the total number of bytes consumed.
+/// never/without). One in the incremental form goes into `table`. One too long
+/// to decode is counted in `left_out`. Returns the total number of bytes
+/// consumed.
 unsafe fn decode_literal<F>(
     buf: *const u8,
     len: usize,
     start: usize,
     prefix_bits: u8,
+    table: &mut FirstTable,
+    left_out: &mut usize,
     sink: &mut F,
-) -> Result<usize, ()>
+) -> Result<usize, Unreadable>
 where
     F: FnMut(&[u8], &[u8]),
 {
+    let keep = KEEPS_FIRST_TABLE && prefix_bits == 6;
     let (name_idx, n) = decode_integer(buf.add(start), len - start, prefix_bits)?;
     let mut consumed = n;
+
+    let mut name_scratch = [0u8; HUFF_SCRATCH];
+    let mut val_scratch = [0u8; HUFF_VALUE_SCRATCH];
 
     let mut name_huffman = false;
     let (name_buf, name_off, name_len): (*const u8, usize, usize) = if name_idx == 0 {
@@ -317,8 +569,18 @@ where
         name_huffman = h;
         (raw, off, sl)
     } else {
-        let (nm, _v) = static_lookup(name_idx).ok_or(())?;
-        (nm.as_ptr(), 0, nm.len())
+        let (name, _) = table.entry(name_idx)?;
+        let (at, n) = (name.as_ptr(), name.len());
+        if !keep || (name_idx as usize) < NEWEST {
+            (at, 0, n)
+        } else if n <= HUFF_SCRATCH {
+            // It lies in the table, whose entries move when this one goes in.
+            core::ptr::copy_nonoverlapping(at, name_scratch.as_mut_ptr(), n);
+            (name_scratch.as_ptr(), 0, n)
+        } else {
+            table.lose();
+            (at, 0, n)
+        }
     };
 
     let (val_off, val_len, val_total, val_huffman) =
@@ -327,32 +589,36 @@ where
     consumed += val_total;
 
     // Huffman-decode name and/or value into stack scratch when flagged.
-    // A decode failure or an entry longer than the scratch is dropped
-    // (callsites ignore headers they don't consume), never surfaced as
-    // raw Huffman bytes.
-    let mut name_scratch = [0u8; HUFF_SCRATCH];
-    let mut val_scratch = [0u8; HUFF_VALUE_SCRATCH];
-
-    let name_slice: &[u8] = if name_huffman {
-        let raw = core::slice::from_raw_parts(name_buf.add(name_off), name_len);
-        match huffman_decode(raw, &mut name_scratch) {
-            Some(n) => &name_scratch[..n],
-            None => return Ok(consumed),
-        }
+    let name = core::slice::from_raw_parts(name_buf.add(name_off), name_len);
+    let value = core::slice::from_raw_parts(val_raw.add(val_off), val_len);
+    let name = if name_huffman {
+        huffman_decode(name, &mut name_scratch).map(|n| &name_scratch[..n])
     } else {
-        core::slice::from_raw_parts(name_buf.add(name_off), name_len)
+        Ok(name)
     };
-
-    let value_slice: &[u8] = if val_huffman {
-        let raw = core::slice::from_raw_parts(val_raw.add(val_off), val_len);
-        match huffman_decode(raw, &mut val_scratch) {
-            Some(n) => &val_scratch[..n],
-            None => return Ok(consumed),
-        }
+    let value = if val_huffman {
+        huffman_decode(value, &mut val_scratch).map(|n| &val_scratch[..n])
     } else {
-        core::slice::from_raw_parts(val_raw.add(val_off), val_len)
+        Ok(value)
     };
-    sink(name_slice, value_slice);
+    let (name, value) = match (name, value) {
+        (Ok(name), Ok(value)) => (name, value),
+        (Err(HuffmanError::Malformed), _) | (_, Err(HuffmanError::Malformed)) => {
+            return Err(Unreadable::Malformed);
+        }
+        _ => {
+            // Nor can it be kept for the blocks to come.
+            if keep {
+                table.lose();
+            }
+            *left_out += 1;
+            return Ok(consumed);
+        }
+    };
+    sink(name, value);
+    if keep {
+        table.insert(name, value);
+    }
     Ok(consumed)
 }
 

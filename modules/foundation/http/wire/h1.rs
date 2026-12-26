@@ -15,144 +15,521 @@ use super::method;
 ///   anything older / malformed               → close
 ///
 /// `head` is the request bytes up to and including the `\r\n\r\n`
-/// terminator. Header name match is case-insensitive; value tokens
-/// are comma-separated, each trimmed and compared case-insensitively.
+/// terminator. Several `Connection` lines are one list (RFC 9110 §5.3), so
+/// `close` anywhere in them decides.
 pub fn request_keeps_alive(head: &[u8]) -> bool {
-    // 1) Find end of request line (first \r\n).
-    let mut line_end = 0usize;
-    while line_end + 1 < head.len() {
-        if head[line_end] == b'\r' && head[line_end + 1] == b'\n' {
-            break;
-        }
-        line_end += 1;
-    }
-    if line_end + 1 >= head.len() {
+    let Some(request_line) = head_lines(head).next() else {
+        return false;
+    };
+    let is_11 = request_line.ends_with(b"HTTP/1.1");
+    if !is_11 && !request_line.ends_with(b"HTTP/1.0") {
         return false;
     }
-
-    // 2) HTTP version is the token after the second space on the
-    //    request line: `METHOD SP PATH SP HTTP/1.x CRLF`.
-    let req_line = &head[..line_end];
-    let v_is_11 = req_line.ends_with(b"HTTP/1.1");
-    let v_is_10 = req_line.ends_with(b"HTTP/1.0");
-    if !v_is_11 && !v_is_10 {
-        return false;
-    }
-
-    // 3) Walk header lines for `Connection:`. Last wins (per RFC
-    //    9110 §5.3 it's a "list-based" header; multiple Connection
-    //    headers are merged in order, so the union of tokens
-    //    decides). We track two bits: saw `close`, saw `keep-alive`.
-    let mut saw_close = false;
-    let mut saw_keep = false;
-    let mut cursor = line_end + 2;
-    while cursor < head.len() {
-        let line_start = cursor;
-        let mut nl = line_start;
-        while nl + 1 < head.len() {
-            if head[nl] == b'\r' && head[nl + 1] == b'\n' {
-                break;
-            }
-            nl += 1;
+    let mut keep = is_11;
+    for option in list(head, b"connection") {
+        if same(option, b"close") {
+            return false;
         }
-        if nl == line_start {
-            break; // blank line = end of head
-        }
-        if nl + 1 >= head.len() {
-            break; // truncated
-        }
-        let line = &head[line_start..nl];
-        if let Some(colon) = line.iter().position(|c| *c == b':') {
-            let name = &line[..colon];
-            if name.eq_ignore_ascii_case(b"connection") {
-                let mut value_start = colon + 1;
-                while value_start < line.len()
-                    && (line[value_start] == b' ' || line[value_start] == b'\t')
-                {
-                    value_start += 1;
-                }
-                let value = &line[value_start..];
-                for tok in value.split(|c| *c == b',') {
-                    // Trim whitespace each side.
-                    let mut start = 0;
-                    let mut end = tok.len();
-                    while start < end && (tok[start] == b' ' || tok[start] == b'\t') {
-                        start += 1;
-                    }
-                    while end > start && (tok[end - 1] == b' ' || tok[end - 1] == b'\t') {
-                        end -= 1;
-                    }
-                    let trimmed = &tok[start..end];
-                    if trimmed.eq_ignore_ascii_case(b"close") {
-                        saw_close = true;
-                    } else if trimmed.eq_ignore_ascii_case(b"keep-alive") {
-                        saw_keep = true;
-                    }
-                }
-            }
-        }
-        cursor = nl + 2;
+        keep |= same(option, b"keep-alive");
     }
-
-    if saw_close {
-        return false;
-    }
-    if v_is_11 {
-        return true;
-    }
-    // HTTP/1.0: only keep-alive if explicitly requested.
-    saw_keep
+    keep
 }
 
 /// Find an HTTP/1 header by case-insensitive name in a parsed request head
 /// (request line + header lines through the blank line). Returns the trimmed
-/// value of the first matching header, or `None`. Used for `traceparent`
-/// trace-context ingress.
+/// value of the first line of that name, or `None`.
+#[inline(never)]
 pub fn find_header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    // Skip the request line (up to its CRLF).
-    let mut cursor = 0usize;
-    while cursor + 1 < head.len() {
-        if head[cursor] == b'\r' && head[cursor + 1] == b'\n' {
-            break;
+    values(head, name).next()
+}
+
+// ── Reading a head ────────────────────────────────────────────────────────
+//
+// Everything that reads the lines of a head does it through these. Each is one
+// copy that its callers call: spelled out in all of them, they make up
+// kilobytes of a board's flash.
+
+/// The lines of a head: the request line, then each field line, without their
+/// CRLFs, up to the blank line.
+pub fn head_lines(head: &[u8]) -> HeadLines<'_> {
+    HeadLines { rest: head }
+}
+
+/// See [`head_lines`].
+pub struct HeadLines<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for HeadLines<'a> {
+    type Item = &'a [u8];
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let eol = self.rest.windows(2).position(|w| w == b"\r\n")?;
+        if eol == 0 {
+            return None;
         }
-        cursor += 1;
+        let line = &self.rest[..eol];
+        self.rest = &self.rest[eol + 2..];
+        Some(line)
     }
-    if cursor + 1 >= head.len() {
+}
+
+/// Whether two names or tokens are the same, which upper and lower case do not
+/// change.
+#[inline(never)]
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// `text` without the spaces and tabs around it. Nothing else is taken off:
+/// what one reader trims another reads as part of the value.
+#[inline(never)]
+pub fn trim(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = text {
+        text = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = text {
+        text = rest;
+    }
+    text
+}
+
+/// A line cut at its first colon, the value trimmed. Whether either half is
+/// what it should be is not asked ([`field_parts`]).
+#[inline(never)]
+fn cut_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|c| *c == b':')?;
+    Some((&line[..colon], trim(&line[colon + 1..])))
+}
+
+/// A field line's name and its value, trimmed. `None` for a line that is not
+/// one: no colon, no name, whitespace in or around the name (`Host : a`, and a
+/// folded line, which starts with it), or a control byte in the value.
+#[inline(never)]
+pub fn field_parts(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (name, value) = cut_field(line)?;
+    is_field(name, value).then_some((name, value))
+}
+
+/// Whether `name` and `value` are a field's (RFC 9110 §5.1, §5.5): a token, and
+/// no control byte but a tab.
+pub fn is_field(name: &[u8], value: &[u8]) -> bool {
+    !name.is_empty()
+        && name.iter().all(|c| is_tchar(*c))
+        && !value
+            .iter()
+            .any(|c| (*c < 0x20 && *c != b'\t') || *c == 0x7f)
+}
+
+/// Whether an HTTP/2 or HTTP/3 request may carry this field, a pseudo-header or
+/// not (RFC 9113 §8.2, RFC 9114 §4.2). They delimit a field by its length, so
+/// it can hold what a line cannot, and an application is given lines: a value
+/// with a line end in it would be one field here and two there. So would a name
+/// in capitals be nothing here and `host` there. And none of the fields that
+/// speak of an HTTP/1 connection belongs in one.
+#[cfg(any(feature = "h2", feature = "h3"))]
+#[inline(never)]
+pub fn is_stream_field(name: &[u8], value: &[u8]) -> bool {
+    let bare = match name {
+        [b':', bare @ ..] => bare,
+        _ => name,
+    };
+    // The parts of the request line have no space in them: in one it would be
+    // where the next begins.
+    let split = bare.len() < name.len() && value.iter().any(|c| matches!(c, b' ' | b'\t'));
+    !split
+        && is_field(bare, value)
+        && !name.iter().any(|c| c.is_ascii_uppercase())
+        && !(same(name, b"connection")
+            || same(name, b"transfer-encoding")
+            || same(name, b"keep-alive")
+            || same(name, b"proxy-connection")
+            || same(name, b"upgrade"))
+}
+
+/// How far a request's fields have been written as lines ([`append_field`]).
+#[cfg(any(feature = "h2", feature = "h3"))]
+#[derive(Clone, Copy, Default)]
+pub struct FieldLines {
+    pub len: usize,
+    /// Where the value of the `cookie` among them ends; 0 without one.
+    cookie: usize,
+}
+
+/// Write one more field behind the lines in `buf`, as HTTP/1.1 has it. False
+/// when there is no room for it.
+///
+/// A client may send its cookies one to a field. For whoever reads the lines
+/// they are one field again, joined by `; ` (RFC 9113 §8.2.3, RFC 9114 §4.2.1):
+/// it looks for one and goes no further.
+#[cfg(any(feature = "h2", feature = "h3"))]
+#[inline(never)]
+pub fn append_field(buf: &mut [u8], lines: &mut FieldLines, name: &[u8], value: &[u8]) -> bool {
+    let cookie = same(name, b"cookie");
+    let joins = cookie && lines.cookie != 0;
+    let (at, lead) = if joins {
+        (lines.cookie, 0)
+    } else {
+        (lines.len, name.len())
+    };
+    // `; `, or `: ` and the line's end.
+    let end = at + lead + 2 + value.len();
+    let need = end - at + if joins { 0 } else { 2 };
+    if need > buf.len().saturating_sub(lines.len) {
+        return false;
+    }
+    // SAFETY: `at <= lines.len`, `need` bytes fit `buf` behind that, and the
+    // field is no part of `buf`, which is borrowed. Slices would be checked
+    // again, and the message of a check that fails is a pointer, which no
+    // module can hold.
+    unsafe {
+        let to = buf.as_mut_ptr().add(at);
+        core::ptr::copy(to, to.add(need), lines.len - at);
+        core::ptr::copy_nonoverlapping(name.as_ptr(), to, lead);
+        to.add(lead).write(if joins { b';' } else { b':' });
+        to.add(lead + 1).write(b' ');
+        core::ptr::copy_nonoverlapping(value.as_ptr(), to.add(lead + 2), value.len());
+        if !joins {
+            to.add(need - 2).write(b'\r');
+            to.add(need - 1).write(b'\n');
+        }
+    }
+    if cookie {
+        lines.cookie = end;
+    }
+    lines.len += need;
+    true
+}
+
+/// RFC 9110 §5.6.2 `tchar`: what a method and a field name are made of.
+#[inline(never)]
+fn is_tchar(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// The values of the field lines of `head` that are named `name`, in order.
+fn values<'a, 'n>(head: &'a [u8], name: &'n [u8]) -> Values<'a, 'n> {
+    let mut lines = head_lines(head);
+    // The request line.
+    lines.next();
+    Values { lines, name }
+}
+
+/// See [`values`].
+struct Values<'a, 'n> {
+    lines: HeadLines<'a>,
+    name: &'n [u8],
+}
+
+impl<'a> Iterator for Values<'a, '_> {
+    type Item = &'a [u8];
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            if let Some((name, value)) = cut_field(self.lines.next()?) {
+                if same(name, self.name) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+}
+
+/// The members of the comma-separated list that the lines of `head` named
+/// `field` make up together (RFC 9110 §5.6.1).
+pub fn list<'a, 'n>(head: &'a [u8], field: &'n [u8]) -> List<'a, 'n> {
+    List {
+        values: values(head, field),
+        rest: &[],
+    }
+}
+
+/// See [`list`].
+pub struct List<'a, 'n> {
+    values: Values<'a, 'n>,
+    /// What is still to be read of the last line found.
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for List<'a, '_> {
+    type Item = &'a [u8];
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            while self.rest.is_empty() {
+                self.rest = self.values.next()?;
+            }
+            let (member, rest) = match self.rest.iter().position(|c| *c == b',') {
+                Some(at) => (&self.rest[..at], &self.rest[at + 1..]),
+                None => (self.rest, &[][..]),
+            };
+            self.rest = rest;
+            let member = trim(member);
+            if !member.is_empty() {
+                return Some(member);
+            }
+        }
+    }
+}
+
+/// Whether `token` is a member of `head`'s `field` [`list`].
+#[inline(never)]
+pub fn list_has(head: &[u8], field: &[u8], token: &[u8]) -> bool {
+    list(head, field).any(|member| same(member, token))
+}
+
+/// Whether a request head asks for WebSocket: an `Upgrade` to it that
+/// `Connection` names.
+pub fn asks_for_websocket(head: &[u8]) -> bool {
+    list_has(head, b"upgrade", b"websocket") && list_has(head, b"connection", b"upgrade")
+}
+
+/// The number `digits` spell, or `None` when they spell none. One past what a
+/// `u64` holds, or within a few of it, reads as `u64::MAX`.
+#[inline(never)]
+pub fn decimal(digits: &[u8]) -> Option<u64> {
+    // Up to here there is room for another digit, whichever it is.
+    const ROOM: u64 = u64::MAX / 10 - 1;
+    if digits.is_empty() {
         return None;
     }
-    cursor += 2;
-    while cursor < head.len() {
-        let line_start = cursor;
-        let mut nl = line_start;
-        while nl + 1 < head.len() {
-            if head[nl] == b'\r' && head[nl + 1] == b'\n' {
-                break;
-            }
-            nl += 1;
+    let mut n = 0u64;
+    for c in digits {
+        if !c.is_ascii_digit() {
+            return None;
         }
-        if nl == line_start {
-            break; // blank line = end of head
-        }
-        if nl + 1 >= head.len() {
-            break; // truncated
-        }
-        let line = &head[line_start..nl];
-        if let Some(colon) = line.iter().position(|c| *c == b':') {
-            if line[..colon].eq_ignore_ascii_case(name) {
-                let mut vs = colon + 1;
-                while vs < line.len() && (line[vs] == b' ' || line[vs] == b'\t') {
-                    vs += 1;
-                }
-                let mut ve = line.len();
-                while ve > vs && (line[ve - 1] == b' ' || line[ve - 1] == b'\t') {
-                    ve -= 1;
-                }
-                return Some(&line[vs..ve]);
-            }
-        }
-        cursor = nl + 2;
+        n = if n > ROOM {
+            u64::MAX
+        } else {
+            n * 10 + u64::from(c - b'0')
+        };
     }
-    None
+    Some(n)
+}
+
+/// The length a `Content-Length` value gives. One past what a `u64` holds is not
+/// a length: read as some other number it would end the body elsewhere.
+pub fn content_length(value: &[u8]) -> Option<u64> {
+    decimal(value).filter(|n| *n != u64::MAX)
+}
+
+/// The most options the `Connection` of a relayed head may name. Each is looked
+/// for among all its fields.
+pub const MAX_CONNECTION_OPTIONS: usize = 16;
+
+/// Whether every reader finds the same fields in `head`: every line ended by
+/// CRLF and nothing else, and every field line whole ([`field_parts`]).
+///
+/// What sent this head may itself have passed it on, on a connection that
+/// carries others' requests too. Where it saw a `Content-Length` in a line this
+/// server shrugged at, the body would be read as the next request here, and its
+/// answer given to somebody else. So a request that fails this is refused, and
+/// the connection with it.
+///
+/// `head` runs through its terminating blank line.
+#[inline(never)]
+pub fn is_plain_head(head: &[u8]) -> bool {
+    // Neither byte of a line's end stands anywhere without the other.
+    let mut last = 0u8;
+    for c in head {
+        if (last == b'\r') != (*c == b'\n') {
+            return false;
+        }
+        last = *c;
+    }
+    let mut lines = head_lines(head);
+    lines.next().is_some()
+        && lines.by_ref().all(|line| field_parts(line).is_some())
+        && lines.rest == b"\r\n"
+}
+
+/// Whether `head`, a [plain one](is_plain_head), may be handed to another HTTP
+/// reader.
+///
+/// Whatever the next reader makes of something this one is lenient about is a
+/// request nobody here routed or refused. So a head is relayed only with a
+/// request line of exactly a method, a target and a version this server speaks,
+/// one `Host` where HTTP/1.1 requires it, `Transfer-Encoding` only where the
+/// version defines it and then `chunked` alone, no more than
+/// [`MAX_CONNECTION_OPTIONS`], and a target whose path says where it points
+/// ([`has_dot_segment`]).
+#[inline(never)]
+pub fn relayable_head(head: &[u8]) -> bool {
+    let mut lines = head_lines(head);
+    let Some(is_11) = lines.next().and_then(relayable_request_line) else {
+        return false;
+    };
+    let mut hosts = 0usize;
+    let mut encoded = false;
+    for line in lines {
+        let Some((name, value)) = field_parts(line) else {
+            return false;
+        };
+        hosts += usize::from(same(name, b"host"));
+        if same(name, b"transfer-encoding") {
+            if !same(value, b"chunked") {
+                return false;
+            }
+            encoded = true;
+        }
+    }
+    (hosts == 1 || (hosts == 0 && !is_11))
+        && (is_11 || !encoded)
+        && list(head, b"connection").count() <= MAX_CONNECTION_OPTIONS
+}
+
+/// `Some(is HTTP/1.1)` for a request line [`relayable_head`] accepts.
+fn relayable_request_line(line: &[u8]) -> Option<bool> {
+    let mut parts = line.split(|c| *c == b' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.iter().all(|c| is_tchar(*c))
+        || target.first() != Some(&b'/')
+        || target.iter().any(|c| *c < 0x21 || *c == 0x7f || *c == b'#')
+        || has_dot_segment(target)
+    {
+        return None;
+    }
+    match version {
+        b"HTTP/1.1" => Some(true),
+        b"HTTP/1.0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The path of a request target as the most lenient of servers reads it, a byte
+/// at a time: percent-encoding undone once, `\` for `/`, several `/` for one, and
+/// what follows a `;` in a segment left out as its parameters. It ends at a `?`,
+/// a `#` or a NUL, encoded or not.
+///
+/// No one server does all of this, and for each part of it there is one that
+/// does. Where this reading and the literal one lead to the same place, so does
+/// every server's.
+#[derive(Clone)]
+pub struct LenientPath<'a> {
+    rest: &'a [u8],
+    /// The byte given last was a `/`, beside which another counts for nothing.
+    slash: bool,
+    /// Within a segment's parameters.
+    params: bool,
+}
+
+impl<'a> LenientPath<'a> {
+    pub fn of(target: &'a [u8]) -> Self {
+        Self {
+            rest: target,
+            slash: false,
+            params: false,
+        }
+    }
+}
+
+impl Iterator for LenientPath<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            let (mut c, mut rest) = match self.rest {
+                [c, rest @ ..] => (*c, rest),
+                [] => return None,
+            };
+            if let (b'%', [hi, lo, after @ ..]) = (c, rest) {
+                if let (Some(hi), Some(lo)) = (hex_digit(*hi), hex_digit(*lo)) {
+                    (c, rest) = (hi << 4 | lo, after);
+                }
+            }
+            self.rest = rest;
+            match c {
+                b'?' | b'#' | 0 => self.rest = &[],
+                b'/' | b'\\' => {
+                    self.params = false;
+                    if !core::mem::replace(&mut self.slash, true) {
+                        return Some(b'/');
+                    }
+                }
+                b';' => self.params = true,
+                _ if self.params => {}
+                _ => {
+                    self.slash = false;
+                    return Some(c);
+                }
+            }
+        }
+    }
+}
+
+/// Whether every server reads the path of `target` just as it is written.
+pub fn reads_one_way(target: &[u8]) -> bool {
+    LenientPath::of(target).eq(target.iter().copied().take_while(|c| *c != b'?'))
+}
+
+/// Whether the path of `target` is `above` or lies below it, whole segments
+/// deep, both as [`LenientPath`] reads them: how long `above` is, and whether it
+/// is all of the path.
+pub fn lies_under(target: &[u8], above: &[u8]) -> Option<(usize, bool)> {
+    let mut path = LenientPath::of(target);
+    let (mut len, mut last) = (0usize, b'/');
+    for c in LenientPath::of(above) {
+        if path.next() != Some(c) {
+            return None;
+        }
+        (len, last) = (len + 1, c);
+    }
+    match path.next() {
+        None => Some((len, true)),
+        Some(c) if last == b'/' || c == b'/' => Some((len, false)),
+        Some(_) => None,
+    }
+}
+
+/// Whether the path of `target` holds a `.` or `..` segment, however it is
+/// spelled ([`LenientPath`]).
+///
+/// A route is matched on the path as it was sent. One that then resolves
+/// somewhere else (`/public/../admin`) was matched under the wrong route.
+pub fn has_dot_segment(target: &[u8]) -> bool {
+    // Dots in the segment being read, or `None` once it holds anything else.
+    let mut dots: Option<u8> = Some(0);
+    for c in LenientPath::of(target) {
+        dots = match c {
+            b'/' if matches!(dots, Some(1 | 2)) => return true,
+            b'/' => Some(0),
+            b'.' => dots.filter(|n| *n < 2).map(|n| n + 1),
+            _ => None,
+        };
+    }
+    matches!(dots, Some(1 | 2))
+}
+
+/// The value of a hex digit, in either case.
+pub fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The field lines of a request head: everything after the request line's
@@ -192,9 +569,10 @@ pub struct RequestLine {
 /// token yields [`method::NONE`] with the target still parsed, so the
 /// caller can answer **501 Not Implemented** — which is what RFC 9110 §9.1 asks
 /// for — instead of the 400 that a parse failure would produce. Only a
-/// genuinely malformed line (no method token, no space-delimited target, a
-/// target that does not start with `/`) is `None`. The recognised tokens are
-/// `wire::method`'s, the same table h2 and h3 resolve against.
+/// genuinely malformed line is `None`: no method token, a target that does not
+/// start with `/` or holds whitespace or a control byte, or anything after it
+/// but ` HTTP/1.x` and CRLF. The recognised tokens are `wire::method`'s, the
+/// same table h2 and h3 resolve against.
 ///
 /// The target's full length is reported even when it is longer than `dst`:
 /// the copy is bounded, and the caller decides whether a target longer than
@@ -209,11 +587,6 @@ pub unsafe fn parse_request_line(
     dst: *mut u8,
     dst_cap: usize,
 ) -> Option<RequestLine> {
-    // Shortest viable line: `GET / HTTP/1.0\r\n` — 14 bytes before the CRLF.
-    if src_len < 14 {
-        return None;
-    }
-
     // 1) Method token: bytes up to the first space. Bounded by
     //    MAX_METHOD_SCAN so a pathological line without a space cannot walk
     //    the whole buffer before failing. The bound is wider than the
@@ -221,10 +594,10 @@ pub unsafe fn parse_request_line(
     //    is what keeps "unimplemented" (501) distinct from "malformed" (400).
     let mut m_end = 0usize;
     let scan_cap = (method::MAX_METHOD_SCAN + 1).min(src_len);
-    while m_end < scan_cap && *src.add(m_end) != b' ' {
+    while m_end < scan_cap && is_tchar(*src.add(m_end)) {
         m_end += 1;
     }
-    if m_end == 0 || m_end >= scan_cap {
+    if m_end == 0 || m_end >= scan_cap || *src.add(m_end) != b' ' {
         return None;
     }
     let mut tok = [0u8; method::MAX_METHOD_SCAN];
@@ -241,10 +614,18 @@ pub unsafe fn parse_request_line(
     //    server routes.
     let path_start = m_end + 1;
     let mut path_end = path_start;
-    while path_end < src_len && *src.add(path_end) != b' ' {
+    while path_end < src_len && *src.add(path_end) > b' ' && *src.add(path_end) != 0x7f {
         path_end += 1;
     }
     if path_end <= path_start || *src.add(path_start) != b'/' {
+        return None;
+    }
+
+    // 3) The version, and the end of the line. A line that ends sooner has no
+    //    target end but the next line's first space.
+    let rest = core::slice::from_raw_parts(src.add(path_end), src_len - path_end);
+    let minor = rest.strip_prefix(b" HTTP/1.")?;
+    if !matches!(minor, [b'0'..=b'9', b'\r', b'\n', ..]) {
         return None;
     }
 
@@ -374,139 +755,39 @@ pub enum BodyFraming {
     Invalid,
 }
 
-/// Whether `head` carries more than one field line named `name` with values
-/// that are not byte-identical.
-///
-/// `find_header` answers with the FIRST match, which is the right shape for
-/// every header whose meaning does not change when it is repeated. Framing
-/// headers are not those: RFC 9112 §6.3 makes multiple `Content-Length` lines
-/// with differing values an unrecoverable error precisely because a server and
-/// an intermediary in front of it may pick different ones, and the bytes
-/// between the two lengths become a second request the front end never saw.
-///
-/// Identical repeats are permitted by the RFC (they can be collapsed to one
-/// value), so this reports only genuine disagreement.
-pub fn header_values_disagree(head: &[u8], name: &[u8]) -> bool {
-    let mut cursor = 0usize;
-    while cursor + 1 < head.len() {
-        if head[cursor] == b'\r' && head[cursor + 1] == b'\n' {
-            break;
-        }
-        cursor += 1;
-    }
-    if cursor + 1 >= head.len() {
-        return false;
-    }
-    cursor += 2;
-    let mut first: Option<&[u8]> = None;
-    while cursor < head.len() {
-        let line_start = cursor;
-        let mut nl = line_start;
-        while nl + 1 < head.len() {
-            if head[nl] == b'\r' && head[nl + 1] == b'\n' {
-                break;
-            }
-            nl += 1;
-        }
-        if nl == line_start || nl + 1 >= head.len() {
-            break;
-        }
-        let line = &head[line_start..nl];
-        if let Some(colon) = line.iter().position(|c| *c == b':') {
-            if line[..colon].eq_ignore_ascii_case(name) {
-                let mut vs = colon + 1;
-                while vs < line.len() && (line[vs] == b' ' || line[vs] == b'\t') {
-                    vs += 1;
-                }
-                let mut ve = line.len();
-                while ve > vs && (line[ve - 1] == b' ' || line[ve - 1] == b'\t') {
-                    ve -= 1;
-                }
-                let val = &line[vs..ve];
-                match first {
-                    None => first = Some(val),
-                    Some(prev) => {
-                        if prev != val {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        cursor = nl + 2;
-    }
-    false
-}
-
 /// Decide how a request's body is framed, from its parsed head.
+///
+/// A repeated field is one value for most purposes, and [`find_header`] takes
+/// the first line of a name. Not here: a server and an intermediary in front
+/// of it may take different ones, and the bytes between the two lengths become
+/// a request the front end never saw.
 pub fn body_framing(head: &[u8]) -> BodyFraming {
-    let te = find_header(head, b"transfer-encoding");
-    let cl = find_header(head, b"content-length");
-
-    if let Some(te) = te {
-        // Both present: reject. RFC 9112 §6.1 says Transfer-Encoding
-        // overrides Content-Length, and §6.3 says a message with both "ought
-        // to be handled as an error" — the disagreement between two
-        // intermediaries about which to honour is the smuggle.
-        if cl.is_some() {
-            return BodyFraming::Invalid;
-        }
-        // Only `chunked`, and only as the final encoding, is supported. The
-        // value is a comma-separated list; `chunked` must come last.
-        let mut last: &[u8] = b"";
-        for part in te.split(|c| *c == b',') {
-            let mut a = 0usize;
-            let mut b = part.len();
-            while a < b && (part[a] == b' ' || part[a] == b'\t') {
-                a += 1;
+    let mut encodings = values(head, b"transfer-encoding");
+    let mut lengths = values(head, b"content-length");
+    match (encodings.next(), lengths.next()) {
+        (None, None) => BodyFraming::None,
+        // Both present: reject. RFC 9112 §6.1 says Transfer-Encoding overrides
+        // Content-Length, and §6.3 says a message with both "ought to be
+        // handled as an error" — the disagreement between two intermediaries
+        // about which to honour is the smuggle.
+        (Some(_), Some(_)) => BodyFraming::Invalid,
+        // Only `chunked`, and only as the final encoding of the one line there
+        // may be, is supported.
+        (Some(encoding), None) => {
+            let last = encoding.rsplit(|c| *c == b',').next().unwrap_or(&[]);
+            if encodings.next().is_none() && same(trim(last), b"chunked") {
+                BodyFraming::Chunked
+            } else {
+                BodyFraming::Invalid
             }
-            while b > a && (part[b - 1] == b' ' || part[b - 1] == b'\t') {
-                b -= 1;
-            }
-            last = &part[a..b];
         }
-        if last.eq_ignore_ascii_case(b"chunked") {
-            return BodyFraming::Chunked;
-        }
-        return BodyFraming::Invalid;
-    }
-
-    match cl {
-        None => BodyFraming::None,
-        Some(v) => {
-            if v.is_empty() {
+        // Lines that repeat one value byte for byte are permitted (RFC 9112
+        // §6.3) and read as it. A list on one line is no number.
+        (None, Some(length)) => {
+            if lengths.any(|other| other != length) {
                 return BodyFraming::Invalid;
             }
-            // Several `Content-Length` lines that disagree, or one line
-            // carrying a list, are the same ambiguity the CL+TE case above
-            // refuses and for the same reason: whichever value this server
-            // picks, an intermediary may pick the other, and the bytes between
-            // them become a request nobody authorised. `find_header` returns
-            // the first match, so without this the second length was simply
-            // ignored and the message served.
-            // `<[u8]>::contains` lowers to `core::slice::memchr`, which the
-            // bare-metal PIC link has no symbol for; the runtime's byte search
-            // is the same check and links.
-            let listed = fluxor_rt::has_byte(v, b',');
-            if header_values_disagree(head, b"content-length") || listed {
-                return BodyFraming::Invalid;
-            }
-            let mut n: u64 = 0;
-            for c in v {
-                if !c.is_ascii_digit() {
-                    return BodyFraming::Invalid;
-                }
-                // A length that cannot fit a u64 is not a length. Saturating
-                // here would silently accept a truncated value.
-                n = match n
-                    .checked_mul(10)
-                    .and_then(|n| n.checked_add((*c - b'0') as u64))
-                {
-                    Some(n) => n,
-                    None => return BodyFraming::Invalid,
-                };
-            }
-            BodyFraming::Length(n)
+            content_length(length).map_or(BodyFraming::Invalid, BodyFraming::Length)
         }
     }
 }
@@ -520,7 +801,7 @@ pub fn body_framing(head: &[u8]) -> BodyFraming {
 /// than as an error.
 pub fn expects_continue(head: &[u8]) -> bool {
     match find_header(head, b"expect") {
-        Some(v) => v.eq_ignore_ascii_case(b"100-continue"),
+        Some(v) => same(v, b"100-continue"),
         None => false,
     }
 }
@@ -556,12 +837,8 @@ pub fn parse_chunk_header(buf: &[u8]) -> ChunkHeader {
     let mut size: u64 = 0;
     let mut digits = 0usize;
     while i < cap {
-        let c = buf[i];
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => break,
+        let Some(d) = hex_digit(buf[i]) else {
+            break;
         };
         size = match size.checked_mul(16).and_then(|s| s.checked_add(d as u64)) {
             Some(s) => s,
@@ -579,8 +856,19 @@ pub fn parse_chunk_header(buf: &[u8]) -> ChunkHeader {
             ChunkHeader::Bad
         };
     }
-    // Optional extensions, then CRLF.
+    // The size ends where the hex does: at the CRLF, at an extension, or at
+    // the whitespace some senders put before either. Anything else (`0x10`)
+    // is not a size, and reading its leading digits as one would end the body
+    // at a byte another reader does not.
+    if i < cap && !matches!(buf[i], b'\r' | b';' | b' ' | b'\t') {
+        return ChunkHeader::Bad;
+    }
+    // Optional extensions, then CRLF. A bare LF is not a line end here, and is
+    // to some readers.
     while i < cap && buf[i] != b'\r' {
+        if buf[i] == b'\n' {
+            return ChunkHeader::Bad;
+        }
         i += 1;
     }
     if i >= cap {
@@ -632,6 +920,22 @@ pub struct BodyDecoder {
     done: bool,
 }
 
+/// What comes next in a body's framing ([`BodyDecoder::next`]), with its length.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Framed {
+    /// The body itself.
+    Body(usize),
+    /// A line of the framing: a chunk's size, its end, or the blank line that
+    /// ends the whole.
+    Line(usize),
+    /// The line of a trailer field.
+    Trailer(usize),
+    /// Nothing, or a line that has not all come.
+    Partial,
+    /// No framing: 400, and the connection closes.
+    Bad,
+}
+
 /// What one [`BodyDecoder::decode`] call did.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Decoded {
@@ -676,6 +980,10 @@ impl BodyDecoder {
     /// call can consume nothing while `input` holds a partial line. A caller
     /// whose buffer is full and still gets no progress is facing a line longer
     /// than it can hold, and refuses the body.
+    ///
+    /// Trailer fields are read and dropped: nothing the server does with a
+    /// request depends on them, and a field arriving after the body cannot
+    /// change it.
     pub fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Decoded {
         let mut d = Decoded {
             consumed: 0,
@@ -684,68 +992,119 @@ impl BodyDecoder {
         };
         while !self.done {
             let rest = &input[d.consumed..];
-            match self.state {
-                ChunkState::Data => {
-                    if self.remaining == 0 {
-                        if self.chunked {
-                            self.state = ChunkState::DataEnd;
-                            continue;
-                        }
-                        self.done = true;
-                        break;
-                    }
-                    let room = out.len() - d.produced;
-                    let n = (rest.len() as u64).min(room as u64).min(self.remaining) as usize;
-                    if n == 0 {
-                        break;
-                    }
+            match self.next(rest, out.len() - d.produced) {
+                Framed::Body(n) => {
                     out[d.produced..d.produced + n].copy_from_slice(&rest[..n]);
                     d.produced += n;
                     d.consumed += n;
-                    self.remaining -= n as u64;
                 }
-                ChunkState::Size => match parse_chunk_header(rest) {
-                    ChunkHeader::Need => break,
-                    ChunkHeader::Bad => {
-                        d.bad = true;
-                        break;
-                    }
-                    ChunkHeader::Ok { size, consumed } => {
-                        d.consumed += consumed;
-                        self.remaining = size;
-                        self.state = if size == 0 {
-                            ChunkState::Trailer
-                        } else {
-                            ChunkState::Data
-                        };
-                    }
-                },
-                ChunkState::DataEnd => {
-                    if rest.len() < 2 {
-                        break;
-                    }
-                    if rest[0] != b'\r' || rest[1] != b'\n' {
-                        d.bad = true;
-                        break;
-                    }
-                    d.consumed += 2;
-                    self.state = ChunkState::Size;
-                }
-                ChunkState::Trailer => {
-                    // Trailer fields are read and discarded: nothing the
-                    // server does with a request depends on them, and a
-                    // field arriving after the body cannot change it.
-                    let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
-                        break;
-                    };
-                    d.consumed += eol + 2;
-                    if eol == 0 {
-                        self.done = true;
-                    }
+                Framed::Line(n) | Framed::Trailer(n) => d.consumed += n,
+                Framed::Partial => break,
+                Framed::Bad => {
+                    d.bad = true;
+                    break;
                 }
             }
         }
         d
+    }
+
+    /// Read on by one step in `input`, the bytes after those read before: what
+    /// they are, no more than `room` of them being the body's own. Not to be
+    /// asked of a body that [is done](Self::is_done).
+    pub fn next(&mut self, input: &[u8], room: usize) -> Framed {
+        match self.state {
+            ChunkState::Data => {
+                let n = (input.len().min(room) as u64).min(self.remaining);
+                if n == 0 {
+                    return Framed::Partial;
+                }
+                self.remaining -= n;
+                if self.remaining == 0 {
+                    self.done = !self.chunked;
+                    self.state = ChunkState::DataEnd;
+                }
+                Framed::Body(n as usize)
+            }
+            ChunkState::Size => match parse_chunk_header(input) {
+                ChunkHeader::Need => Framed::Partial,
+                ChunkHeader::Bad => Framed::Bad,
+                ChunkHeader::Ok { size, consumed } => {
+                    self.remaining = size;
+                    self.state = if size == 0 {
+                        ChunkState::Trailer
+                    } else {
+                        ChunkState::Data
+                    };
+                    Framed::Line(consumed)
+                }
+            },
+            ChunkState::DataEnd => match input {
+                [b'\r', b'\n', ..] => {
+                    self.state = ChunkState::Size;
+                    Framed::Line(2)
+                }
+                [_, _, ..] => Framed::Bad,
+                _ => Framed::Partial,
+            },
+            ChunkState::Trailer => match input.windows(2).position(|w| w == b"\r\n") {
+                Some(0) => {
+                    self.done = true;
+                    Framed::Line(2)
+                }
+                Some(eol) => Framed::Trailer(eol + 2),
+                None => Framed::Partial,
+            },
+        }
+    }
+}
+
+/// Looks through what a backend sends for the start of its final answer, past
+/// the interim ones (`100`, `103`) that may come first.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct AnswerStart(u8);
+
+impl AnswerStart {
+    /// The one 1xx that is final. Up to its length, the state is how much of it
+    /// the status line being read has matched.
+    const SWITCHING: &'static [u8; 12] = b"HTTP/1.1 101";
+    /// The bytes of it that every interim answer starts with.
+    const INTERIM: u8 = 10;
+    /// In an interim head: within a line, and at the start of one.
+    const IN_LINE: u8 = 12;
+    const AT_LINE: u8 = 13;
+    const FOUND: u8 = 14;
+
+    /// Whether nothing has come but interim answers, each whole, so that a final
+    /// one may still be given in the backend's stead.
+    pub fn owed(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Read on in the backend's bytes. `Some` at the final answer, once: whether
+    /// it is a `101`.
+    pub fn read(&mut self, bytes: &[u8]) -> Option<bool> {
+        for c in bytes {
+            self.0 = match (self.0, *c) {
+                (Self::FOUND, _) => return None,
+                (Self::AT_LINE, b'\n') => 0,
+                (Self::IN_LINE, b'\n') | (Self::AT_LINE, b'\r') => Self::AT_LINE,
+                (Self::IN_LINE | Self::AT_LINE, _) => Self::IN_LINE,
+                (n, c) if Self::SWITCHING.get(usize::from(n)) == Some(&c) => {
+                    if usize::from(n) + 1 == Self::SWITCHING.len() {
+                        self.0 = Self::FOUND;
+                        return Some(true);
+                    }
+                    n + 1
+                }
+                (n, c) if n >= Self::INTERIM && c.is_ascii_digit() => Self::IN_LINE,
+                _ => {
+                    self.0 = Self::FOUND;
+                    return Some(false);
+                }
+            };
+        }
+        None
     }
 }
 
@@ -774,102 +1133,38 @@ pub enum RangeParse {
 /// `value` is the trimmed header value (no `Range:` prefix, no
 /// surrounding whitespace).
 pub fn parse_range_header(value: &[u8], size: u32) -> RangeParse {
+    const UNIT: &[u8] = b"bytes=";
     if size == 0 {
         return RangeParse::None;
     }
-    const PREFIX: &[u8] = b"bytes=";
-    if value.len() < PREFIX.len() {
+    let spec = match value.split_at_checked(UNIT.len()) {
+        Some((unit, spec)) if same(unit, UNIT) => spec,
+        _ => return RangeParse::None,
+    };
+    let Some(dash) = spec.iter().position(|c| *c == b'-') else {
         return RangeParse::None;
-    }
-    let mut i = 0usize;
-    while i < PREFIX.len() {
-        let c = value[i];
-        let lower = if c.is_ascii_uppercase() { c + 32 } else { c };
-        if lower != PREFIX[i] {
-            return RangeParse::None;
-        }
-        i += 1;
-    }
-    // One byte-walk that finds the dash and rejects multipart specs
-    // (`bytes=0-99,200-299` → fall through to plain 200 OK; RFC 9110
-    // §14.2 lets a single-range server ignore the extras).
-    let spec = &value[PREFIX.len()..];
-    let mut dash: Option<usize> = None;
-    let mut k = 0usize;
-    while k < spec.len() {
-        let c = spec[k];
-        if c == b',' {
-            return RangeParse::None;
-        }
-        if c == b'-' && dash.is_none() {
-            dash = Some(k);
-        }
-        k += 1;
-    }
-    let dash = match dash {
-        Some(d) => d,
-        None => return RangeParse::None,
     };
-    let last = size - 1;
-
-    // Saturating u64 parse — `bytes=9999999999-` (and larger) must
-    // resolve cleanly as out-of-range rather than wrap u32 or panic.
-    let parse_u64 = |bytes: &[u8]| -> Option<u64> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut acc: u64 = 0;
-        let mut j = 0;
-        while j < bytes.len() {
-            let c = bytes[j];
-            if !c.is_ascii_digit() {
-                return None;
+    // Of `bytes=0-99,200-299` one half or the other is no number.
+    let (first, last) = (&spec[..dash], &spec[dash + 1..]);
+    let size = u64::from(size);
+    let (start, end) = match (decimal(first), decimal(last)) {
+        // `bytes=-N`: the last N bytes, or all of them when there are fewer.
+        (None, Some(n)) if first.is_empty() => {
+            if n == 0 {
+                return RangeParse::Unsatisfiable;
             }
-            acc = acc.saturating_mul(10).saturating_add((c - b'0') as u64);
-            j += 1;
+            (size.saturating_sub(n), size)
         }
-        Some(acc)
+        (Some(start), None) if last.is_empty() => (start, size),
+        (Some(start), Some(end)) => (start, end),
+        _ => return RangeParse::None,
     };
-
-    let start_bytes = &spec[..dash];
-    let end_bytes = &spec[dash + 1..];
-    let size64 = size as u64;
-
-    if start_bytes.is_empty() {
-        // Suffix form: bytes=-N → last N bytes (clamped to the file).
-        let n = match parse_u64(end_bytes) {
-            Some(v) if v > 0 => v,
-            Some(_) => return RangeParse::Unsatisfiable,
-            None => return RangeParse::None,
-        };
-        let n = n.min(size64);
-        return RangeParse::Satisfiable {
-            start: (size64 - n) as u32,
-            end: last,
-        };
-    }
-
-    let start = match parse_u64(start_bytes) {
-        Some(v) => v,
-        None => return RangeParse::None,
-    };
-    if start >= size64 {
-        return RangeParse::Unsatisfiable;
-    }
-    let end = if end_bytes.is_empty() {
-        last as u64
-    } else {
-        match parse_u64(end_bytes) {
-            Some(v) => v,
-            None => return RangeParse::None,
-        }
-    };
-    if end < start {
+    if start >= size || end < start {
         return RangeParse::Unsatisfiable;
     }
     RangeParse::Satisfiable {
         start: start as u32,
-        end: end.min(last as u64) as u32,
+        end: end.min(size - 1) as u32,
     }
 }
 

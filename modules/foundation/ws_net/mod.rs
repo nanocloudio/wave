@@ -36,7 +36,7 @@
 //! ## Dialling
 //!
 //! There is no outbound side to a served route, so `CMD_CONNECT_TO` is
-//! answered `MSG_ERROR` UNKNOWN_OP on the requester tag rather than ignored. A
+//! answered `MSG_ERROR` UNKNOWN_OP on the dial it makes rather than ignored. A
 //! provider that silently dropped a dial would leave its consumer waiting out
 //! a deadline for a connection nothing had attempted.
 //!
@@ -598,17 +598,17 @@ fn handle_command(s: &mut State, n: usize) {
     let body = &s.scratch[body_at..body_at + len];
     match msg {
         net_proto::CMD_BIND => {
-            let Some((port, flags)) = net_proto::bind_parts(body) else {
-                return;
-            };
-            if flags & !net_proto::flag::REQUESTABLE != 0 {
-                // A sideband nobody can ask for: refused on the bind's own
-                // (untagged) error.
-                let err = net_proto::error(0, answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
+            let Some(bind) = net_proto::bind_parts(body)
+                .filter(|b| b.flags & !net_proto::flag::REQUESTABLE == 0)
+            else {
+                // Malformed, or a sideband nobody can ask for: refused, on the
+                // tag it was asked with.
+                let of = net_proto::ErrorOf::Bind(net_proto::malformed_bind_tag(body));
+                let err = net_proto::error(of, answer::INVALID as i8);
                 stage_net(s, net_proto::MSG_ERROR, &err);
                 return;
-            }
-            s.bound_port = port;
+            };
+            s.bound_port = bind.port;
             s.bound = true;
             // SAFETY: `s.syscalls` was null-checked by `module_step`.
             unsafe { dev_log(&*s.syscalls, 3, b"[ws_net] bound".as_ptr(), 14) };
@@ -616,7 +616,12 @@ fn handle_command(s: &mut State, n: usize) {
             // a `MSG_BOUND` names no connection; the port is what the
             // consumer matches its accepts against. No sideband is granted:
             // a WebSocket route carries no trace context and keeps no cursor.
-            let bound = net_proto::bound(0, port, 0);
+            let bound = net_proto::bound(&net_proto::Bound {
+                conn_id: 0,
+                local_port: bind.port,
+                flags_granted: 0,
+                requester_tag: bind.requester_tag,
+            });
             stage_net(s, net_proto::MSG_BOUND, &bound);
         }
         net_proto::CMD_SEND if len > net_proto::CONN_ID_LEN => {
@@ -649,13 +654,11 @@ fn handle_command(s: &mut State, n: usize) {
         }
         net_proto::CMD_CONNECT_TO => {
             // A served route has no outbound side. Answered rather than
-            // dropped so a consumer that dials fails at once, on the tag it
-            // dialled with, instead of waiting out a deadline.
-            let tag = net_proto::read_connect_to(body).map_or_else(
-                || net_proto::malformed_connect_to_tag(body),
-                |c| c.requester_tag,
-            );
-            let err = net_proto::error(0, answer::UNKNOWN_OP as i8, tag);
+            // dropped so a consumer that dials fails at once, on the dial it
+            // made, instead of waiting out a deadline.
+            let dial = net_proto::read_connect_to(body)
+                .map_or_else(|| net_proto::malformed_connect_to_dial(body), |c| c.dial);
+            let err = net_proto::error(net_proto::ErrorOf::Dial(dial), answer::UNKNOWN_OP as i8);
             stage_net(s, net_proto::MSG_ERROR, &err);
         }
         _ => {}

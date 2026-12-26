@@ -25,6 +25,12 @@
 // frames on `ws_out` / `ws_in`, so an application correlates an admission, its
 // frames, and its closure without a second identifier scheme.
 //
+// A decision names its connection by `conn` alone, and a transport gives the id
+// of a client that has gone to the next one. The module therefore has one
+// request out for each id at a time, and asks about the next client once that
+// one is answered, or has gone without an answer for a minute. So answer every
+// request, also one whose client has closed, and within that minute.
+//
 // `generation` is the session the connection belongs to, as the stage that
 // terminated it numbered that session: `tls` numbers each it opens and names
 // it by the same number on `peer_identity`. It is what lets a consumer tie
@@ -194,21 +200,17 @@ pub fn write_ws_admit_decision(
     Some(total)
 }
 
-/// Parse a `WsAdmitDecision`.
+/// Parse a `WsAdmitDecision`. One whose reason is longer than `buf` holds is
+/// still a decision: the view has what there is of the reason.
 pub fn parse_ws_admit_decision(buf: &[u8]) -> Option<WsAdmitDecView> {
     if buf.len() < WS_ADMIT_DEC_HDR || buf[0] != WS_OP_ADMIT_DECISION {
         return None;
     }
     let protocol_len = u16::from_le_bytes([buf[8], buf[9]]) as usize;
     let reason_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
-    let need = WS_ADMIT_DEC_HDR
-        .checked_add(protocol_len)?
-        .checked_add(reason_len)?;
-    if buf.len() < need {
-        return None;
-    }
     let protocol_at = WS_ADMIT_DEC_HDR;
     let reason_at = protocol_at + protocol_len;
+    let reason_len = reason_len.min(buf.len().checked_sub(reason_at)?);
     Some(WsAdmitDecView {
         conn: u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]),
         decision: buf[5],

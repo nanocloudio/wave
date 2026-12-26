@@ -39,7 +39,7 @@ and loaded, and a target pays only for the modules its graph selects.
 | --- | --- |
 | Web | HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC transport composition, the ordered-ack exchange provider role, and the S3 HTTP/SigV4 profile |
 | Mail | SMTP submission, RFC 5322 parsing, MIME structure and bounded inbound mail records |
-| Realtime | SIP signalling, RTP media and the RTCP control plane, SRTP/SRTCP framing and replay mechanics, SFrame framing, and WebRTC session-description facts |
+| Realtime | SIP signalling, RTP media and the RTCP control plane, SFrame framing, and WebRTC session-description facts |
 | Traversal | STUN Binding in both roles, TURN wire, and bounded transaction mechanics |
 
 Each capability is stated at one of five maturity levels, and the
@@ -93,7 +93,7 @@ conventions over HTTP remain application compositions unless they
 contain independently reusable bounded wire mechanics. This
 explicitly keeps REST, GraphQL, webhooks, OCI registry lifecycle,
 PromQL and identity-provider behaviour in their application or
-Chronicle compositions; TCP, UDP, DNS, TLS, DTLS, QUIC, crypto
+Chronicle compositions; TCP, UDP, DNS, TLS, DTLS, SRTP, QUIC, crypto
 operations and opaque key handles in fluxor; MQTT, AMQP and Kafka in
 Quantum; database protocols and their operation adapters in Lattice;
 codec algorithms in Spectra; and reachability, conversation and
@@ -103,7 +103,7 @@ media-topology policy with the owners in the table below.
 
 | Project | Responsibility |
 | --- | --- |
-| Fluxor | ABI, scheduling, channels, content contracts, TCP/UDP, endpoint allocation, DNS, TLS, DTLS, QUIC, cryptographic operations and opaque key handles |
+| Fluxor | ABI, scheduling, channels, content contracts, TCP/UDP, endpoint allocation, DNS, TLS, DTLS, SRTP, QUIC, cryptographic operations and opaque key handles |
 | Wave | Reusable wire encoding, decoding, framing, protocol facts and bounded application-protocol transaction mechanics |
 | ICE agent (outside Wave) | Candidate gathering policy, ICE pair formation, check scheduling and nomination, relay selection, allocation policy and relay operation |
 | Conclave | Conversation identity, participants, call/message intent, connector policy and authorisation |
@@ -132,10 +132,10 @@ Wave owns:
   message that carries contradictory framing headers;
 - the HTTP application fan-out — `http` as the requester of fluxor's
   exchange contract toward an application route: what a request HEAD
-  carries, the exchange id it packs (`(transport, conn_id, stream_id)`),
-  when a body rides inline and when it follows on credit — which is how
-  a graph node outside Wave holds the resources and business handlers
-  listed below as not Wave's;
+  carries, the exchange id it packs (the transport, the connection and a
+  number no other exchange is given), when a body rides inline and when it
+  follows on credit — which is how a graph node outside Wave holds the
+  resources and business handlers listed below as not Wave's;
 - HTTP/2 framing, stream state, flow control, and HPACK;
 - HTTP/3 request/response semantics, QPACK, and request-stream
   multiplexing above QUIC;
@@ -165,8 +165,8 @@ Wave does not own:
   contracts;
 - Ethernet, IP, ICMP, TCP, UDP, DNS, or socket and endpoint
   allocation;
-- TLS, DTLS, certificate validation, Kagi identity, or cryptographic
-  key custody;
+- TLS, DTLS, SRTP, certificate validation, Kagi identity, or
+  cryptographic key custody;
 - QUIC transport, congestion control, recovery, packet protection,
   streams, or endpoint lifecycle;
 - browser or native WebSocket host APIs and platform network shims;
@@ -340,9 +340,9 @@ from the media itself.
 
 A module rather than a role inside `rtp`, on grounds recorded before
 the identity was introduced: RTCP has its own endpoint, its own
-wall-clock deadline where `rtp` attests `agnostic`, and a cost the
-smallest artefact in the tree should not carry unasked. This is the
-split `jitter` already uses.
+wall-clock deadline where `rtp` attests `agnostic`, and a cost a
+transmitter that wants no reports should not carry unasked. This is
+the split `jitter` already uses.
 
 Statistics reach it over `rtp`'s appended `rtcp_stats` output as two
 tagged records: one per accepted packet, and the transmit counters
@@ -368,6 +368,17 @@ endpoint and reorder/depacketize are the separate `rtp` and `jitter`
 modules, driven over shared control records. `wall_clock` timer
 class for the T1 retransmit timer.
 
+It takes no call unless the graph says so: an application decides
+each one over `command_in`, or `auto_answer` is set. A call is taken
+only from the configured peer, an `INVITE` that cannot be taken
+leaves the call in hand as it is, and only that call's peer can
+answer, confirm or end it. An answer the caller never confirms ends,
+and stops the media it started. The peer is known by its source
+address alone, which a network can forge: this is no authentication.
+
+Registration, authentication, TLS/SIPS, re-INVITE, transfer, hold,
+forking and multi-party mixing are not implemented.
+
 ### `jitter`
 
 The realtime family's reorder and depacketize adapter: receive
@@ -379,9 +390,6 @@ discontinuity — concealment is the decoder's. The window is the
 host-vectored `jitter_core`; `wall_clock` timer class, because the
 hold is real time. Playout pacing, adaptive playout, clock recovery
 and topology-aware buffering are Grove's, not Wave's.
-
-Registration, authentication, TLS/SIPS, re-INVITE, transfer, hold,
-forking, multi-party mixing, RTCP and SRTP are not implemented.
 
 ### `smtp`
 
@@ -530,9 +538,12 @@ subtracts only values the same participant issued, and NOT sufficient
 for synchronising two sources against each other, which needs a
 shared epoch.
 
-SRTP and SRTCP appear in the Realtime family as planned mechanics;
-nothing in this checkout implements them, and no capability above may
-be cited as if it did. `rtcp` sends and receives in the clear.
+Media travels in the clear. `rtp` sends and receives plain RTP and
+`rtcp` plain RTCP, and neither takes a key. SRTP and SRTCP belong to
+the network path, where fluxor runs the DTLS handshake and the bytes
+leave, with keys Kagi holds. Nothing there applies them yet, so no
+capability above may be cited as protected media, and a graph that
+carries calls belongs on a network its operator trusts.
 
 ## HTTP/3
 

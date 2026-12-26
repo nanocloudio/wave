@@ -68,7 +68,7 @@ capabilities = ["transport.anchor.stream", "stream.ordered_ack.exchange"]
 [[variant]]
 name = "web"
 features = ["h1", "ws"]
-omit_ports = ["request_out", "response_in", "request_in", "response_out", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in"]
+omit_ports = ["request_out", "response_in", "request_in", "response_out", "peer_identity", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in"]
 omit_capabilities = ["stream.ordered_ack.exchange"]
 # Heap rule for a variant without `h2` or `app`: no per-connection h2 state
 # and no application buffer budget, so its cap is smaller. It speaks
@@ -76,7 +76,7 @@ omit_capabilities = ["stream.ordered_ack.exchange"]
 # `ws_in` (`[capacities] heap_when_wired` below). See
 # `[capacities] heap_from_params` below.
 [variant.capacities.heap_from_params]
-base = { default = 3685376, aarch64 = 3685376, thumbv8m = 59600, thumbv6m = 22632 }
+base = { default = 5258240, aarch64 = 5258240, thumbv8m = 59600, thumbv6m = 22632 }
 # No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
 # 100) is charged nothing here (`[capacities] heap_per_param` below).
 [variant.capacities.heap_per_param]
@@ -95,7 +95,7 @@ omit_capabilities = ["stream.ordered_ack.exchange"]
 # state, and no WebSocket ports — this variant cannot speak WebSocket, so it
 # omits `ws_in`/`ws_out` and with them the retention rule.
 [variant.capacities.heap_from_params]
-base = { default = 20462592, aarch64 = 20462592, thumbv8m = 84168, thumbv6m = 47200 }
+base = { default = 22035456, aarch64 = 22035456, thumbv8m = 84168, thumbv6m = 47200 }
 # No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
 # 100) is charged nothing here (`[capacities] heap_per_param` below).
 [variant.capacities.heap_per_param]
@@ -130,12 +130,12 @@ params = [{ tag = 100, default = 0, bytes_each = 0 }]
 [[variant]]
 name = "h1_exchange"
 features = ["h1", "exchange"]
-omit_ports = ["request_out", "response_in", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in", "ws_in", "ws_out"]
+omit_ports = ["request_out", "response_in", "peer_identity", "ctrl_in", "ctrl_out", "ctrl2_in", "ctrl2_out", "ws2_out", "ws2_in", "ws_in", "ws_out"]
 # Heap rule for `h1_exchange`, which has none of `h2`, `app` or `ws`: no
 # per-connection h2 state, no application buffer budget and no WebSocket
 # ports, which leaves the connection working set and the body pool. See `[capacities] heap_from_params` below.
 [variant.capacities.heap_from_params]
-base = { default = 3685376, aarch64 = 3685376, thumbv8m = 59600, thumbv6m = 22632 }
+base = { default = 5258240, aarch64 = 5258240, thumbv8m = 59600, thumbv6m = 22632 }
 # No `h3` in this build: an instance never takes HTTP/3 state, so `h3` (tag
 # 100) is charged nothing here (`[capacities] heap_per_param` below).
 [variant.capacities.heap_per_param]
@@ -183,7 +183,7 @@ default = true
 # `tests/harness/tests/manifest_contract.rs` checks the aarch64 rows against
 # `arena_size` on the host. A refusal names the figure to write.
 [capacities]
-heap_from_params = { tags = [2, 11, 21, 31, 41, 51, 61, 71, 81], base = { default = 22047744, aarch64 = 22047744, thumbv8m = 96648, thumbv6m = 53440 }, included = { default = 262144, aarch64 = 262144, thumbv8m = 16384, thumbv6m = 4096 } }
+heap_from_params = { tags = [2, 11, 21, 31, 41, 51, 61, 71, 81], base = { default = 24646656, aarch64 = 24646656, thumbv8m = 95176, thumbv6m = 52704 }, included = { default = 262144, aarch64 = 262144, thumbv8m = 16384, thumbv6m = 4096 } }
 # The WebSocket retention buffer (`RETAINED_BUF_CAP`: 2 MiB on aarch64,
 # 16 KiB elsewhere): the server-wide snapshot a joining fan-out client
 # replays. Only an instance whose graph wires `ws_in` allocates it, so only
@@ -214,7 +214,7 @@ heap_when_wired = [
 # `exchange` instance held it inline in its state whether it spoke HTTP/3 or
 # not. The variants without `h3` restate the term at 0 bytes.
 heap_per_param = { params = [
-    { tag = 100, default = 0, bytes_each = { default = 192000, aarch64 = 192000, thumbv8m = 21200, thumbv6m = 21200 } },
+    { tag = 100, default = 0, bytes_each = { default = 193104, aarch64 = 193104, thumbv8m = 21584, thumbv6m = 21584 } },
 ] }
 
 [[ports]]
@@ -384,8 +384,8 @@ active_when_params = [
 ]
 
 [observability]
-# id 2 = routes_dropped (http.routes.dropped): dynamic-route arena /
-# backend-set overflow.
+# id 2 = routes_dropped (http.routes.dropped): rows of the dynamic route and
+# listener tables, and backends of a route, that were refused or had no room.
 # id 3 = proxy_retries (http.proxy.retries), id 4 = proxy_5xx
 # (http.proxy.5xx): proxy-relay failover / terminal 5xx.
 #
@@ -475,8 +475,10 @@ metrics = [
   #        `stall_ms` — a body that stopped arriving or a peer that stopped
   #        reading.
   #   23 = conns_evicted_idle: an accept found no free slot and took the
-  #        longest-idle keepalive connection's. Rising steadily means the
-  #        slot table is sized below the working set.
+  #        one of the connection idle for longest: a keepalive, or one that
+  #        had not sent a whole request head in a second. Rising steadily
+  #        means the slot table is sized below the working set, or that
+  #        somebody opens connections and says nothing.
   "conns_timeout_header",
   "conns_timeout_idle",
   "conns_timeout_stall",
@@ -646,7 +648,9 @@ max_payload = 8192
 # has no other way across it.
 #
 # OPTIONAL. Unwired, every request is anonymous and the request envelope
-# carries no identity trailer — the plaintext deployment, unchanged.
+# carries no identity trailer — the plaintext deployment, unchanged. The
+# variants without `app` omit it: they have no application to tell, and a graph
+# that wired it to one of them would believe its callers were being named.
 [[ports]]
 name = "peer_identity"
 # Input index 9. Explicit, like every port past the first: these are ABI

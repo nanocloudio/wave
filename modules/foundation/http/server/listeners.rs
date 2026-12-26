@@ -2,7 +2,7 @@
 //!
 //! A second table consumer beside `super::routes`: the anchor consumes
 //! `/dataplane/edge-listeners/<port> = proto=tcp;tls=<0|1>` and binds each
-//! listed port MID-LIFE — outside the Init→Binding→WaitBound path that serves
+//! listed port MID-LIFE — outside the Init→WaitBound path that serves
 //! the single static `port`.
 //!
 //! Two halves, reconciled each tick. `ListenerRow` is what the store says is
@@ -12,8 +12,8 @@
 //!
 //! The kernel's endpoint-lease gate enforces
 //! "bind ∈ lease set": a port the edge owner was not granted is refused with
-//! an untagged `MSG_ERROR` naming no connection, so the listener never comes
-//! up. That refusal names no port, so the reconciler keeps at most one
+//! `MSG_ERROR` (`ErrorOf::Bind`), so the listener never comes up. That says whose
+//! bind it was and not which port's, so the reconciler keeps at most one
 //! mid-life bind outstanding and the refusal is that bind's. The grant model is a
 //! pre-leased port POOL — the edge owner's plan carries one lease per pool port
 //! (an `export` per port, ../fluxor/tools/src/compose.rs) and mid-life bind draws from it at
@@ -25,9 +25,12 @@
 //! a `tls=1` row is recorded and reported but NOT bound.
 
 use super::super::connection::{net_proto, NET_BUF_SIZE, NET_CMD_BIND};
+#[cfg(feature = "dyn_tables")]
+use super::super::wire::h1::decimal;
+use super::routes::HANDLER_PROXY;
 use super::{
-    close_net_conn, dyn_field, dyn_u32, net_write_frame, HttpState, TableSink, MAX_DYN_KEY,
-    MAX_DYN_PREFIX,
+    close_net_conn, dev_requester_tag, dyn_field, dyn_u32, net_write_frame, HttpState, TableSink,
+    MAX_DYN_KEY, MAX_DYN_PREFIX, MAX_ROUTES,
 };
 
 /// Additional listeners beyond the static `port`, bound from the
@@ -115,7 +118,8 @@ pub struct DynListeners {
     /// Runtime bind state — owned by `reconcile_listeners`, never by the
     /// TableSink swap.
     pub(crate) bound: [BoundListener; MAX_DYN_LISTENERS],
-    /// Rows dropped on overflow; degradation goes to telemetry, never a store key.
+    /// Rows refused or without room; degradation goes to telemetry
+    /// (`http.routes.dropped`), never a store key.
     pub(crate) dropped: u32,
 }
 
@@ -130,21 +134,23 @@ impl DynListeners {
     }
 }
 
-/// The `<port>` tail of a `/dataplane/edge-listeners/<port>` key: the last
-/// '/'-delimited segment parsed as a u16. 0 (unparseable) is ignored.
+/// The `<port>` tail of a `/dataplane/edge-listeners/<port>` key: its last
+/// '/'-delimited segment. `None` when that is no port.
 #[cfg(feature = "dyn_tables")]
-fn listener_port_of_key(key: &[u8]) -> u16 {
-    let seg = match key.iter().rposition(|&b| b == b'/') {
-        Some(i) => &key[i + 1..],
-        None => key,
-    };
-    (dyn_u32(seg) & 0xFFFF) as u16
+fn listener_port_of_key(key: &[u8]) -> Option<u16> {
+    let port = decimal(key.rsplit(|b| *b == b'/').next()?)?;
+    u16::try_from(port).ok().filter(|port| *port != 0)
 }
 
 #[cfg(feature = "dyn_tables")]
 impl TableSink for DynListeners {
     fn upsert(&mut self, key: &[u8], value: &[u8], shadow: bool) {
-        let port = listener_port_of_key(key);
+        // Refused whole when it names no port, or by a key longer than the
+        // table holds: cut, a change or a delete would not find it again.
+        let Some(port) = listener_port_of_key(key).filter(|_| key.len() <= MAX_DYN_KEY) else {
+            self.dropped = self.dropped.wrapping_add(1);
+            return;
+        };
         // `tls=1` recorded; only `tls=0` is bound in P3.
         let tls = dyn_field(value, b"tls=")
             .map(|v| dyn_u32(v) != 0)
@@ -170,9 +176,8 @@ impl TableSink for DynListeners {
         };
         let r = &mut arena[slot];
         *r = ListenerRow::new();
-        let kn = key.len().min(MAX_DYN_KEY);
-        r.key[..kn].copy_from_slice(&key[..kn]);
-        r.key_len = kn as u8;
+        r.key[..key.len()].copy_from_slice(key);
+        r.key_len = key.len() as u8;
         r.port = port;
         r.tls = tls as u8;
         r.used = 1;
@@ -240,15 +245,10 @@ impl DynListeners {
     /// A bind refusal arrived: the outstanding mid-life `CMD_BIND` was
     /// refused — its port is outside the edge owner's lease pool. Terminal:
     /// the reconciler does not retry, because the lease set does not change
-    /// at runtime. False when no mid-life bind is outstanding (the refusal
-    /// is not this table's).
-    pub(crate) fn mark_binding_refused(&mut self) -> bool {
-        match self.binding_slot() {
-            Some(bi) => {
-                self.bound[bi].state = LISTENER_REFUSED;
-                true
-            }
-            None => false,
+    /// at runtime.
+    pub(crate) fn mark_binding_refused(&mut self) {
+        if let Some(bi) = self.binding_slot() {
+            self.bound[bi].state = LISTENER_REFUSED;
         }
     }
 }
@@ -374,9 +374,8 @@ unsafe fn set_listeners_prefix_on(s: &mut HttpState, d: *const u8, len: usize) {
 /// 0`), keeping the server byte-identical.
 ///
 /// The mid-life bind is issued only once the static listener is bound
-/// (`bound == 1`): the shared `net_out` / `net_in` pair carries the init
-/// bind first, and its `MSG_BOUND` or refusal for a dynamic port
-/// then arrives through `demux_inbound` (which runs post-`bound`).
+/// (`bound == 1`): a refusal names no port, so only one of the server's binds
+/// may be unanswered at a time.
 pub(crate) unsafe fn pump_listeners(s: &mut HttpState) {
     #[cfg(not(feature = "dyn_tables"))]
     let _ = s;
@@ -415,9 +414,9 @@ unsafe fn pump_listeners_on(s: &mut HttpState) {
 /// issue `CMD_BIND` for a newly desired `tls=0` port, `CMD_CLOSE` the
 /// linux_net listener conn for a withdrawn one. Idempotent — a port
 /// already tracked (any bind state) is left alone; the lease gate refuses
-/// an unleased port and the refusal surfaces as an untagged `MSG_ERROR` in
-/// the demux (which flips the record to `LISTENER_REFUSED`, never retried).
-/// One bind is outstanding at a time, so that refusal names its bind.
+/// an unleased port and the refusal surfaces in the demux, which flips the
+/// record to `LISTENER_REFUSED`, never retried. One bind is outstanding at a
+/// time, so the refusal is that one's.
 #[cfg(feature = "dyn_tables")]
 unsafe fn reconcile_listeners(s: &mut HttpState) {
     // 1. Bind newly-desired ports. Skip `tls=1` (P3 scope: cleartext).
@@ -429,7 +428,7 @@ unsafe fn reconcile_listeners(s: &mut HttpState) {
             let r = &s.server.listeners.live[li];
             (r.port, r.tls, r.used)
         };
-        if used != 1 || port == 0 || tls != 0 {
+        if used != 1 || tls != 0 {
             continue;
         }
         if port == s.server.port {
@@ -461,7 +460,9 @@ unsafe fn reconcile_listeners(s: &mut HttpState) {
             let b = &s.server.listeners.bound[bi];
             (b.port, b.state, b.conn_id, b.used)
         };
-        if used != 1 {
+        // One whose bind is not answered yet is kept until it is: let go now, the
+        // port would be opened after all with nobody to close it.
+        if used != 1 || state == LISTENER_BINDING {
             continue;
         }
         let still_desired = s
@@ -480,20 +481,46 @@ unsafe fn reconcile_listeners(s: &mut HttpState) {
     }
 }
 
-/// The `NET_CMD_BIND` payload for `port`: `[port u16][flags]`, asking for
-/// the trace-context and send-credit sidebands on every connection the
-/// listener accepts. Each accepted connection's own grant arrives on its
-/// `MSG_ACCEPTED`, and only that is believed: a loopback half or a TLS
-/// session is not granted credit even under a listener that was. The
-/// transport makes the bind as the owner the kernel attests for `net_out`,
-/// so a workload instance binds its own address without naming it.
-#[inline]
-pub(crate) fn bind_payload(port: u16) -> [u8; net_proto::BIND_LEN] {
-    net_proto::bind(port, net_proto::flag::TRACE | net_proto::flag::CREDIT)
+/// The `NET_CMD_BIND` payload for `port`, under this module's tag: it asks for
+/// the trace-context sideband on every connection the listener accepts, and
+/// for send credit unless this server relays. Each accepted connection's own
+/// grant arrives on its `MSG_ACCEPTED`, and only that is believed: a loopback
+/// half or a TLS session is not granted credit even under a listener that
+/// was. The transport makes the bind as the owner the kernel attests for
+/// `net_out`, so a workload instance binds its own address without naming it.
+///
+/// A relay cannot take credit on the one lane it has. The credit for the
+/// client comes behind the backend's bytes, which are read only as fast as
+/// the client is sent them: once it runs out, neither moves. Without it a
+/// client that stops reading a relayed response holds up the others, as the
+/// transport takes a send whole or not at all.
+pub(crate) unsafe fn bind_payload(s: &HttpState, port: u16) -> [u8; net_proto::BIND_LEN] {
+    let credit = if relays(s) {
+        0
+    } else {
+        net_proto::flag::CREDIT
+    };
+    net_proto::bind(&net_proto::Bind {
+        port,
+        flags: net_proto::flag::TRACE | credit,
+        requester_tag: dev_requester_tag(&*s.syscalls),
+    })
 }
 
-/// Issue a mid-life `CMD_BIND [port:u16 LE]` on `net_out` for a pooled
-/// listener. Returns false when the channel is unwired or full.
+/// Whether any request of this server's may be relayed to a backend: a static
+/// proxy route, or dynamic routes, which are nothing else.
+fn relays(s: &HttpState) -> bool {
+    #[cfg(feature = "dyn_tables")]
+    if s.server.routes_prefix_len != 0 {
+        return true;
+    }
+    s.server.routes[..usize::from(s.server.route_count).min(MAX_ROUTES)]
+        .iter()
+        .any(|r| r.handler == HANDLER_PROXY)
+}
+
+/// Issue a mid-life `CMD_BIND` on `net_out` for a pooled listener. Returns
+/// false when the channel is unwired or full.
 #[cfg(feature = "dyn_tables")]
 unsafe fn listener_send_bind(s: &mut HttpState, port: u16) -> bool {
     if s.net_out_chan < 0 {
@@ -502,7 +529,7 @@ unsafe fn listener_send_bind(s: &mut HttpState, port: u16) -> bool {
     let sys = &*s.syscalls;
     let chan = s.net_out_chan;
     let buf = s.net_buf.as_mut_ptr();
-    let payload = bind_payload(port);
+    let payload = bind_payload(s, port);
     net_write_frame(
         sys,
         chan,

@@ -101,7 +101,8 @@ struct SipModState {
 
     // Config.
     local_ip: u32,
-    /// The peer's address, from `authority` or from a `SipCommand`.
+    /// The address of the call in hand: `authority`'s, or the one a
+    /// `SipCommand` dialled. Its messages are the only ones acted on.
     peer_ip: u32,
     local_sip_port: u16,
     peer_sip_port: u16,
@@ -195,7 +196,7 @@ impl SipModState {
         self.local_sip_port = 5060;
         self.peer_sip_port = 5060;
         self.rtp_port = 5004;
-        self.auto_answer = 1;
+        self.auto_answer = 0;
         self.sip_active = 0;
         self.peer_rtp_ip = 0;
         self.peer_rtp_port = 0;
@@ -456,10 +457,28 @@ unsafe fn application_driven(s: &SipModState) -> bool {
 }
 
 /// Classify a received datagram into a dialog event and extract its facts.
-unsafe fn classify_and_extract(s: &mut SipModState, len: usize) -> Option<SipEvent> {
+///
+/// Its source address decides whether it counts at all: anybody can send to
+/// this port, and what arrives there says where this end's audio goes and when
+/// a call is over. The source port is not compared, because a user agent may
+/// send from another one than it listens on.
+unsafe fn classify_and_extract(s: &mut SipModState, len: usize, from: u32) -> Option<SipEvent> {
     let msg = &s.sip_rx_buf[..len];
     if msg.starts_with(b"INVITE ") {
+        // The configured peer may call, whomever this end dialled last.
+        if s.peer.ip() != Some(from) {
+            return None;
+        }
+        // What an INVITE says replaces the facts of the call in hand, so one
+        // this end cannot take is not read at all. The dialog machine still
+        // hears of it, to repeat an answer the caller has missed.
+        let willing = application_driven(s) || s.auto_answer != 0;
+        if s.fsm.state() != SipState::Ready || s.offer_pending != 0 || !willing {
+            return Some(SipEvent::RxInvite { answer: false });
+        }
         let ep = sip_core::parse_sdp_endpoint(msg)?;
+        s.peer_ip = from;
+        s.peer_sip_port = s.peer.port();
         s.peer_rtp_ip = ep.ip.unwrap_or(s.peer_ip);
         s.peer_rtp_port = ep.port;
         if let Some(cid) = sip_core::find_call_id(msg) {
@@ -473,17 +492,17 @@ unsafe fn classify_and_extract(s: &mut SipModState, len: usize) -> Option<SipEve
             // The call is held: nothing is answered until a decision names
             // it. Ringing a caller and then having nobody able to accept is
             // a worse outcome than a refusal.
-            if s.offer_pending == 0 && s.fsm.state() == SipState::Ready {
-                s.cid_counter = s.cid_counter.wrapping_add(1);
-                s.cid = s.cid_counter;
-                s.offer_pending = 1;
-                emit_event(s, SIP_EV_OFFERED, 0);
-            }
+            s.cid_counter = s.cid_counter.wrapping_add(1);
+            s.cid = s.cid_counter;
+            s.offer_pending = 1;
+            emit_event(s, SIP_EV_OFFERED, 0);
             return None;
         }
-        return Some(SipEvent::RxInvite {
-            answer: s.auto_answer != 0,
-        });
+        return Some(SipEvent::RxInvite { answer: true });
+    }
+    // Everything else belongs to the call in hand, and comes from its peer.
+    if from != s.peer_ip {
+        return None;
     }
     if msg.starts_with(b"ACK ") {
         // The ACK completes an answer this end sent: the call is up.
@@ -699,24 +718,23 @@ unsafe fn step_sip(s: &mut SipModState) {
         if poll > 0 && (poll as u32) & POLL_IN != 0 {
             let (msg_type, plen) =
                 net_read_frame(sys, s.sip_net_in, s.net_buf.as_mut_ptr(), NET_BUF_SIZE);
-            if msg_type == DG_MSG_RX_FROM && plen > DG_V4_PREFIX {
+            if msg_type != DG_MSG_RX_FROM {
+                return;
+            }
+            if let Some((ep, from, _, data, len)) = parse_dg_rx_from_v4(s.net_buf.as_ptr(), plen) {
                 // The signalling ring is one leg of the ingress fan-out, so
                 // it also carries RTP addressed to the media endpoints.
                 // Filter by endpoint id BEFORE parsing: media bytes are not
                 // SIP, and `dbg_rx` counts signalling-endpoint traffic only,
                 // so the beat's evidence names this endpoint unambiguously.
-                if s.sip_ep.owns(*s.net_buf.as_ptr().add(NET_FRAME_HDR)) {
-                    let data_len = (plen - DG_V4_PREFIX).min(SIP_RX_BUF_SIZE);
-                    core::ptr::copy_nonoverlapping(
-                        s.net_buf.as_ptr().add(NET_FRAME_HDR + DG_V4_PREFIX),
-                        s.sip_rx_buf.as_mut_ptr(),
-                        data_len,
-                    );
+                if s.sip_ep.owns(ep) {
+                    let data_len = len.min(SIP_RX_BUF_SIZE);
+                    core::ptr::copy_nonoverlapping(data, s.sip_rx_buf.as_mut_ptr(), data_len);
                     s.dbg_rx = s.dbg_rx.wrapping_add(1);
                     if data_len > 4 && (s.sip_rx_buf[0] as char).is_ascii_uppercase() {
                         s.dbg_sip = s.dbg_sip.wrapping_add(1);
                     }
-                    if let Some(ev) = classify_and_extract(s, data_len) {
+                    if let Some(ev) = classify_and_extract(s, data_len, from) {
                         // Bounded, payload-free: a stable class code for the
                         // classified event (1=INVITE, 2=ACK, 3=BYE, else the
                         // response status), not the message bytes: the event is a fact
@@ -893,7 +911,7 @@ mod params_def {
             s.peer.set(core::slice::from_raw_parts(d, len));
         };
         5, rtp_port, u16, 5004 => |s, d, len| { s.rtp_port = p_u16(d, len, 0, 5004); };
-        6, auto_answer, u8, 1 => |s, d, len| { s.auto_answer = p_u8(d, len, 0, 1); };
+        6, auto_answer, u8, 0 => |s, d, len| { s.auto_answer = p_u8(d, len, 0, 0); };
     }
 }
 

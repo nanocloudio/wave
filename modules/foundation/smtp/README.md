@@ -70,8 +70,9 @@ accepted, or refused permanently or for now, or a reply out of sequence, or
 credentials that could not be sent; `502` when the relay could not be reached
 or dropped the connection before deciding; `504` when it stopped answering. A
 request this module will not perform is answered `400` (not POST, no
-recipient or no `mail-from`, a `mail-account` that is not an item's name, or
-neither an account nor an `authority` to send through) or `413` (a recipient or sender past 256 bytes)
+recipient or no `mail-from`, either one holding a control character, `<` or
+`>`, a `mail-account` that is not an item's name, or neither an account nor an
+`authority` to send through) or `413` (a recipient or sender past 256 bytes)
 with no body, before any connection opens.
 
 The body of every other answer is an `SmtpResult` (multi-byte fields
@@ -143,6 +144,11 @@ drives `request_in` instead.
 `timer_class = "wall_clock"`. Two deadlines, both `dev_millis`:
 `CONNECT_TIMEOUT_MS` (10 s) and `REPLY_TIMEOUT_MS` (15 s). A stalled server
 produces `smtp: timeout` and a closed connection, never an indefinite wait.
+
+One dial is on the wire at a time. A dial that timed out still holds that turn
+until the transport answers it, and a connection that opens after its
+submission gave up is closed, so the next submission never speaks on it. A
+submission waits for its turn at most `REPLY_TIMEOUT_MS`.
 
 ## Accounts
 

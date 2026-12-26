@@ -33,7 +33,7 @@ pub(crate) use net_proto::{
     CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
     CMD_SEND as NET_CMD_SEND, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
     MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
-    MSG_ERROR as NET_MSG_ERROR,
+    MSG_ERROR as NET_MSG_ERROR, MSG_PEER as NET_MSG_PEER,
 };
 pub(crate) use stream_trace::MSG_TRACE_CTX as NET_MSG_TRACE_CTX;
 
@@ -43,7 +43,7 @@ pub(crate) use stream_trace::MSG_TRACE_CTX as NET_MSG_TRACE_CTX;
 pub(crate) const DEFAULT_PORT: u16 = 80;
 
 /// Open a stream to `authority` (`host[:port]`; `default_port` when it names
-/// none) with one `CMD_CONNECT_TO` on `chan`, tagged `tag`, asking for the
+/// none) with one `CMD_CONNECT_TO` on `chan`, as `dial`, asking for the
 /// `net_proto::flag` sidebands in `flags` (a provider grants what it offers
 /// and names the grant on `MSG_CONNECTED`).
 ///
@@ -62,7 +62,7 @@ pub(crate) unsafe fn dial(
     scratch: *mut u8,
     authority: &[u8],
     default_port: u16,
-    tag: net_proto::RequesterTag,
+    dial: net_proto::Dial,
     flags: u8,
 ) -> Option<bool> {
     let (target, port) = net_proto::Target::parse(authority)?;
@@ -74,7 +74,7 @@ pub(crate) unsafe fn dial(
             flags,
             port: port.unwrap_or(default_port),
             target,
-            requester_tag: tag,
+            dial,
         },
     );
     if n == 0 {
@@ -95,11 +95,10 @@ pub(crate) unsafe fn dial(
 /// Whether a dial refused with `e` is worth another try: the refusal says
 /// the table, the buffers or the stage below were busy, not that the peer
 /// said no. Nothing of the request has gone, so a redial is safe. A session
-/// stage dials one connection at a time and answers a second `RETRY` for
-/// the moment its first is in flight, so an MQTT reconnect and an HTTP dial
-/// meeting in one step is the case this exists for. `REFUSED`,
-/// `UNREACHABLE`, `NOT_FOUND`, `DENIED`, `INVALID` and `TIMED_OUT` are the
-/// peer's or the request's answer, and stay final.
+/// stage answers `RETRY` while every seat it has is taken, by the sessions of
+/// other modules or by dials given up. `REFUSED`, `UNREACHABLE`, `NOT_FOUND`,
+/// `DENIED`, `INVALID` and `TIMED_OUT` are the peer's or the request's answer,
+/// and stay final.
 pub(crate) fn dial_transient(e: i8) -> bool {
     use super::answer;
     matches!(

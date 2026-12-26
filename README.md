@@ -51,7 +51,7 @@ and add no second ABI.
 | `websocket` | RFC 6455 HTTP/1.1 client: upgrade, verified accept, masked frames | bcm2712 |
 | `ws_stream` | `WsFrame` ⇄ `OctetStream` adapter for the server fan-out path | rp2350, bcm2712, linux, wasm |
 | `ws_net` | `net_proto` provider over the server fan-out path: connections, not just bytes | rp2350, bcm2712, linux, wasm |
-| `rtp` | RFC 3550 media endpoint, transmit and receive on one symmetric port; PCMU/G.711, H.264 and VP8 payloads, SRTP profiles, and a TURN relay path | rp2350, bcm2712 |
+| `rtp` | RFC 3550 media endpoint, transmit and receive on one symmetric port; PCMU, PCMA, Opus, H.264 and VP8 payloads, and a TURN relay path. Plain RTP, not SRTP | rp2350, bcm2712 |
 | `sip` | RFC 3261 subset UAC/UAS for two-party PCMU voice — signalling only | rp2350, bcm2712 |
 | `jitter` | RTP reorder and loss-concealing playout adapter | rp2350, bcm2712 |
 | `smtp` | RFC 5321 mail submission client: lockstep ESMTP, optional SASL PLAIN on a confidential channel, sent from a relay the graph names or a mail account its `secret` provider keeps | bcm2712 |

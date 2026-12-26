@@ -197,6 +197,9 @@ pub unsafe fn write_window_update(dst: *mut u8, stream_id: u32, delta: u32) -> u
     FRAME_HEADER_LEN + 4
 }
 
+/// An RST_STREAM frame, header and all.
+pub const RST_STREAM_LEN: usize = FRAME_HEADER_LEN + 4;
+
 /// Write an RST_STREAM frame (§6.4). Closes one stream with the given
 /// error code; the connection stays up.
 pub unsafe fn write_rst_stream(dst: *mut u8, stream_id: u32, error_code: u32) -> usize {
@@ -205,7 +208,7 @@ pub unsafe fn write_rst_stream(dst: *mut u8, stream_id: u32, error_code: u32) ->
     *dst.add(FRAME_HEADER_LEN + 1) = ((error_code >> 16) & 0xFF) as u8;
     *dst.add(FRAME_HEADER_LEN + 2) = ((error_code >> 8) & 0xFF) as u8;
     *dst.add(FRAME_HEADER_LEN + 3) = (error_code & 0xFF) as u8;
-    FRAME_HEADER_LEN + 4
+    RST_STREAM_LEN
 }
 
 /// Write a GOAWAY frame (§6.8). Tells the peer we're tearing the

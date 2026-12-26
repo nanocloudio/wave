@@ -15,6 +15,10 @@
 //! carries the body's first `ECHO_MAX` bytes and `bytes=` its whole length, so
 //! a body of any size streamed across many records is accounted for.
 //!
+//! A HEAD is answered as the GET of the same path would be, with that body's
+//! length declared and the body left out: the gateway passes on the length an
+//! application declares and has no other way to know it.
+//!
 //! Two behaviours exist for the sake of the tests that need them, both keyed
 //! off the request path rather than configuration, so one graph exercises all
 //! of it:
@@ -41,10 +45,8 @@ use abi::contracts::exchange::{
     flag, parse_request, write_body, write_credit, write_response_head, ExchangeId, MetaWriter,
     Record, META_CONTENT_TYPE, RECORD_MAX,
 };
-use abi::contracts::exchange_http::{self as http, status, Http};
+use abi::contracts::exchange_http::{self as http, method, status, Http};
 
-/// `module_step` return code for "did work, step me again".
-///
 /// Exchanges answered at once. The gateway may open many; one past this waits
 /// in the channel until an answer frees a place.
 const EXCHANGES: usize = 4;
@@ -308,10 +310,15 @@ impl State {
     fn answer(&mut self, sys: &SyscallTable, i: usize) -> bool {
         let e = &self.ex[i];
         let named = parse_status(&e.path[..e.path_len]).unwrap_or(status::OK);
+        let head_only = e.verb == method::HEAD;
         let mut body = [0u8; ECHO_MAX + PATH_MAX + 64];
         let mut o = 0usize;
         o = put(&mut body, o, b"method=");
-        o = put(&mut body, o, method_name(e.verb));
+        o = put(
+            &mut body,
+            o,
+            method_name(if head_only { method::GET } else { e.verb }),
+        );
         o = put(&mut body, o, b" path=");
         o = put(&mut body, o, &e.path[..e.path_len]);
         o = put(&mut body, o, b" body=");
@@ -321,17 +328,26 @@ impl State {
         let dn = decimal(e.total, &mut digits);
         o = put(&mut body, o, &digits[..dn]);
         let mut meta = [0u8; META_BUF];
-        let Some(meta_len) = content_type_meta(&mut meta, b"text/plain") else {
+        let mut fields = MetaWriter::new(&mut meta);
+        fields.put(META_CONTENT_TYPE, b"text/plain");
+        let sent = if head_only {
+            let dn = decimal(o as u64, &mut digits);
+            fields.put(META_CONTENT_LENGTH, &digits[..dn]);
+            0
+        } else {
+            o
+        };
+        let Some(meta_len) = fields.finish() else {
             return false;
         };
         // A status the binding does not carry (1xx, or past 599) is answered
         // 500: the application named something no HTTP client can be sent.
-        let head = http::head(e.id, named, &meta[..meta_len], &body[..o]).or_else(|| {
+        let head = http::head(e.id, named, &meta[..meta_len], &body[..sent]).or_else(|| {
             http::head(
                 e.id,
                 status::INTERNAL_SERVER_ERROR,
                 &meta[..meta_len],
-                &body[..o],
+                &body[..sent],
             )
         });
         let n = head
@@ -357,7 +373,9 @@ impl State {
             // The first record is the head; it carries the content type and
             // the first chunk.
             let mut meta = [0u8; META_BUF];
-            let Some(meta_len) = content_type_meta(&mut meta, b"application/octet-stream") else {
+            let mut fields = MetaWriter::new(&mut meta);
+            fields.put(META_CONTENT_TYPE, b"application/octet-stream");
+            let Some(meta_len) = fields.finish() else {
                 return false;
             };
             match http::head(e.id, status::OK, &meta[..meta_len], &chunk) {
@@ -390,15 +408,11 @@ impl State {
     }
 }
 
-/// Room for the one meta field this fixture answers with.
+/// Room for the meta fields this fixture answers with: a content type, and for
+/// a HEAD the length of the body its GET would carry.
 const META_BUF: usize = 64;
 
-/// A meta run holding only `content-type: ct`; its length.
-fn content_type_meta(out: &mut [u8], ct: &[u8]) -> Option<usize> {
-    let mut w = MetaWriter::new(out);
-    w.put(META_CONTENT_TYPE, ct);
-    w.finish()
-}
+const META_CONTENT_LENGTH: &[u8] = b"content-length";
 
 /// Append `src` at `off`, clamped to the buffer.
 fn put(dst: &mut [u8], off: usize, src: &[u8]) -> usize {

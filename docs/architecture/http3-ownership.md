@@ -24,8 +24,9 @@ transports that expose many logical streams over one association,
 and it names QUIC as its canonical provider. It carries
 `MSG_MUX_STREAM_ACCEPTED` / `_RX` / `_CLOSED` and
 `CMD_MUX_STREAM_SEND` with `[session_id u32][stream_id u32][data]`;
-the client side adds `CMD_MUX_STREAM_OPEN` / `MSG_MUX_STREAM_OPENED`
-and `CMD_MUX_STREAM_CLOSE`. HTTP/3 needs no new envelope: the h3
+`CMD_MUX_STREAM_OPEN` / `MSG_MUX_STREAM_OPENED` for the streams this
+end opens, `CMD_MUX_STREAM_ACK` for the bytes it has read, and a code
+with every stream or session that ends early. HTTP/3 needs no new envelope: the h3
 path is another application on a surface fluxor defines. Two
 consequences:
 
@@ -51,13 +52,16 @@ the seam:
 
 ## What each side does
 
-**Fluxor's `quic`** surfaces every request stream on an
-ALPN-negotiated h3 connection over `mux`. The connection preamble —
-the h3 control and QPACK unidirectional streams, and SETTINGS —
-stays in `quic`: stream-type plumbing is connection-scoped and no
-request can flow before it. Only request streams cross the seam.
+**Fluxor's `quic`** surfaces every session and every stream on it,
+in both directions, over `mux`, along with the ALPN the session was
+opened with. What the bytes on a stream mean is nothing to it.
 
-**Wave's `http`** takes `h3 = 1`, which routes `module_step` to the
+**Wave's `http`** opens the control and QPACK streams of each h3
+session and says its SETTINGS there, and reads the peer's. A session
+without the preamble's critical streams, or with a second one of
+them, is closed with the code RFC 9114 gives.
+
+It takes `h3 = 1`, which routes `module_step` to the
 mux pump instead of the `NetProto` server loop. The same pump
 carries the h3 client: `step_mux_client` opens a mux stream per
 request and rides the identical contract, so the transport stays
@@ -74,22 +78,19 @@ use the same renderer h1 and h2 do, with the route and body cursor
 lifted into parameters so each generation supplies its own — a
 connection slot for h1 and h2, a stream slot for h3.
 
-## Peer settings cross the seam too
+## The peer's settings
 
-The peer's limits arrive on the h3 control stream, which only the
-transport reads, but every one of them constrains how a request or
-response is encoded — so `quic` forwards them as
-`MSG_MUX_PEER_SETTINGS` and Wave enforces them. Two details decide
-whether that is safe. An absent `SETTINGS_MAX_FIELD_SECTION_SIZE`
+The peer's limits arrive on its control stream, one set for each
+session, and constrain how a request or response is encoded, so an
+answer waits for them. Two details decide whether that is safe. An
+absent `SETTINGS_MAX_FIELD_SECTION_SIZE`
 means unlimited while an advertised `0` forbids header sections
 outright, so the unset state is a `u32::MAX` sentinel rather than a
 zero that would silently refuse every response. And the wire type is
 a varint up to 2^62 against a `u32` field, where truncating `2^32`
 yields `0` and wedges the connection, so the decode saturates.
 
-The same message carries the extended-CONNECT sideband: the
-`PEER_SETTINGS_FLAG_ENABLE_CONNECT` bit tells Wave whether the peer
-advertised RFC 9220 support.
+They also say whether the peer takes an extended CONNECT (RFC 9220).
 
 ## WebSocket over HTTP/3 (RFC 9220)
 
@@ -104,10 +105,29 @@ The lifecycle is the substance: a request slot is released when its
 response drains, but a tunnel must outlive the 200 that opened it,
 so the pump rewinds a tunnel's cursor instead of releasing its slot.
 
+## Room to send
+
+Every session writes on one channel to `quic`, and a write that its
+peer has given no room for would wait at the head of it with all the
+other sessions behind. So `quic` says how far each stream and each
+session may send (`MSG_MUX_STREAM_CREDIT`,
+`MSG_MUX_SESSION_CREDIT`), and `http` writes nothing past that. A
+stream with no room waits on its own, and is reset at `stall_ms`.
+
+## The end of a session
+
+`CMD_MUX_SESSION_CLOSE` with `STATUS_OK` closes in order: `quic` first
+delivers what was written before it, for at most ten seconds. So the
+server closes a session right behind its GOAWAY. That GOAWAY is the one
+write that waits for no room, since the close behind it lets it go. A
+session closed for an error, with any other status, ends at once.
+
 ## Limitations
 
-File and proxy routes are not shared with h3, and answer 501. They
-are single-in-flight by construction — the file path pulls from one
+File and proxy routes are not shared with h3. With an application
+wired to `request_out` their requests are given to it; without one,
+and for a page that comes from a `source:`, the answer is 501. These
+handlers are single-in-flight by construction — the file path pulls from one
 module-scoped file channel, and the proxy threads a relay
 connection — so sharing them with h3 would serialise every stream on
 a connection behind one file, which is worse than not offering them.

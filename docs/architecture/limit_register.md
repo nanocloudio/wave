@@ -57,11 +57,12 @@ costing the peer an error it did not earn.
 
 | Ceiling | Value | What one past it meets |
 |---|---|---|
-| `H3_WS_PAYLOAD_MAX` | 512 | oversized frame refused |
-| `TUNNEL_FRAME_MAX` | `H3_SEND_BUF - 24` | frame split to fit |
+| `H3_WS_FRAME_MAX` | `RECV_BUF_SIZE` | tunnel closed with 1009 |
+| `TUNNEL_FRAME_MAX` | `H3_SEND_BUF` less 24 bytes of headers | frame split to fit |
 
-`H3_WS_PAYLOAD_MAX` bounds one WebSocket payload carried over an HTTP/3
-extended-CONNECT stream. `TUNNEL_FRAME_MAX` is not an independent choice: it
+`H3_WS_FRAME_MAX` bounds one WebSocket frame, header and all, that a client sends
+over an HTTP/3 extended-CONNECT stream: as long as HTTP/1.1 takes.
+`TUNNEL_FRAME_MAX` is not an independent choice: it
 is the send buffer less the largest frame header the tunnel can prepend, and
 it is registered as that expression so the derivation stays visible and a
 change to the buffer cannot silently outgrow the header allowance.
@@ -207,10 +208,10 @@ each frame within `net_out`'s record.
 
 ## Not ceilings
 
-Eight constants in the named files match the naming convention without being
+Some constants in the named files match the naming convention without being
 policy. They are exempted in the second block below, each with its reason:
-`WS_BUF_SIZE` is per-stream reassembly scratch, `H3_VARINT_MAX` is the width
-RFC 9000 gives a QUIC varint — a wire fact, not a decision this project made
+`H3_VARINT_MAX` is the width RFC 9000 gives a QUIC varint, `CONTROL_MAX` the longest payload RFC 6455
+gives a control frame, and `NO_CAPACITY` a QPACK instruction — wire facts, not decisions this project made
 — and the route-key core's `ROUTE_KEY_CANON_BYTES` and `PORT_SUFFIX_MAX` are
 derived widths, not ceilings.
 
@@ -235,8 +236,8 @@ MAX_H3_SESSIONS | modules/foundation/http/server/h3.rs | 2
 MAX_H3_STREAMS | modules/foundation/http/server/h3.rs | 16
 MAX_H3_STREAMS | modules/foundation/http/server/h3.rs | 4
 MAX_PEER_UNI | modules/foundation/http/server/h3.rs | 4
-H3_WS_PAYLOAD_MAX | modules/foundation/http/server/h3.rs | 512
-TUNNEL_FRAME_MAX | modules/foundation/http/server/h3.rs | H3_SEND_BUF - 24
+H3_WS_FRAME_MAX | modules/foundation/http/server/h3.rs | super::RECV_BUF_SIZE
+TUNNEL_FRAME_MAX | modules/foundation/http/server/h3.rs | H3_SEND_BUF - TUNNEL_FRAME_HDR
 MAX_FWD_HEADERS | modules/foundation/http/server/app.rs | 4096
 MAX_TARGET | modules/foundation/http/server/app.rs | 2048
 MAX_EXCHANGES | modules/foundation/http/server/app.rs | MAX_CONCURRENT_CONNS + H2_EXCHANGES + H3_EXCHANGES
@@ -287,8 +288,9 @@ SEND_MAX | modules/foundation/s3/mod.rs | net_proto::data_capacity(NET_OUT_MAX_R
 ```limit-register-exempt
 ROUTE_KEY_CANON_BYTES | modules/common/http_route_key.rs | the digest input at its widest, derived from MAX_ROUTE_HOST and MAX_ROUTE_PATH rather than chosen
 PORT_SUFFIX_MAX | modules/common/http_route_key.rs | the width of a `:65535` suffix, a wire fact rather than a choice
-WS_BUF_SIZE | modules/foundation/http/server/h2.rs | per-stream WebSocket reassembly scratch, sized to the frame codec rather than chosen as a limit
 H3_VARINT_MAX | modules/foundation/http/server/h3.rs | the width RFC 9000 gives a QUIC varint, not a choice this project makes
+CONTROL_MAX | modules/foundation/http/server/h2.rs | the longest payload RFC 6455 gives a control frame, not a choice this project makes
+NO_CAPACITY | modules/foundation/http/server/h3.rs | the QPACK instruction that sets the table's capacity to 0, a wire fact
 ROUTE_META_MAX | modules/foundation/http/server/app.rs | the `:route` meta field at its widest, derived from the exchange meta layout rather than chosen
 META_MAX | modules/foundation/s3/mod.rs | the content type's meta field plus RESP_HEAD_MAX of header fields, derived from the exchange meta layout and registered ceilings
 HEADER_LINES_MAX | modules/foundation/s3_serve/mod.rs | a record's meta rendered as header lines, derived from RECORD_MAX and the meta field's fixed bytes

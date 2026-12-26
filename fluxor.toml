@@ -79,60 +79,77 @@ limit_register_coverage = "fail"
 scripts = ["tools/ci/dev_certs.sh"]
 
 [ci.test]
-# Twelve project gates, run in order in the gate's project-e2e phase, after the
-# strict module build and the examples check:
+# The project gates, run in the gate's project-e2e phase after the strict module
+# build and the examples check, one after the other in the order of their paths.
+# `tools/e2e/*.sh` is a glob on purpose: every end-to-end script is a gate,
+# because one that no gate runs can fail for months unseen.
 #
-#   1. shadow_guard.sh — tests/ is shadow-tracked in .git-shadow/, so a
-#      primary-only checkout has zero files there and the test phases would
-#      pass vacuously. It also fails when the primary repo TRACKS a path under
-#      a shadow tier: ignoring a tree does not untrack what is already in it,
-#      so a force-add reaches the shared remote with every ignore rule still
-#      reading as correct.
-#   2. host_crates.sh — the module build fmt-checks and clippies the PIC
-#      sources directly, which leaves the two host crates linted by nothing and
-#      `tools/load/wave-bench` built by nothing. This gate is that.
-#   3. fmod_size_budget.sh — the variant split's whole point is fitting smaller
-#      devices, which is a claim about BYTES; enforced here, after the module
-#      build, so a variant cannot quietly stop being smaller than its superset.
-#   4. identity_accessor_guard.sh — module pumps must decode contract
-#      identities through the owning accessors, never literal offsets. Every
-#      remaining byte-decode site carries an individual justification in
-#      tools/ci/identity_accessor_allowlist.txt, and a stale or unjustified
-#      entry fails the gate.
-#   5. envelope_table.sh — the connection envelope, generated from the
-#      constants that compile it (SDK profile + Wave sources) and diffed
-#      against docs/reference/envelope.md, so the ceiling a reader consults is
-#      the ceiling the module compiled.
-#   6. fmod_pic_relocs.sh — no module may store an address of its own image in
-#      its data. A `.fmod` is mapped at an arbitrary base with no relocations
-#      applied, so such an address is wrong at every read, and the shape that
-#      produces one is ordinary Rust a reviewer cannot see.
-#   7. http_exchange.sh — the exchange client against a real origin. It is here
-#      rather than under a manual E2E because the fault it guards lands between
-#      the connection opening and the first byte going out, where every
-#      HTTP-level check sees silence rather than an error.
-#   8. http_app_reply.sh — the application fan-out's reply half. A forwarded
-#      request whose answer is never composed leaves the connection open and
-#      silent, which reaches a client as a timeout and names no component.
-#   9. s3_serve.sh — the `wave-s3` service package published, pinned, synced
-#      and run through `fluxor run`, then driven with real S3 traffic and by
-#      Wave's own `s3` connector. The guarantees it checks — acknowledged only
-#      at the provider's fence, refusals rather than clamps, one slow body
-#      never stalling another — only hold or fail with every module, the
-#      runtime's store and a real client in the loop.
-#  10. exchange_suites.sh — the harness suites gated on `http`'s `exchange`
-#      feature, with it on. The built-in harness phase runs default features,
-#      where each of them compiles to nothing and reports green.
-#  11. browser_host.sh — a scenario run through `fluxor run`, its browser host
-#      composed from `@file_server` bound to Wave's own `wave_files`. The only
-#      place the binding, the stack and `http`'s `fs_root` meet a real runtime
-#      and a real client; each is otherwise tested alone.
-#  12. http_heap_sizing.sh — the composer sizes an `http` instance's heap from
-#      the inline bodies its params pack (the manifest's `heap_from_params`
-#      rule), with no `heap:` key in the graph: the packed heap cap grows by
-#      exactly the bodies' excess, and the largest graph boots and serves its
-#      whole body. Only the packed config and a real runtime show the rule and
-#      the module agree.
+#   * shadow_guard.sh — tests/ is shadow-tracked in .git-shadow/, so a
+#     primary-only checkout has zero files there and the test phases would
+#     pass vacuously. It also fails when the primary repo TRACKS a path under
+#     a shadow tier: ignoring a tree does not untrack what is already in it,
+#     so a force-add reaches the shared remote with every ignore rule still
+#     reading as correct.
+#   * host_crates.sh — the module build fmt-checks and clippies the PIC
+#     sources directly, which leaves the two host crates linted by nothing and
+#     `tools/load/wave-bench` built by nothing. This gate is that.
+#   * fmod_size_budget.sh — the variant split's whole point is fitting smaller
+#     devices, which is a claim about BYTES; enforced here, after the module
+#     build, so a variant cannot quietly stop being smaller than its superset.
+#   * identity_accessor_guard.sh — module pumps must decode contract
+#     identities through the owning accessors, never literal offsets. Every
+#     remaining byte-decode site carries an individual justification in
+#     tools/ci/identity_accessor_allowlist.txt, and a stale or unjustified
+#     entry fails the gate.
+#   * envelope_table.sh — the connection envelope, generated from the
+#     constants that compile it (SDK profile + Wave sources) and diffed
+#     against docs/reference/envelope.md, so the ceiling a reader consults is
+#     the ceiling the module compiled.
+#   * fmod_pic_relocs.sh — no module may store an address of its own image in
+#     its data. A `.fmod` is mapped at an arbitrary base with no relocations
+#     applied, so such an address is wrong at every read, and the shape that
+#     produces one is ordinary Rust a reviewer cannot see.
+#   * http_exchange.sh — the exchange client against a real origin. It is here
+#     rather than under a manual E2E because the fault it guards lands between
+#     the connection opening and the first byte going out, where every
+#     HTTP-level check sees silence rather than an error.
+#   * http_app_reply.sh — the application fan-out's reply half. A forwarded
+#     request whose answer is never composed leaves the connection open and
+#     silent, which reaches a client as a timeout and names no component.
+#   * s3_serve.sh — the `wave-s3` service package published, pinned, synced
+#     and run through `fluxor run`, then driven with real S3 traffic and by
+#     Wave's own `s3` connector. The guarantees it checks — acknowledged only
+#     at the provider's fence, refusals rather than clamps, one slow body
+#     never stalling another — only hold or fail with every module, the
+#     runtime's store and a real client in the loop.
+#   * exchange_suites.sh — the harness suites gated on `http`'s `exchange`
+#     feature, with it on. The built-in harness phase runs default features,
+#     where each of them compiles to nothing and reports green.
+#   * browser_host.sh — a scenario run through `fluxor run`, its browser host
+#     composed from `@file_server` bound to Wave's own `wave_files`. The only
+#     place the binding, the stack and `http`'s `fs_root` meet a real runtime
+#     and a real client; each is otherwise tested alone.
+#   * http_heap_sizing.sh — the composer sizes an `http` instance's heap from
+#     the inline bodies its params pack (the manifest's `heap_from_params`
+#     rule), with no `heap:` key in the graph: the packed heap cap grows by
+#     exactly the bodies' excess, and the largest graph boots and serves its
+#     whole body. Only the packed config and a real runtime show the rule and
+#     the module agree.
+#   * h3_client.sh — the HTTP/3 client's example graph against an independent
+#     server (aioquic), which reports the request it decoded. `quic` and
+#     `http` each refuse to start an HTTP/3 client whose peer is not settled,
+#     and the examples check only builds the graph. Where aioquic is not
+#     installed the script says so and passes; `WAVE_REQUIRE_INTEROP=1` makes
+#     that a failure.
+#   * h3_server.sh — the HTTP/3 server against the same independent
+#     implementation: routes, a template, connections one after another, two
+#     requests at once on one, and a WebSocket on a stream. Without aioquic it
+#     does as h3_client.sh does.
+#   * linux_graph.sh — `http` in ordinary Linux graphs, asserted with curl:
+#     plaintext (HTTP/1.1, HTTP/2, a WebSocket), the application fan-out
+#     (methods, bodies, statuses, a streamed answer, HEAD), and TLS in front.
+#   * sip.sh — a call to the voice-echo graph: answered, the media port named,
+#     audio back out of it, and ended.
 scripts = [
   "tools/ci/shadow_guard.sh",
   "tools/ci/host_crates.sh",
@@ -140,12 +157,8 @@ scripts = [
   "tools/ci/identity_accessor_guard.sh",
   "tools/ci/envelope_table.sh",
   "tools/ci/fmod_pic_relocs.sh",
-  "tools/e2e/http_exchange.sh",
-  "tools/e2e/http_app_reply.sh",
-  "tools/e2e/s3_serve.sh",
   "tools/ci/exchange_suites.sh",
-  "tools/e2e/browser_host.sh",
-  "tools/e2e/http_heap_sizing.sh",
+  "tools/e2e/*.sh",
 ]
 
 # A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is

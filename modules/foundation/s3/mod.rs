@@ -63,9 +63,13 @@ use abi::contracts::exchange_http::{
 // rather than a wrong answer.
 use abi::contracts::net::net_proto::{
     self, CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
-    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED,
-    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    CMD_SEND as NET_CMD_SEND, MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA,
+    MSG_ERROR as NET_MSG_ERROR,
 };
+
+#[path = "../../common/dials.rs"]
+pub mod dials;
+use dials::{Dials, Unclaimed, DIALS_MOST};
 
 /// The port a dial takes when `authority` names none.
 const DEFAULT_PORT: u16 = 80;
@@ -116,10 +120,19 @@ const CONNECTING: u8 = 1;
 const OPEN: u8 = 2;
 /// The probe's terminal state.
 const DONE: u8 = 3;
+/// A dial is wanted and has not gone out: `net_out` has no room for it, or too
+/// many earlier ones have no answer yet.
+const WANTED: u8 = 4;
+
+// How the endpoint ended the connection.
+/// It finished sending: all it sent has arrived.
+const EOF_WHOLE: u8 = 1;
+/// The connection failed, so what arrived may not be all there was.
+const EOF_CUT: u8 = 2;
 
 // Exchange phase.
 const EX_IDLE: u8 = 0;
-/// Admitted; the dial is staged or in flight.
+/// Admitted; the dial is wanted or out.
 const EX_DIAL: u8 = 1;
 /// Connected; the request is going out and the response coming back.
 const EX_OPEN: u8 = 2;
@@ -168,17 +181,19 @@ struct S3State {
     conn_present: u8,
     tag: net_proto::RequesterTag,
     draining: u8,
-    /// The transport command staged for `net_out`, `0` when none is owed. A
-    /// command takes effect only once `net_out` has taken the whole frame, so
-    /// a refused CONNECT or CLOSE is re-offered next step.
-    cmd: u8,
-    cmd_payload: [u8; net_proto::CONNECT_TO_MAX],
-    cmd_len: u16,
+    /// The dials with no answer yet, those of exchanges that are over
+    /// included.
+    dials: Dials,
+    /// The dial this connector waits for while it is [`CONNECTING`].
+    dial: net_proto::DialId,
+    /// Connections still to be closed that are nobody's: what a dial given up
+    /// opened after all, and one whose CLOSE `net_out` refused.
+    unclaimed: Unclaimed<{ DIALS_MOST + 1 }>,
     /// Last moment the exchange (or the probe) made progress: the base of
     /// every deadline.
     progress_ms: u64,
-    /// The endpoint closed the connection (`MSG_CLOSED`). Its id stays
-    /// reserved until this connector's CLOSE answers it.
+    /// The endpoint ended the connection ([`EOF_WHOLE`], [`EOF_CUT`]), or 0.
+    /// Its id stays reserved until this connector's CLOSE answers it.
     eof: u8,
     /// Scratch for every frame written to `net_out`.
     nbuf: [u8; NET_BUF],
@@ -305,13 +320,19 @@ struct S3State {
 /// Longest wait armed at once; a later deadline is re-armed on waking.
 const WAIT_MAX_MS: u64 = 60_000;
 
-/// Note a progress deadline running `budget` ms from `progress_ms`: it fires
-/// once the idle time is past it, and the step's wake is armed for then.
-fn wake_after(s: &mut S3State, budget: u64) {
-    let at = s.progress_ms.saturating_add(budget).saturating_add(1);
+/// Note a clock deadline the step tested and found not yet due: the step's wake
+/// is armed for the earliest one noted.
+fn wake_by(s: &mut S3State, at: u64) {
     if at < s.wake_ms {
         s.wake_ms = at;
     }
+}
+
+/// [`wake_by`] for a progress deadline running `budget` ms from `progress_ms`:
+/// it fires once the idle time is past it.
+fn wake_after(s: &mut S3State, budget: u64) {
+    let at = s.progress_ms.saturating_add(budget).saturating_add(1);
+    wake_by(s, at);
 }
 
 /// A fold of what a step moves: the transport, the bytes either way, the
@@ -321,7 +342,7 @@ fn progress_mark(s: &S3State) -> u64 {
     let f = |h: u64, v: u64| h.wrapping_mul(0x100_0000_01B3) ^ v;
     let mut h = u64::from(s.phase)
         | u64::from(s.conn_present) << 8
-        | u64::from(s.cmd) << 16
+        | (s.unclaimed.len() as u64) << 16
         | u64::from(s.eof) << 24
         | u64::from(s.ex) << 32
         | u64::from(s.rs) << 40
@@ -342,10 +363,8 @@ fn progress_mark(s: &S3State) -> u64 {
         h,
         u64::from(s.rx_at) | u64::from(s.rx_end) << 16 | u64::from(s.inrec_len) << 32,
     );
-    h = f(
-        h,
-        u64::from(s.pend_len) | u64::from(s.cmd_len) << 16 | u64::from(s.out_len) << 32,
-    );
+    h = f(h, u64::from(s.pend_len) | u64::from(s.out_len) << 32);
+    h = f(h, s.dials.mark());
     h = f(
         h,
         u64::from(s.tx_len) | u64::from(s.tx_sent) << 16 | u64::from(s.data_len) << 32,
@@ -419,7 +438,7 @@ pub unsafe fn test_conservation(state: *mut u8) -> S3Conservation {
         records_malformed: s.records_malformed,
         in_flight: u8::from(s.ex != EX_IDLE),
         record_owed: u8::from(s.out_len != 0),
-        command_owed: u8::from(s.cmd != 0),
+        command_owed: u8::from(s.phase == WANTED || !s.unclaimed.is_empty()),
         pending: u8::from(s.pend_len != 0 || s.inrec_len != 0),
         rx_held: s.rx_end.saturating_sub(s.rx_at),
     }
@@ -550,8 +569,6 @@ pub unsafe extern "C" fn module_new(
     s.region_len = 0;
     s.phase = DISCONNECTED;
     s.conn_present = 0;
-    s.cmd = 0;
-    s.cmd_len = 0;
     s.draining = 0;
     s.ex = EX_IDLE;
     s.out_len = 0;
@@ -651,22 +668,30 @@ fn reset_exchange(s: &mut S3State) {
 
 // ── Transport commands ──────────────────────────────────────────────────
 
-/// Stage a transport command for `net_out` and offer it straight away. The
-/// staged copy is what makes the command survive a refusal.
-fn stage_command(s: &mut S3State, cmd: u8, payload: &[u8], now: u64) {
-    let len = payload.len().min(s.cmd_payload.len());
-    if let (Some(dst), Some(src)) = (s.cmd_payload.get_mut(..len), payload.get(..len)) {
-        dst.copy_from_slice(src);
-    }
-    s.cmd_len = len as u16;
-    s.cmd = cmd;
-    flush_command(s, now);
+/// Want a connection to this connector's authority, and offer the dial straight
+/// away.
+fn want_connection(s: &mut S3State, now: u64) {
+    s.phase = WANTED;
+    s.progress_ms = now;
+    offer_dial(s, now);
 }
 
-/// Stage the `CMD_CONNECT_TO` for this connector's authority, tagged with its
-/// requester tag. The authority was parsed at construction.
-fn stage_connect(s: &mut S3State, now: u64) {
+/// Offer the dial that is wanted, if one is. It is out only once `net_out` has
+/// taken the whole frame; until then it is offered again each step.
+fn offer_dial(s: &mut S3State, now: u64) {
+    if s.phase != WANTED {
+        return;
+    }
+    if dials_spent(s, now) {
+        // An answer brings a step of its own, one that is lost does not.
+        if s.dials.out(now) != 0 {
+            wake_by(s, s.dials.lost_at());
+        }
+        return;
+    }
+    let dial = s.dials.next(s.tag);
     let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
+    // The authority was parsed at construction.
     let n = match net_proto::Target::parse(authority(s)) {
         Some((target, _)) => net_proto::write_connect_to(
             &mut payload,
@@ -675,56 +700,63 @@ fn stage_connect(s: &mut S3State, now: u64) {
                 flags: 0,
                 port: s.port,
                 target,
-                requester_tag: s.tag,
+                dial,
             },
         ),
         None => 0,
     };
-    stage_command(s, NET_CMD_CONNECT_TO, payload.get(..n).unwrap_or(&[]), now);
+    if write_command(s, NET_CMD_CONNECT_TO, payload.get(..n).unwrap_or(&[])) {
+        s.dials.asked(now, dial);
+        s.dial = dial.id;
+        s.phase = CONNECTING;
+        s.progress_ms = now;
+    }
 }
 
-/// Offer the staged transport command. A CONNECT starts the connect budget
-/// only once the frame is on the channel.
-fn flush_command(s: &mut S3State, now: u64) {
-    if s.cmd == 0 {
-        return;
+/// Whether this connector has as many of the transport's connections as it may
+/// take without using them: one for each dial that has no answer yet, and those
+/// still to be closed.
+fn dials_spent(s: &S3State, now: u64) -> bool {
+    s.dials.out(now) + s.unclaimed.len() >= DIALS_MOST
+}
+
+/// Close the connections that are nobody's, as far as `net_out` takes it.
+fn close_unclaimed(s: &mut S3State) {
+    while let Some(conn) = s.unclaimed.first() {
+        if !write_command(s, NET_CMD_CLOSE, &net_proto::close(conn, true)) {
+            return;
+        }
+        s.unclaimed.done(conn);
     }
+}
+
+/// Write one transport command. Whether `net_out` took it.
+fn write_command(s: &mut S3State, cmd: u8, payload: &[u8]) -> bool {
     // SAFETY: set from a non-null pointer in `module_new`.
     let sys = unsafe { &*s.syscalls };
-    let len = (s.cmd_len as usize).min(s.cmd_payload.len());
-    // SAFETY: `cmd_payload` holds `len` bytes and `nbuf` is `NET_BUF` long;
+    // SAFETY: `payload` is valid for its length and `nbuf` is `NET_BUF` long;
     // `net_write_frame` refuses a frame larger than the scratch.
     let wrote = unsafe {
         net_write_frame(
             sys,
             s.net_out,
-            s.cmd,
-            s.cmd_payload.as_ptr(),
-            len,
+            cmd,
+            payload.as_ptr(),
+            payload.len(),
             s.nbuf.as_mut_ptr(),
             NET_BUF,
         )
     };
-    if wrote == 0 {
-        return;
-    }
-    if s.cmd == NET_CMD_CONNECT_TO {
-        s.phase = CONNECTING;
-        s.progress_ms = now;
-    }
-    s.cmd = 0;
-    s.cmd_len = 0;
+    wrote != 0
 }
 
-/// Let go of the transport: close an established connection, or withdraw a
-/// dial `net_out` has not yet taken.
-fn drop_connection(s: &mut S3State, now: u64) {
-    if s.cmd == NET_CMD_CONNECT_TO {
-        s.cmd = 0;
-        s.cmd_len = 0;
-    }
+/// Let go of the transport: close an established connection, or give a dial up.
+fn drop_connection(s: &mut S3State) {
     if s.conn_present != 0 {
-        stage_command(s, NET_CMD_CLOSE, &net_proto::close(s.conn_id, false), now);
+        let conn = s.conn_id;
+        if !write_command(s, NET_CMD_CLOSE, &net_proto::close(conn, false)) {
+            s.unclaimed.add(conn);
+        }
     }
     s.conn_present = 0;
     s.conn_id = 0;
@@ -737,7 +769,7 @@ fn drop_connection(s: &mut S3State, now: u64) {
 
 /// End the exchange in failure. Before any response record has gone out the
 /// caller is answered with `status`; after, with ABORT(`reason`).
-fn fail_exchange(s: &mut S3State, status: u16, reason: u8, now: u64) {
+fn fail_exchange(s: &mut S3State, status: u16, reason: u8) {
     if s.ex == EX_IDLE || s.ex == EX_ENDING {
         return;
     }
@@ -746,34 +778,34 @@ fn fail_exchange(s: &mut S3State, status: u16, reason: u8, now: u64) {
     } else {
         s.status_owed = status;
     }
-    end_work(s, now);
+    end_work(s);
 }
 
 /// End the exchange with ABORT(`reason`) whether or not a response record has
 /// gone out: the caller broke the exchange's contract.
-fn abort_exchange(s: &mut S3State, reason: u8, now: u64) {
+fn abort_exchange(s: &mut S3State, reason: u8) {
     if s.ex == EX_IDLE || s.ex == EX_ENDING {
         return;
     }
     s.abort_owed = reason;
-    end_work(s, now);
+    end_work(s);
 }
 
 /// Stop all work on the exchange; only its terminal record remains owed.
-fn end_work(s: &mut S3State, now: u64) {
+fn end_work(s: &mut S3State) {
     s.ex = EX_ENDING;
     s.head_owed = 0;
     s.credit_owed = 0;
     s.rs = RS_DONE;
     rx_discard(s);
-    drop_connection(s, now);
+    drop_connection(s);
 }
 
 /// The terminal record has been delivered (or the caller aborted): the
 /// exchange is over.
-fn finish_exchange(s: &mut S3State, now: u64) {
+fn finish_exchange(s: &mut S3State) {
     s.terminated = s.terminated.wrapping_add(1);
-    drop_connection(s, now);
+    drop_connection(s);
     reset_exchange(s);
 }
 
@@ -805,7 +837,7 @@ fn flush_out(s: &mut S3State, now: u64) {
     s.progress_ms = now;
     if s.out_terminal != 0 {
         s.out_terminal = 0;
-        finish_exchange(s, now);
+        finish_exchange(s);
     }
 }
 
@@ -855,20 +887,22 @@ fn take_body(s: &mut S3State, at: usize, limit: usize) -> Option<(usize, bool)> 
                 .get_mut(at..at + n)?
                 .copy_from_slice(s.rxf.get(src_at..src_at + n)?);
             s.rx_at += n as u16;
-            Some((n, s.eof != 0 && rx_empty(s)))
+            // Only an endpoint that finished sending has sent it all; one that
+            // is gone has failed the exchange (`produce`).
+            Some((n, s.eof == EOF_WHOLE && rx_empty(s)))
         }
         _ => Some((0, true)),
     }
 }
 
 /// The response body has ended with the record just staged.
-fn response_complete(s: &mut S3State, now: u64) {
+fn response_complete(s: &mut S3State) {
     s.out_terminal = 1;
     s.rs = RS_DONE;
     s.ex = EX_ENDING;
     s.credit_owed = 0;
     rx_discard(s);
-    drop_connection(s, now);
+    drop_connection(s);
 }
 
 /// Stage the next record the exchange owes the caller, if the slot is free.
@@ -888,7 +922,7 @@ fn produce(s: &mut S3State, now: u64) {
         s.out_len = n.unwrap_or(0) as u16;
         s.out_terminal = 1;
         if s.out_len == 0 {
-            finish_exchange(s, now);
+            finish_exchange(s);
         }
         return;
     }
@@ -904,13 +938,13 @@ fn produce(s: &mut S3State, now: u64) {
             &[],
         )
         .and_then(|head| write_response_head::<Http>(&head, &mut s.out)) else {
-            fail_exchange(s, 502, abort::FAILED, now);
+            fail_exchange(s, 502, abort::FAILED);
             return;
         };
         let limit =
             (s.resp_credit.min(RECORD_MAX as u64) as usize).min(RECORD_MAX.saturating_sub(at));
         let Some((made, done)) = take_body(s, at, limit) else {
-            fail_exchange(s, 502, abort::MALFORMED, now);
+            fail_exchange(s, 502, abort::MALFORMED);
             return;
         };
         let Some(flags) = s.out.get_mut(1) else {
@@ -922,7 +956,7 @@ fn produce(s: &mut S3State, now: u64) {
         s.head_owed = 0;
         s.head_sent = 1;
         if done {
-            response_complete(s, now);
+            response_complete(s);
         }
         return;
     }
@@ -937,14 +971,14 @@ fn produce(s: &mut S3State, now: u64) {
     }
     let limit = s.resp_credit.min((RECORD_MAX - HDR) as u64) as usize;
     let Some((made, done)) = take_body(s, HDR, limit) else {
-        fail_exchange(s, 502, abort::MALFORMED, now);
+        fail_exchange(s, 502, abort::MALFORMED);
         return;
     };
     if made == 0 && !done {
         // Nothing to forward. An endpoint that has gone with the body
         // unfinished has failed the exchange.
         if s.eof != 0 && rx_empty(s) {
-            fail_exchange(s, 502, abort::PEER_GONE, now);
+            fail_exchange(s, 502, abort::PEER_GONE);
         }
         return;
     }
@@ -953,7 +987,7 @@ fn produce(s: &mut S3State, now: u64) {
     s.resp_credit -= made as u64;
     s.progress_ms = now;
     if done {
-        response_complete(s, now);
+        response_complete(s);
     }
 }
 
@@ -1059,7 +1093,7 @@ fn take_record(s: &mut S3State, now: u64) -> bool {
             // it, not even a record already staged.
             s.out_len = 0;
             s.out_terminal = 0;
-            finish_exchange(s, now);
+            finish_exchange(s);
         }
         Taken::Body { id, .. } if pend_id == Some(id) => s.pend_overrun = 1,
         Taken::Credit { id, bytes } if pend_id == Some(id) => {
@@ -1101,11 +1135,11 @@ fn take_body_record(s: &mut S3State, n: usize, last: bool, now: u64) {
     if got > s.req_len || (last && got < s.req_len) {
         // The body must be exactly the length the head declared: the
         // signature and the wire length already cover it.
-        abort_exchange(s, abort::MALFORMED, now);
+        abort_exchange(s, abort::MALFORMED);
         return;
     }
     if n as u64 > s.req_credit {
-        abort_exchange(s, abort::CREDIT_OVERRUN, now);
+        abort_exchange(s, abort::CREDIT_OVERRUN);
         return;
     }
     if n == 0 {
@@ -1115,7 +1149,7 @@ fn take_body_record(s: &mut S3State, n: usize, last: bool, now: u64) {
     }
     let at = s.chunk_len as usize;
     let (Some(dst), Some(src)) = (s.chunk.get_mut(at..at + n), s.inrec.get(HDR..HDR + n)) else {
-        abort_exchange(s, abort::CREDIT_OVERRUN, now);
+        abort_exchange(s, abort::CREDIT_OVERRUN);
         return;
     };
     dst.copy_from_slice(src);
@@ -1124,16 +1158,16 @@ fn take_body_record(s: &mut S3State, n: usize, last: bool, now: u64) {
     s.req_credit -= n as u64;
     if s.streaming != 0 {
         if s.chunk_len as usize == S3_CHUNK || s.req_got == s.req_len {
-            seal_chunk(s, now);
+            seal_chunk(s);
         }
     } else if s.req_got == s.req_len && !queue_signed_head(s) {
-        fail_exchange(s, 500, abort::FAILED, now);
+        fail_exchange(s, 500, abort::FAILED);
     }
 }
 
 /// Begin the pending exchange, if the connector is free for it.
 fn start_pending(s: &mut S3State, now: u64) {
-    if s.pend_len == 0 || s.ex != EX_IDLE || s.out_len != 0 || s.cmd != 0 {
+    if s.pend_len == 0 || s.ex != EX_IDLE || s.out_len != 0 {
         return;
     }
     let len = (s.pend_len as usize).min(RECORD_MAX);
@@ -1239,7 +1273,7 @@ fn start_pending(s: &mut S3State, now: u64) {
         refuse(s, 400);
         return;
     }
-    stage_connect(s, now);
+    want_connection(s, now);
 }
 
 // ── The request on the wire ─────────────────────────────────────────────
@@ -1327,7 +1361,7 @@ fn queue_signed_head(s: &mut S3State) -> bool {
 }
 
 /// Queue the filled chunk with its signed framing line.
-fn seal_chunk(s: &mut S3State, now: u64) {
+fn seal_chunk(s: &mut S3State) {
     let len = (s.chunk_len as usize).min(S3_CHUNK);
     let hash = sha256(s.chunk.get(..len).unwrap_or(&[]));
     let region_len = (s.region_len as usize).min(NAME_BUF);
@@ -1351,13 +1385,13 @@ fn seal_chunk(s: &mut S3State, now: u64) {
             s.sfx_sent = 0;
             s.in_queue = 1;
         }
-        None => fail_exchange(s, 500, abort::FAILED, now),
+        None => fail_exchange(s, 500, abort::FAILED),
     }
 }
 
 /// Everything queued has gone to `net_out`: queue what follows, or grant the
 /// caller credit for the next chunk.
-fn queue_drained(s: &mut S3State, now: u64) {
+fn queue_drained(s: &mut S3State) {
     // Whether what left carried chunk data, rather than the head alone.
     let carried_chunk = s.data_len != 0;
     s.tx_len = 0;
@@ -1396,7 +1430,7 @@ fn queue_drained(s: &mut S3State, now: u64) {
                 s.final_queued = 1;
                 s.in_queue = 1;
             }
-            None => fail_exchange(s, 500, abort::FAILED, now),
+            None => fail_exchange(s, 500, abort::FAILED),
         }
         return;
     }
@@ -1436,7 +1470,7 @@ const CRLF: &[u8; 2] = b"\r\n";
 /// Send what is queued, one `CMD_SEND` frame at a time, gathering across the
 /// three segments. A frame `net_out` refuses moves no cursor.
 fn pump_send(s: &mut S3State, now: u64) {
-    if s.conn_present == 0 || s.cmd != 0 || s.eof != 0 {
+    if s.conn_present == 0 || s.eof != 0 {
         return;
     }
     // SAFETY: set from a non-null pointer in `module_new`.
@@ -1448,7 +1482,7 @@ fn pump_send(s: &mut S3State, now: u64) {
                 return;
             }
             s.in_queue = 0;
-            queue_drained(s, now);
+            queue_drained(s);
             continue;
         }
         let mut w = NET_FRAME_HDR + 2;
@@ -1521,11 +1555,11 @@ fn take_head_bytes(s: &mut S3State) -> Result<bool, ()> {
 
 /// A whole response head is in `resp_head`: decide its framing and what the
 /// caller is handed. Interim 1xx heads are skipped.
-fn on_head(s: &mut S3State, now: u64) {
+fn on_head(s: &mut S3State) {
     let len = (s.resp_head_len as usize).min(RESP_HEAD_MAX);
     let head = s.resp_head.get(..len).unwrap_or(&[]);
     let Some(status) = s3_status_code(head) else {
-        fail_exchange(s, 502, abort::FAILED, now);
+        fail_exchange(s, 502, abort::FAILED);
         return;
     };
     if (100..200).contains(&status) && status != 101 {
@@ -1533,12 +1567,12 @@ fn on_head(s: &mut S3State, now: u64) {
         return;
     }
     let Some(body) = s3_response_body(head, status, s.method == method::HEAD) else {
-        fail_exchange(s, 502, abort::FAILED, now);
+        fail_exchange(s, 502, abort::FAILED);
         return;
     };
     let (ct, hdrs) = s.fwd.split_at_mut(CT_MAX);
     let Some((ct_len, hdr_len)) = s3_forward_headers(head, ct, hdrs) else {
-        fail_exchange(s, 502, abort::FAILED, now);
+        fail_exchange(s, 502, abort::FAILED);
         return;
     };
     // The caller is handed the content type as its own field, then the
@@ -1548,7 +1582,7 @@ fn on_head(s: &mut S3State, now: u64) {
         w.put(META_CONTENT_TYPE, s.fwd.get(..ct_len).unwrap_or(&[]));
     }
     let Some(ct_meta) = w.finish() else {
-        fail_exchange(s, 502, abort::FAILED, now);
+        fail_exchange(s, 502, abort::FAILED);
         return;
     };
     let lines = s.fwd.get(CT_MAX..CT_MAX + hdr_len).unwrap_or(&[]);
@@ -1557,7 +1591,7 @@ fn on_head(s: &mut S3State, now: u64) {
         .get_mut(ct_meta..)
         .and_then(|out| meta_from_header_lines(lines, out))
     else {
-        fail_exchange(s, 502, abort::FAILED, now);
+        fail_exchange(s, 502, abort::FAILED);
         return;
     };
     s.meta_len = (ct_meta + rest) as u16;
@@ -1580,16 +1614,16 @@ fn on_head(s: &mut S3State, now: u64) {
 
 /// Work `rx` for the exchange in flight: head bytes into the head buffer,
 /// body bytes out as records.
-fn process_rx(s: &mut S3State, now: u64) {
+fn process_rx(s: &mut S3State) {
     if s.ex != EX_OPEN {
         rx_discard(s);
         return;
     }
     if s.rs == RS_HEAD {
         match take_head_bytes(s) {
-            Ok(true) => on_head(s, now),
+            Ok(true) => on_head(s),
             Ok(false) => {}
-            Err(()) => fail_exchange(s, 502, abort::FAILED, now),
+            Err(()) => fail_exchange(s, 502, abort::FAILED),
         }
     }
 }
@@ -1603,100 +1637,131 @@ fn pump_net(s: &mut S3State, now: u64) {
     let sys = unsafe { &*s.syscalls };
     for _ in 0..32 {
         if s.request_in >= 0 {
-            process_rx(s, now);
+            process_rx(s);
             produce(s, now);
             flush_out(s, now);
             start_pending(s, now);
         } else {
-            probe_rx(s, now);
+            probe_rx(s);
         }
         if !rx_empty(s) {
             return;
         }
         // SAFETY: syscalls on a channel this module owns; `rxf` is `NET_BUF`
         // bytes.
-        let (msg, plen) = unsafe {
+        let (msg, plen, sent) = unsafe {
             let poll = (sys.channel_poll)(s.net_in, POLL_IN);
             if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
                 return;
             }
-            net_read_frame(sys, s.net_in, s.rxf.as_mut_ptr(), NET_BUF)
+            net_read_frame_sized(sys, s.net_in, s.rxf.as_mut_ptr(), NET_BUF)
         };
         if msg == 0 {
             return;
         }
-        let payload_end = (NET_FRAME_HDR + plen).min(NET_BUF);
-        let payload = s.rxf.get(NET_FRAME_HDR..payload_end).unwrap_or(&[]);
-        match msg {
-            NET_MSG_CONNECTED => {
-                let Some(c) = net_proto::connected_parts(payload) else {
-                    continue;
-                };
-                let cid = c.conn_id;
-                if c.requester_tag != s.tag {
-                    continue;
-                }
-                if s.phase != CONNECTING {
-                    // A dial this connector withdrew from completed anyway.
-                    if s.cmd == 0 {
-                        stage_command(s, NET_CMD_CLOSE, &net_proto::close(cid, false), now);
-                    }
-                    continue;
-                }
-                s.conn_id = cid;
-                s.conn_present = 1;
-                s.phase = OPEN;
-                s.progress_ms = now;
-                on_connected(s, now);
-            }
-            NET_MSG_DATA if plen > 2 => {
-                if s.conn_present == 0 || net_proto::conn_id(payload) != s.conn_id {
-                    continue;
-                }
-                s.rx_at = (NET_FRAME_HDR + 2) as u16;
-                s.rx_end = payload_end as u16;
-                s.progress_ms = now;
-            }
-            NET_MSG_CLOSED if plen >= 2 => {
-                if s.conn_present == 0 || net_proto::conn_id(payload) != s.conn_id {
-                    continue;
-                }
-                // The id stays reserved for this connector's CLOSE, which the
-                // exchange's end sends; nothing more is sent on it meanwhile.
-                s.eof = 1;
-                on_closed(s, now);
-            }
-            NET_MSG_ERROR => {
-                // `[conn_id u16][errno i8][requester_tag u16]`. A connect-phase
-                // failure is matched on the tag alone (its conn_id is
-                // meaningless); an established connection's on an untagged
-                // error naming it.
-                let Some((cid, _errno, tag)) = net_proto::error_parts(payload) else {
-                    continue;
-                };
-                let ours = (s.phase == CONNECTING && tag == s.tag)
-                    || (s.conn_present != 0
-                        && tag == net_proto::REQUESTER_TAG_NONE
-                        && cid == s.conn_id);
-                if !ours {
-                    continue;
-                }
-                // The established connection is still the net stack's to
-                // release: the failure path closes it.
-                on_error(s, now);
-            }
-            _ => {}
-        }
+        on_net_record(s, msg, plen, plen == sent, now);
     }
 }
 
-fn on_connected(s: &mut S3State, now: u64) {
+/// What a record on `net_in` is to this connector.
+enum Heard {
+    /// The dial it waits for opened this connection.
+    Connected(u16),
+    /// A connection nobody waits for: this connector gave its dial up.
+    Late(u16),
+    /// That dial opened none, or the connection in hand failed.
+    Failed,
+    /// Bytes on the connection in hand.
+    Data,
+    /// The endpoint ended the connection in hand; how.
+    Ended(u8),
+    /// This connection is gone. It is not the one in hand.
+    Gone(u16),
+    /// Another consumer's, or nothing this connector acts on.
+    Nothing,
+}
+
+/// Read the record of `plen` bytes in `rxf`. The lane may be shared, so what is
+/// on it is told apart by the dial or the connection it names, never by this
+/// connector's phase.
+fn hear(s: &mut S3State, msg: u8, plen: usize, uncut: bool) -> Heard {
+    let end = (NET_FRAME_HDR + plen).min(NET_BUF);
+    let payload = s.rxf.get(NET_FRAME_HDR..end).unwrap_or(&[]);
+    if let Some(answer) = s.dials.answer(s.tag, msg, payload) {
+        let mine = s.phase == CONNECTING && answer.is_for(s.dial);
+        return match answer.result {
+            Ok(c) if mine => Heard::Connected(c.conn_id),
+            Ok(c) => Heard::Late(c.conn_id),
+            Err(_) if mine => Heard::Failed,
+            Err(_) => Heard::Nothing,
+        };
+    }
+    let ours = |conn: u16| s.conn_present != 0 && conn == s.conn_id;
+    match msg {
+        // A frame longer than `rxf` leaves a hole in the stream.
+        NET_MSG_DATA => match net_proto::data_parts(payload) {
+            Some((conn, _)) if ours(conn) && uncut => Heard::Data,
+            Some((conn, _)) if ours(conn) => Heard::Failed,
+            _ => Heard::Nothing,
+        },
+        NET_MSG_CLOSED => match net_proto::closed_parts(payload) {
+            Some((conn, net_proto::CLOSED_PEER_FIN)) if ours(conn) => Heard::Ended(EOF_WHOLE),
+            Some((conn, _)) if ours(conn) => Heard::Ended(EOF_CUT),
+            Some((_, net_proto::CLOSED_PEER_FIN)) | None => Heard::Nothing,
+            Some((conn, _)) => Heard::Gone(conn),
+        },
+        NET_MSG_ERROR => match net_proto::error_parts(payload) {
+            Some((net_proto::ErrorOf::Conn(conn), _)) if ours(conn) => Heard::Failed,
+            _ => Heard::Nothing,
+        },
+        _ => Heard::Nothing,
+    }
+}
+
+fn on_net_record(s: &mut S3State, msg: u8, plen: usize, uncut: bool, now: u64) {
+    match hear(s, msg, plen, uncut) {
+        Heard::Connected(conn) => {
+            s.conn_id = conn;
+            s.conn_present = 1;
+            s.phase = OPEN;
+            s.progress_ms = now;
+            on_connected(s);
+        }
+        Heard::Late(conn) => {
+            s.unclaimed.add(conn);
+            close_unclaimed(s);
+        }
+        Heard::Gone(conn) => s.unclaimed.done(conn),
+        Heard::Data => {
+            s.rx_at = (NET_FRAME_HDR + net_proto::DATA_HEAD) as u16;
+            s.rx_end = (NET_FRAME_HDR + plen) as u16;
+            s.progress_ms = now;
+        }
+        Heard::Ended(how) => {
+            // The id stays reserved for this connector's CLOSE, which the
+            // exchange's end sends; nothing more is sent on it meanwhile. What
+            // becomes of the connection once the endpoint has finished sending
+            // takes nothing from what it sent.
+            if s.eof == 0 {
+                s.eof = how;
+            }
+            on_closed(s);
+        }
+        // An established connection is still the net stack's to release: the
+        // failure path closes it.
+        Heard::Failed if s.eof != EOF_WHOLE => on_error(s),
+        Heard::Failed => {}
+        Heard::Nothing => {}
+    }
+}
+
+fn on_connected(s: &mut S3State) {
     if s.request_in < 0 {
-        probe_request(s, now);
+        probe_request(s);
         return;
     }
     if s.ex != EX_DIAL {
-        drop_connection(s, now);
+        drop_connection(s);
         return;
     }
     s.ex = EX_OPEN;
@@ -1706,7 +1771,7 @@ fn on_connected(s: &mut S3State, now: u64) {
         // first credit follows once the head has left; a body the HEAD
         // carried whole is already in the chunk the head hashes.
         if !queue_signed_head(s) {
-            fail_exchange(s, 500, abort::FAILED, now);
+            fail_exchange(s, 500, abort::FAILED);
         }
     } else {
         // A body of at most one chunk is hashed into the head, so it is
@@ -1715,32 +1780,32 @@ fn on_connected(s: &mut S3State, now: u64) {
     }
 }
 
-fn on_closed(s: &mut S3State, now: u64) {
+fn on_closed(s: &mut S3State) {
     if s.request_in < 0 {
-        probe_finish(s, now);
+        probe_finish(s);
         return;
     }
     match s.ex {
-        EX_DIAL => fail_exchange(s, 502, abort::PEER_GONE, now),
-        EX_OPEN if s.rs == RS_HEAD => fail_exchange(s, 502, abort::PEER_GONE, now),
+        EX_DIAL => fail_exchange(s, 502, abort::PEER_GONE),
+        EX_OPEN if s.rs == RS_HEAD => fail_exchange(s, 502, abort::PEER_GONE),
         // A body framed by close ends here; any other is judged by `produce`
         // once what was read before the close has gone out.
         _ => {}
     }
 }
 
-fn on_error(s: &mut S3State, now: u64) {
+fn on_error(s: &mut S3State) {
     if s.request_in < 0 {
         if s.resp_head_len > 0 {
-            probe_finish(s, now);
+            probe_finish(s);
         } else {
-            probe_fail(s, now);
+            probe_fail(s);
         }
         return;
     }
     // 502: the transport failed, so the endpoint never got to answer for
     // itself.
-    fail_exchange(s, 502, abort::PEER_GONE, now);
+    fail_exchange(s, 502, abort::PEER_GONE);
 }
 
 /// Who the exchange is waiting on: true for the caller (its body, its credit,
@@ -1760,27 +1825,28 @@ fn waiting_on_caller(s: &S3State) -> bool {
 fn check_deadlines(s: &mut S3State, now: u64) {
     let idle = now.wrapping_sub(s.progress_ms);
     if s.request_in < 0 {
-        let budget = if s.phase == CONNECTING {
-            CONNECT_TIMEOUT_MS
-        } else {
+        let budget = if s.phase == OPEN {
             REPLY_TIMEOUT_MS
+        } else {
+            CONNECT_TIMEOUT_MS
         };
-        if matches!(s.phase, CONNECTING | OPEN) {
+        if matches!(s.phase, WANTED | CONNECTING | OPEN) {
             if idle <= budget {
                 wake_after(s, budget);
             } else if s.resp_head_len > 0 {
-                probe_finish(s, now);
+                probe_finish(s);
             } else {
-                probe_fail(s, now);
+                probe_fail(s);
             }
         }
         return;
     }
     match s.ex {
-        EX_DIAL if s.phase == CONNECTING => {
+        EX_DIAL => {
             if idle > CONNECT_TIMEOUT_MS {
-                // 504: the endpoint did not answer the dial in time.
-                fail_exchange(s, 504, abort::STALLED, now);
+                // 504: the endpoint did not answer the dial in time, or no
+                // dial could go out in time.
+                fail_exchange(s, 504, abort::STALLED);
             } else {
                 wake_after(s, CONNECT_TIMEOUT_MS);
             }
@@ -1794,11 +1860,11 @@ fn check_deadlines(s: &mut S3State, now: u64) {
             if idle <= budget {
                 wake_after(s, budget);
             } else if budget == CALLER_TIMEOUT_MS {
-                abort_exchange(s, abort::STALLED, now);
+                abort_exchange(s, abort::STALLED);
             } else {
                 // 504: reachable but silent past the budget, a different fact
                 // from a dead transport.
-                fail_exchange(s, 504, abort::STALLED, now);
+                fail_exchange(s, 504, abort::STALLED);
             }
         }
         _ => {}
@@ -1808,7 +1874,7 @@ fn check_deadlines(s: &mut S3State, now: u64) {
 // ── Probe mode ──────────────────────────────────────────────────────────
 
 /// Queue the signed `GET /` (ListBuckets).
-fn probe_request(s: &mut S3State, now: u64) {
+fn probe_request(s: &mut S3State) {
     s.method = method::GET;
     s.target[0] = b'/';
     s.target_len = 1;
@@ -1817,24 +1883,24 @@ fn probe_request(s: &mut S3State, now: u64) {
     s.streaming = 0;
     s.has_body = 0;
     if !queue_signed_head(s) {
-        probe_fail(s, now);
+        probe_fail(s);
     }
 }
 
-fn probe_rx(s: &mut S3State, now: u64) {
+fn probe_rx(s: &mut S3State) {
     if s.phase != OPEN {
         rx_discard(s);
         return;
     }
     match take_head_bytes(s) {
-        Ok(true) => probe_finish(s, now),
+        Ok(true) => probe_finish(s),
         Ok(false) => {}
-        Err(()) => probe_finish(s, now),
+        Err(()) => probe_finish(s),
     }
 }
 
 /// Report the response's status ("s3: <code>\n") and go idle for good.
-fn probe_finish(s: &mut S3State, now: u64) {
+fn probe_finish(s: &mut S3State) {
     let len = (s.resp_head_len as usize).min(RESP_HEAD_MAX);
     match s3_status_code(s.resp_head.get(..len).unwrap_or(&[])) {
         Some(code) => {
@@ -1847,13 +1913,13 @@ fn probe_finish(s: &mut S3State, now: u64) {
         None => emit_status(s, b"s3: (no status)\n"),
     }
     rx_discard(s);
-    drop_connection(s, now);
+    drop_connection(s);
     s.phase = DONE;
 }
 
-fn probe_fail(s: &mut S3State, now: u64) {
+fn probe_fail(s: &mut S3State) {
     rx_discard(s);
-    drop_connection(s, now);
+    drop_connection(s);
     s.phase = DONE;
 }
 
@@ -1892,18 +1958,18 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     s.wake_ms = u64::MAX;
     let mark = progress_mark(s);
 
-    // A transport command `net_out` refused earlier goes first, before
-    // anything can stage another over it.
-    flush_command(s, now);
+    // What `net_out` refused earlier goes first.
+    close_unclaimed(s);
+    offer_dial(s, now);
 
     if s.request_in >= 0 {
         flush_out(s, now);
         pump_requests(s, now);
         start_pending(s, now);
-    } else if s.phase == DISCONNECTED && s.cmd == 0 && s.draining == 0 && s.access_key_len > 0 {
+    } else if s.phase == DISCONNECTED && s.draining == 0 && s.access_key_len > 0 {
         // The boot probe: one signed GET / on connect. Probe mode only — a
         // wired `request_in` means a caller decides what to request.
-        stage_connect(s, now);
+        want_connection(s, now);
     }
 
     pump_net(s, now);
@@ -1920,16 +1986,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     // Drained only at quiescence: no exchange in flight or waiting, no record
-    // owed to the caller, no transport command owed to the net stack.
+    // owed to the caller, and nothing held for this connector by the net stack:
+    // every CLOSE taken, and every dial answered, for nobody else would close
+    // what it opens.
     if s.draining != 0
         && s.ex == EX_IDLE
         && s.pend_len == 0
         && s.inrec_len == 0
         && s.out_len == 0
-        && s.cmd == 0
+        && s.unclaimed.is_empty()
         && matches!(s.phase, DISCONNECTED | DONE)
     {
-        return StepReturn::Done;
+        if s.dials.out(now) == 0 {
+            return StepReturn::Done;
+        }
+        wake_by(s, s.dials.lost_at());
     }
     // SAFETY: the syscall table set in `module_new`.
     unsafe { arm_wake(s, mark, now) };

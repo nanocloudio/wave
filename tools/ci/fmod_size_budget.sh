@@ -17,6 +17,11 @@
 # strictly smaller than its superset. That check needs no maintenance and cannot
 # be satisfied by bumping a number.
 #
+# And refuses BLANKS: flash that holds nothing but zeros. An empty table entry
+# with one field that is not zero is stored whole, buffers and all, to be copied
+# into place, where an all-zero one is a fill that costs no flash at all. One
+# such field cost the websocket client 11 KB, and two cost http 4 KB on a board.
+#
 # Usage: tools/ci/fmod_size_budget.sh [--print]
 #   --print   report sizes and exit 0 without enforcing (for re-baselining)
 #
@@ -48,25 +53,25 @@ MODE="${1:-}"
 # silently omits an artefact is worse than no budget, because the omission
 # reads as coverage.
 BUDGETS='
-thumbv6m|http.fmod|260900|248475 (2026-12-20, +14766 B since the previous measurement: the 2026-11-13 to 2026-12-19 transport and client growth its sibling rows took, plus about 4 KB for the Fluxor wake contract, where the module folds a progress mark over its connection slots each step and arms its own wake at the earliest deadline it is waiting on; ceiling re-based 5% above measured)
-thumbv6m|http-h2.fmod|194600|185311 (2026-12-19, +8978 B since the previous measurement: transport send credit (per-send cap, credit room, stall resets), transient-dial back-off in the client and proxy, a second rp2040 connection slot and the dyn_tables binding pump this variant keeps; ceiling re-based 5% above measured)
-thumbv6m|http-web.fmod|110400|105061 (2026-11-13, +11281 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv6m|http-app.fmod|126500|120461 (2026-11-13, +12449 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv6m|http-exchange.fmod|287900|274169 (2026-12-03, +13843 B since the 2026-11-03 row, which missed the 2026-11-13 re-base its sibling rows took when the SDK became linked crates (+10 to 14 KB each), plus the Phase C contract changes; measured at the Fluxor epoch d3416e8b0f96; ceiling re-based 5% above measured)
-thumbv6m|http-h1_exchange.fmod|123500|117557 (2026-11-13, +10093 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv8m|http-h1_exchange.fmod|125300|119261 (2026-11-13, +12309 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-aarch64|http-h1_exchange.fmod|217000|201220 (2026-09-08, first row; HTTP/1.1 plus the graph-driven exchange client and nothing else)
-thumbv8m|http.fmod|242400|230853 (2026-11-13, +13853 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv8m|http-h2.fmod|186000|177093 (2026-11-13, +10073 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv8m|http-web.fmod|111800|106469 (2026-11-13, +8127 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv8m|http-app.fmod|125800|119797 (2026-11-13, +11205 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers are out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-thumbv8m|http-exchange.fmod|280900|267513 (2026-11-27, +12747 B since the previous measurement, +1133 B of it with the module source unchanged, measured at the Fluxor D17 epoch 8b77544a8eea: param schema bounds, resource claim bytes and conditions; ceiling re-based 5% above measured)
-thumbv8m|rtp.fmod|33030|31449 (2026-12-19, record-streaming media ingest replaces the 4114 B carry with a header state machine and 512 B pieces (state -3.5 KB), the SRTP MAC key is prepared once at install, and a full-size TURN Send envelope fits; ceiling re-based 5% above measured)
-thumbv8m|rtcp.fmod|20800|19807 (2026-12-20, the Fluxor wake contract: the report interval and a bind back-off armed as wake windows, and input left unread woken for; ceiling re-based 5% above measured)
-aarch64|rtp.fmod|34680|33025 (2026-12-19, the SDK HMAC-SHA1 replaces the Wave copy and wipes its key states, working block and inner digest through volatile writes; rtp wipes the prepared key before replacing it, at init, and the raw auth key once prepared; ceiling re-based 5% above measured)
-aarch64|rtcp.fmod|19770|18823 (2026-12-05, +2720 B since the previous measurement with the module source unchanged, measured against the Fluxor tree after b86b3592 (network review Stage 12: Arm-accelerated SDK crypto and the datagram helpers); ceiling re-based 5% above measured)
-aarch64|sip.fmod|22300|20651 (2026-09-08, first row)
-thumbv8m|sip.fmod|19610|18676 (2026-12-20, the Fluxor wake contract: the T1 timer, a bind back-off and the state beat armed as wake windows, and input left unread woken for; ceiling re-based 5% above measured)
+thumbv6m|http.fmod|278500|265147 (2026-12-25, +16672 B over the source of 08bd62b with the Fluxor of that day, 248475 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+thumbv6m|http-h2.fmod|212400|202227 (2026-12-25, +12936 B over the source of 08bd62b with the Fluxor of that day, 189291 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; ceiling re-based 5% above measured)
+thumbv6m|http-web.fmod|109800|104535 (2026-12-25, +7076 B over the source of 08bd62b with the Fluxor of that day, 97459 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+thumbv6m|http-app.fmod|129700|123499 (2026-12-25, +8872 B over the source of 08bd62b with the Fluxor of that day, 114627 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; ceiling re-based 5% above measured)
+thumbv6m|http-exchange.fmod|318500|303251 (2026-12-25, +16000 B over the source of 08bd62b with the Fluxor of that day, 287251 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+thumbv6m|http-h1_exchange.fmod|126100|120031 (2026-12-25, +6484 B over the source of 08bd62b with the Fluxor of that day, 113547 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+thumbv8m|http-h1_exchange.fmod|123000|117087 (2026-12-25, +6212 B over the source of 08bd62b with the Fluxor of that day, 110875 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+aarch64|http-h1_exchange.fmod|138400|131799 (2026-12-25, +11812 B over the source of 08bd62b with the Fluxor of that day, 119987 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+thumbv8m|http.fmod|270100|257195 (2026-12-25, +16368 B over the source of 08bd62b with the Fluxor of that day, 240827 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+thumbv8m|http-h2.fmod|208600|198643 (2026-12-25, +13648 B over the source of 08bd62b with the Fluxor of that day, 184995 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; ceiling re-based 5% above measured)
+thumbv8m|http-web.fmod|107400|102191 (2026-12-25, +6316 B over the source of 08bd62b with the Fluxor of that day, 95875 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+thumbv8m|http-app.fmod|126300|120203 (2026-12-25, +8376 B over the source of 08bd62b with the Fluxor of that day, 111827 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; ceiling re-based 5% above measured)
+thumbv8m|http-exchange.fmod|307500|292827 (2026-12-25, +15608 B over the source of 08bd62b with the Fluxor of that day, 277219 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+thumbv8m|rtp.fmod|17700|16857 (2026-12-26, -13864 B since the previous measurement, 30721 B: the SRTP code and its key settings are gone: SRTP is for the network path to apply; ceiling re-based 5% above measured)
+thumbv8m|rtcp.fmod|11610|11048 (2026-12-26, -8759 B since the previous measurement, 19807 B: the SRTCP code and its key settings are gone: SRTCP is for the network path to apply; ceiling re-based 5% above measured)
+aarch64|rtp.fmod|20140|19177 (2026-12-26, -13848 B since the previous measurement, 33025 B: the SRTP code and its key settings are gone: SRTP is for the network path to apply; ceiling re-based 5% above measured)
+aarch64|rtcp.fmod|12110|11528 (2026-12-26, -7975 B since the previous measurement, 19503 B: the SRTCP code and its key settings are gone: SRTCP is for the network path to apply; ceiling re-based 5% above measured)
+aarch64|sip.fmod|23250|22140 (2026-12-26, +600 B since the previous measurement, 21540 B: calls taken from the configured peer only, messages from the peer of the call in hand only, and media stopped when an answer is never confirmed; ceiling re-based 5% above measured)
+thumbv8m|sip.fmod|19880|18932 (2026-12-26, +256 B since the previous measurement, 18676 B: calls taken from the configured peer only, messages from the peer of the call in hand only, and media stopped when an answer is never confirmed; ceiling re-based 5% above measured)
 thumbv8m|stun.fmod|12710|12103 (2026-12-20, the Fluxor wake contract: the client retransmission and a bind back-off armed as wake windows, and a datagram left unread woken for; ceiling re-based 5% above measured)
 aarch64|stun.fmod|13200|12567 (2026-12-03, +831 B since the previous measurement: the bind moving onto the rt DatagramEndpoint (tagged bind, retry, refusal by tag) and one dev_dg_send_to over DgPeer; measured at the Fluxor epoch d3416e8b0f96; ceiling re-based 5% above measured)
 aarch64|mail.fmod|24000|21081 (2026-08-23, first row; RFC 5322 + MIME assembly over the smtp connector)
@@ -75,15 +80,15 @@ thumbv6m|ws_stream.fmod|3370|3206 (2026-12-20, the Fluxor wake contract: the met
 aarch64|ws_stream.fmod|4030|3838 (2026-12-20, the Fluxor wake contract: the metrics beat armed as a wake window only while bytes are unreported; ceiling re-based 5% above measured)
 thumbv8m|jitter.fmod|8730|8306 (2026-12-20, the Fluxor wake contract: the hold on a hole armed as a wake window, and packets a step budget left woken for; ceiling re-based 5% above measured)
 aarch64|jitter.fmod|11390|10846 (2026-11-13, +1400 B since the previous measurement, chiefly because the SDK becomes linked crates (Fluxor 9fb61099): contract and runtime helpers such as encoded::write_unit and net_read_frame are now out-of-line calls into fluxor_abi/fluxor_rt instead of include!-inlined, plus the 32 B FLUXOR_ABI_SURFACE digest; ceiling re-based 5% above measured)
-aarch64|http.fmod|359000|341855 (2026-09-10, +34.2K since the 2026-09-05 row: the session anchor and the h2 tunnel seam (+16.2K) on top of the HTTP/3 client, RTP media stack and lifetime deadlines that landed unmeasured; ceiling re-based 5% above measured)
-aarch64|http-h2.fmod|301000|286423 (2026-09-10, +23.6K since the 2026-09-05 row: the session anchor and the h2 tunnel seam on top of work that landed unmeasured; ceiling re-based 5% above measured)
-aarch64|http-web.fmod|207000|191646 (2026-09-05, +9.1K since the 2026-08-16 row: request metrics and the connection lifetime deadlines with the WebSocket ping policy)
-aarch64|http-app.fmod|212000|196158 (2026-09-05, +9.1K since the 2026-08-16 row: request metrics and the connection lifetime deadlines)
-aarch64|http-exchange.fmod|367000|349111 (2026-09-10: the session anchor and the h2 tunnel seam; ceiling re-based 5% above measured)
-aarch64|s3.fmod|47290|45037 (2026-12-20, +2.6K: the Fluxor wake contract, where a module that waits sleeps until progress or its earliest request deadline and arms that wake itself, plus a drain that wakes itself; ceiling re-based 5% above measured)
+aarch64|http.fmod|311200|296299 (2026-12-25, +18504 B over the source of 08bd62b with the Fluxor of that day, 277795 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+aarch64|http-h2.fmod|238000|226635 (2026-12-25, +21672 B over the source of 08bd62b with the Fluxor of that day, 204963 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; ceiling re-based 5% above measured)
+aarch64|http-web.fmod|120900|115063 (2026-12-25, +13652 B over the source of 08bd62b with the Fluxor of that day, 101411 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; one set of head readers for all of them, and the identity table left out; ceiling re-based 5% above measured)
+aarch64|http-app.fmod|138900|132283 (2026-12-25, +14712 B over the source of 08bd62b with the Fluxor of that day, 117571 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; ceiling re-based 5% above measured)
+aarch64|http-exchange.fmod|359200|342003 (2026-12-25, +18936 B over the source of 08bd62b with the Fluxor of that day, 323067 B: the proxy relay framed both ways, a dial of its own for every request, the guards against a client that does not read and against an old shared lane, requests read ahead of a full buffer (not on a board), heads that read one way only, an exchange number in every version; HTTP/2 streams that take turns to send within their windows, and the header table a connection starts with (not on a board); a Huffman decoder on small tables; HTTP/3 streams that keep to the credit they have and hold their place for no longer than they need it, and empty ones that are all zero; ceiling re-based 5% above measured)
+aarch64|s3.fmod|47910|45621 (2026-12-25, +584 B since the previous measurement: a dial of its own for every request with a late answer closed, and a body the connection cut short told from a whole one; ceiling re-based 5% above measured)
 aarch64|s3_serve.fmod|130500|124274 (2026-11-18, +7.7K: storage.object on flat argument records (Fluxor Stage 3): codecs for every op, data spans, the fence trailer, and the exchange answer head with its meta; ceiling re-based 5% above measured)
-aarch64|smtp.fmod|26877|25597 (2026-12-15, +3484 B over the unchanged source on the same toolchain, 22113 B: submissions sent from a mail account, the secret item read before the dial, its outcomes and the clearing of what it held; ceiling re-based 5% above measured)
-aarch64|websocket.fmod|25640|24412 (2026-12-20, the Fluxor wake contract: each link deadline (connect, upgrade reply, close) armed as a wake window, and the work a step budget left (transport frames, open and request records, held messages, whole frames, staged bytes, a waiting dial) woken for; ceiling re-based 5% above measured)
+aarch64|smtp.fmod|30530|29069 (2026-12-25, +2240 B over the source of 08bd62b with the Fluxor of that day, 26829 B: a dial of its own for every attempt with a late answer closed, every connection given back, and addresses checked before they reach a command line; ceiling re-based 5% above measured)
+aarch64|websocket.fmod|26840|25556 (2026-12-25, +1144 B since the previous measurement: a dial of its own for every link with a late answer closed, and a link that ends told with its code and without the others; ceiling re-based 5% above measured)
 '
 
 # subset|superset|target — the subset must be strictly smaller.
@@ -93,28 +98,31 @@ aarch64|websocket.fmod|25640|24412 (2026-12-20, the Fluxor wake contract: each l
 # between them is assertable and claiming one would be a false gate. Both sit
 # under `h2` (h1+h2+ws+app), which sits under `full`.
 RELATIONS='
-http-web.fmod|http.fmod|rp2040
-http-h2.fmod|http.fmod|rp2040
-http-web.fmod|http-h2.fmod|rp2040
-http-app.fmod|http-h2.fmod|rp2040
-http-app.fmod|http.fmod|rp2040
-http.fmod|http-exchange.fmod|rp2040
-http-web.fmod|http.fmod|rp2350
-http-web.fmod|http.fmod|bcm2712
-http-h2.fmod|http.fmod|rp2350
-http-h2.fmod|http.fmod|bcm2712
-http-web.fmod|http-h2.fmod|rp2350
-http-web.fmod|http-h2.fmod|bcm2712
-http-app.fmod|http-h2.fmod|rp2350
-http-app.fmod|http-h2.fmod|bcm2712
-http-app.fmod|http.fmod|rp2350
-http-app.fmod|http.fmod|bcm2712
-http.fmod|http-exchange.fmod|rp2350
-http.fmod|http-exchange.fmod|bcm2712
-http-h1_exchange.fmod|http-exchange.fmod|rp2040
-http-h1_exchange.fmod|http-exchange.fmod|rp2350
-http-h1_exchange.fmod|http-exchange.fmod|bcm2712
+http-web.fmod|http.fmod|thumbv6m
+http-h2.fmod|http.fmod|thumbv6m
+http-web.fmod|http-h2.fmod|thumbv6m
+http-app.fmod|http-h2.fmod|thumbv6m
+http-app.fmod|http.fmod|thumbv6m
+http.fmod|http-exchange.fmod|thumbv6m
+http-web.fmod|http.fmod|thumbv8m
+http-web.fmod|http.fmod|aarch64
+http-h2.fmod|http.fmod|thumbv8m
+http-h2.fmod|http.fmod|aarch64
+http-web.fmod|http-h2.fmod|thumbv8m
+http-web.fmod|http-h2.fmod|aarch64
+http-app.fmod|http-h2.fmod|thumbv8m
+http-app.fmod|http-h2.fmod|aarch64
+http-app.fmod|http.fmod|thumbv8m
+http-app.fmod|http.fmod|aarch64
+http.fmod|http-exchange.fmod|thumbv8m
+http.fmod|http-exchange.fmod|aarch64
+http-h1_exchange.fmod|http-exchange.fmod|thumbv6m
+http-h1_exchange.fmod|http-exchange.fmod|thumbv8m
+http-h1_exchange.fmod|http-exchange.fmod|aarch64
 '
+
+# The longest run of zero bytes an artefact may hold.
+BLANK=2048
 
 fail=0
 missing=0
@@ -139,6 +147,11 @@ while IFS='|' read -r target artefact ceiling _measured; do
     printf '%-9s %-18s %10d %10d   ok (%d%% of budget)\n' \
       "$target" "$artefact" "$size" "$ceiling" "$((size * 100 / ceiling))"
   fi
+  if [ "$MODE" != "--print" ] && LC_ALL=C grep -qUaP "\x00{$BLANK}" "$path"; then
+    printf '%-9s %-18s holds %d zero bytes in a row — an empty value that is not all zero\n' \
+      "$target" "$artefact" "$BLANK"
+    fail=1
+  fi
 done <<< "$BUDGETS"
 
 echo
@@ -146,7 +159,13 @@ while IFS='|' read -r subset superset target; do
   [ -n "${subset:-}" ] || continue
   a="$ROOT/target/fluxor/$target/modules/$subset"
   b="$ROOT/target/fluxor/$target/modules/$superset"
-  [ -f "$a" ] && [ -f "$b" ] || continue
+  # Every artefact named here has a row above, so one that is not there is
+  # missing, never a relation to pass over.
+  if [ ! -f "$a" ] || [ ! -f "$b" ]; then
+    printf '%-9s %s < %s   MISSING — build both first\n' "$target" "$subset" "$superset"
+    missing=1
+    continue
+  fi
   sa=$(stat -c %s "$a")
   sb=$(stat -c %s "$b")
   if [ "$sa" -lt "$sb" ]; then
@@ -172,9 +191,9 @@ if [ "$missing" = 1 ]; then
 fi
 if [ "$fail" = 1 ]; then
   echo
-  echo "FAIL: a module exceeded its flash budget, or a variant stopped being"
-  echo "      smaller than its superset. If the growth is intended, raise the"
-  echo "      ceiling in this file in the same commit."
+  echo "FAIL: a module exceeded its flash budget, holds a block of zeros, or a"
+  echo "      variant stopped being smaller than its superset. If the growth is"
+  echo "      intended, raise the ceiling in this file in the same commit."
   exit 1
 fi
 echo

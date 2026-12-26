@@ -33,14 +33,39 @@ use binary for arbitrary octet streams.
 `Ready` is reachable only through a verified upgrade — see
 `ws_transition` in `modules/common/ws_core.rs`.
 
+## Links a consumer opens
+
+A graph that wires `open_in` leaves it to its consumer which links there are, up
+to four at a time, all to the one `authority`. Nothing is dialled at boot, and
+`message` is not sent. A record on `open_in` names the link (0–3) and the path;
+messages then cross on `ws_in` and `ws_out` as `WsFrame`, whose `conn` is the
+link. `event_out` says what becomes of a link: open, failed, or closed, with the
+code of the peer's CLOSE, the one this end closed for, or 1006 where the
+connection was lost. A link that has ended can be opened again, and the others
+are none of its business. A CLOSE frame on `ws_in` closes its link with 1000.
+
+Each link has a dial of its own, so none waits for another's. The transport
+answers every dial, late if need be, and cannot be told to forget one. So a link
+that gave its dial up after ten seconds may dial again at once, a connection the
+first dial opens after all is closed unused, and there is a limit to how many
+are out: one for each link, and seven more.
+
 ## Ports
 
 | Port | Direction | Content type | Meaning |
 | --- | --- | --- | --- |
 | `net_in` | input | `NetProto` | Transport events from the bound TCP/TLS provider |
 | `request_in` | input | `OctetStream` | Application payload to frame outbound |
+| `ws_in` | input | `WsFrame` | Messages to send, by link |
+| `open_in` | input | `OctetStream` | Links to open: `[link][path…]` |
 | `net_out` | output | `NetProto` | Transport commands |
 | `message_out` | output | `OctetStream` | Received frame payloads |
+| `ws_out` | output | `WsFrame` | Messages received, by link |
+| `event_out` | output | `OctetStream` | What became of a link: `[link][event][code: u16 LE]` |
+
+`ws_in`, `ws_out` and `open_in` carry one record per write, and it is read whole,
+so their edges need a `buffer_group` each: without one, two opens written before
+the first is read arrive as a single path.
 
 ## Parameters
 
