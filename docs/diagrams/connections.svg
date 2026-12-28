@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="520" viewBox="0 0 920 520"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">One HTTP server module serving many connections over two shared channels</title>
+  <desc id="d">Frames for every connection arrive in one order on one inbound channel: here accepted 9, data 7, data 3, data 7. The demultiplexer, the only reader of that channel, puts each frame in the slot that owns its connection. The slot table shows connections 3, 7 and 9, each with its own receive buffer, phase and send buffer, and a free slot. Each step runs every busy slot once, starting one slot further on than the step before. All slots write their sends to one outbound channel. Below the slots are what they share: the read-ahead budget, which lets a full receive buffer or a slow client's relayed bytes grow; the body cache; and the file channel, which one slot holds at a time.</desc>
+  <style>
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <text class="band" x="117" y="56">INBOUND</text>
+  <rect class="green-box" x="40" y="72" width="154" height="40" rx="6"/>
+  <text class="name" x="117" y="96.5">TCP · TLS</text>
+  <path class="wire" d="M117 114 L117 146" marker-end="url(#a)"/>
+  <rect class="frame" x="40" y="148" width="154" height="204" rx="8"/>
+  <rect class="box" x="54" y="304" width="126" height="34" rx="5"/>
+  <text class="cell mono" x="117" y="325.5">data 7</text>
+  <rect class="box" x="54" y="258" width="126" height="34" rx="5"/>
+  <text class="cell mono" x="117" y="279.5">data 3</text>
+  <rect class="box" x="54" y="212" width="126" height="34" rx="5"/>
+  <text class="cell mono" x="117" y="233.5">data 7</text>
+  <rect class="box" x="54" y="166" width="126" height="34" rx="5"/>
+  <text class="cell mono" x="117" y="187.5">accepted 9</text>
+  <text class="tag" x="117" y="372">one order for all</text>
+  <path class="wire" d="M196 321 L242 321" marker-end="url(#a)"/>
+  <rect class="core" x="244" y="264" width="116" height="88" rx="6"/>
+  <text class="corename" x="302" y="295.5">DEMUX</text>
+  <text class="sub" x="302" y="313.5">the only reader</text>
+  <text class="sub" x="302" y="329.5">of the channel</text>
+  <rect class="core" x="408" y="72" width="296" height="280" rx="6"/>
+  <text class="corename" x="556" y="95">SLOT TABLE</text>
+  <rect class="box" x="420" y="108" width="272" height="48" rx="5"/>
+  <text class="key" x="430" y="136">connection 3</text>
+  <rect class="add" x="508" y="117" width="60" height="30" rx="4"/>
+  <text class="sub" x="538" y="136">received</text>
+  <text class="sub" x="598" y="136">sending</text>
+  <rect class="add" x="628" y="117" width="56" height="30" rx="4"/>
+  <text class="sub" x="656" y="136">to send</text>
+  <rect class="box" x="420" y="166" width="272" height="48" rx="5"/>
+  <text class="key" x="430" y="194">connection 7</text>
+  <rect class="add" x="508" y="175" width="60" height="30" rx="4"/>
+  <text class="sub" x="538" y="194">received</text>
+  <text class="sub" x="598" y="194">receiving</text>
+  <rect class="add" x="628" y="175" width="56" height="30" rx="4"/>
+  <text class="sub" x="656" y="194">to send</text>
+  <rect class="box" x="420" y="224" width="272" height="48" rx="5"/>
+  <text class="key" x="430" y="252">connection 9</text>
+  <rect class="add" x="508" y="233" width="60" height="30" rx="4"/>
+  <text class="sub" x="538" y="252">received</text>
+  <text class="sub" x="598" y="252">new</text>
+  <rect class="add" x="628" y="233" width="56" height="30" rx="4"/>
+  <text class="sub" x="656" y="252">to send</text>
+  <rect class="plat" x="420" y="282" width="272" height="48" rx="5"/>
+  <text class="sub" x="556" y="310">free</text>
+  <path class="wire" d="M362 308 L384 308 L384 132 L418 132" marker-end="url(#a)"/>
+  <path class="wire" d="M384 190 L418 190" marker-end="url(#a)"/>
+  <path class="wire" d="M384 248 L418 248" marker-end="url(#a)"/>
+  <path class="wire" d="M706 212 L752 212" marker-end="url(#a)"/>
+  <text class="band" x="817" y="56">OUTBOUND</text>
+  <rect class="frame" x="754" y="148" width="126" height="140" rx="8"/>
+  <rect class="box" x="766" y="160" width="102" height="32" rx="5"/>
+  <text class="cell mono" x="817" y="180.5">send 3</text>
+  <rect class="box" x="766" y="200" width="102" height="32" rx="5"/>
+  <text class="cell mono" x="817" y="220.5">send 7</text>
+  <rect class="box" x="766" y="240" width="102" height="32" rx="5"/>
+  <text class="cell mono" x="817" y="260.5">send 3</text>
+  <path class="wire" d="M817 146 L817 114" marker-end="url(#a)"/>
+  <rect class="green-box" x="754" y="72" width="126" height="40" rx="6"/>
+  <text class="name" x="817" y="96.5">TCP · TLS</text>
+  <path class="wire" d="M556 354 L556 388" marker-end="url(#a)"/>
+  <text class="lab" x="244" y="384">SHARED BY ALL SLOTS</text>
+  <rect class="amber-box" x="244" y="390" width="204" height="52" rx="6"/>
+  <text class="name" x="346" y="411.5">READ-AHEAD BUDGET</text>
+  <text class="sub" x="346" y="429.5">for a full buffer in the way</text>
+  <rect class="amber-box" x="460" y="390" width="204" height="52" rx="6"/>
+  <text class="name" x="562" y="411.5">BODY CACHE</text>
+  <text class="sub" x="562" y="429.5">counted by readers</text>
+  <rect class="amber-box" x="676" y="390" width="204" height="52" rx="6"/>
+  <text class="name" x="778" y="411.5">FILE CHANNEL</text>
+  <text class="sub" x="778" y="429.5">one slot at a time</text>
+  <text class="lab" x="244" y="484">KEY</text>
+  <rect class="core" x="296" y="472" width="22" height="16" rx="4"/>
+  <text class="tagl" x="326" y="484">Wave</text>
+  <rect class="green-box" x="376" y="472" width="22" height="16" rx="4"/>
+  <text class="tagl" x="406" y="484">Fluxor</text>
+  <rect class="amber-box" x="466" y="472" width="22" height="16" rx="4"/>
+  <text class="tagl" x="496" y="484">shared by the slots</text>
+</svg>

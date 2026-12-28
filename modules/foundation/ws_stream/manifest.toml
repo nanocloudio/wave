@@ -49,7 +49,7 @@ content_type = "OctetStream"
 
 # Module-scope observability. Optional 3rd output (out[2]); wired to
 # `observe.telemetry` when the debug stack's observe overlay is on. Emits
-# cumulative byte counters; no-op when unwired. See ../standards/observability.md.
+# cumulative byte counters; no-op when unwired.
 [[ports]]
 name = "telemetry"
 index = 2

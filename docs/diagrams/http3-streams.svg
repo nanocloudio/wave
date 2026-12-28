@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="470" viewBox="0 0 920 470"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">An HTTP/3 connection, divided between QUIC and HTTP</title>
+  <desc id="d">On the left, a browser's QUIC connection. In the middle, Fluxor's QUIC module owns packets, keys, recovery, congestion control and windows. On the right, Wave's HTTP module owns what the streams mean. Between them each stream travels under a session and stream id. Three streams in each direction belong to the connection: control, which carries SETTINGS and GOAWAY, and the QPACK encoder and decoder streams. Each request has a bidirectional stream of its own, carrying HEADERS and DATA frames, and a WebSocket tunnel is a request stream that stays open. HTTP acknowledges the bytes it reads, and QUIC reports the credit for every stream and session.</desc>
+  <style>
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="box" x="40" y="150" width="110" height="180" rx="6"/>
+  <text class="name" x="95" y="227.5">BROWSER</text>
+  <text class="sub" x="95" y="245.5">one QUIC</text>
+  <text class="sub" x="95" y="261.5">connection</text>
+  <path class="wire" d="M160 240 L198 240" marker-end="url(#a)" marker-start="url(#as)"/>
+  <rect class="green-box" x="200" y="60" width="170" height="360" rx="6"/>
+  <text class="name" x="285" y="211.5">QUIC</text>
+  <text class="sub" x="285" y="229.5">packets · keys</text>
+  <text class="sub" x="285" y="245.5">loss recovery</text>
+  <text class="sub" x="285" y="261.5">congestion control</text>
+  <text class="sub" x="285" y="277.5">stream windows</text>
+  <rect class="core" x="650" y="60" width="230" height="360" rx="6"/>
+  <text class="corename" x="765" y="86">HTTP/3</text>
+  <text class="band" x="510" y="48">STREAMS</text>
+  <path class="wire" d="M380 125 L668 125" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="519" y="117">control</text>
+  <text class="tag" x="519" y="140">SETTINGS · GOAWAY</text>
+  <rect class="box" x="670" y="104" width="190" height="94" rx="5"/>
+  <text class="head" x="765" y="138.5">Connection state</text>
+  <text class="sub" x="765" y="156.5">peer settings</text>
+  <text class="sub" x="765" y="172.5">shutdown point</text>
+  <path class="wire" d="M380 177 L668 177" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="519" y="169">QPACK encoder, decoder</text>
+  <text class="tag" x="519" y="192">no dynamic table</text>
+  <path class="wire" d="M380 229 L668 229" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="519" y="221">request 0</text>
+  <text class="tag" x="519" y="244">HEADERS · DATA</text>
+  <rect class="box" x="670" y="208" width="190" height="42" rx="5"/>
+  <text class="head" x="765" y="233.5">Stream state</text>
+  <path class="wire" d="M380 281 L668 281" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="519" y="273">request 4</text>
+  <text class="tag" x="519" y="296">HEADERS · DATA</text>
+  <rect class="box" x="670" y="260" width="190" height="42" rx="5"/>
+  <text class="head" x="765" y="285.5">Stream state</text>
+  <path class="wire" d="M380 333 L668 333" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="519" y="325">WebSocket</text>
+  <text class="tag" x="519" y="348">CONNECT, then DATA</text>
+  <rect class="box" x="670" y="312" width="190" height="42" rx="5"/>
+  <text class="head" x="765" y="337.5">Tunnel</text>
+  <path class="wire" d="M648 384 L372 384" marker-end="url(#a)"/>
+  <text class="tag" x="510" y="376">bytes read, acknowledged</text>
+  <path class="wire" d="M372 408 L648 408" marker-end="url(#a)"/>
+  <text class="tag" x="510" y="400">credit, by stream and session</text>
+</svg>

@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="560" viewBox="0 0 920 560"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">A secured call: signalling, protection and media</title>
+  <desc id="d">Two paths leave the network. SIP signalling has a UDP port of its own. Everything else, SRTP, SRTCP and DTLS, shares one UDP port, which Wave's SRTP module owns. It hands DTLS to Fluxor, which runs the handshake, and passes clear media to RTP and clear reports to RTCP. RTP sends validated packets to the jitter buffer, which reorders them and gives encoded audio and video to the codecs; the codecs feed RTP in return. RTP gives RTCP its statistics. SRTP tells SIP the certificate's identity, SIP tells SRTP the peer's address and fingerprint, and SIP starts and stops RTP and the jitter buffer. Both SRTP and DTLS keep their keys in Fluxor's key vault. An application decides each call through SIP.</desc>
+  <style>
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="green-box" x="40" y="150" width="110" height="230" rx="6"/>
+  <text class="name" x="95" y="260.5">NETWORK</text>
+  <text class="sub" x="95" y="278.5">UDP</text>
+  <rect class="core" x="250" y="60" width="150" height="68" rx="6"/>
+  <text class="corename" x="325" y="89.5">SIP</text>
+  <text class="sub" x="325" y="107.5">signalling · SDP</text>
+  <rect class="purple-box" x="690" y="60" width="190" height="68" rx="6"/>
+  <text class="name" x="785" y="89.5">APPLICATION</text>
+  <text class="sub" x="785" y="107.5">which calls to take</text>
+  <path class="wire" d="M410 94 L688 94" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="545" y="86">events · commands</text>
+  <path class="wire" d="M160 172 L205 172 L205 94 L248 94" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="204" y="190">signalling</text>
+  <rect class="core" x="250" y="190" width="150" height="150" rx="6"/>
+  <text class="corename" x="325" y="244.5">SRTP</text>
+  <text class="sub" x="325" y="262.5">one UDP port</text>
+  <text class="sub" x="325" y="278.5">media and reports</text>
+  <text class="sub" x="325" y="294.5">DTLS passed on</text>
+  <path class="wire" d="M160 265 L248 265" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="204" y="256">encrypted</text>
+  <path class="wire" d="M325 138 L325 188" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="334" y="167">peer · identity</text>
+  <rect class="core" x="500" y="190" width="120" height="60" rx="6"/>
+  <text class="corename" x="560" y="215.5">RTP</text>
+  <text class="sub" x="560" y="233.5">media</text>
+  <rect class="core" x="500" y="290" width="120" height="60" rx="6"/>
+  <text class="corename" x="560" y="315.5">RTCP</text>
+  <text class="sub" x="560" y="333.5">reports</text>
+  <path class="wire" d="M410 220 L498 220" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="454" y="212">clear</text>
+  <path class="wire" d="M410 318 L498 318" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tag" x="454" y="310">clear</text>
+  <path class="wire" d="M560 252 L560 288" marker-end="url(#a)"/>
+  <text class="tagl" x="568" y="274">statistics</text>
+  <rect class="core" x="690" y="170" width="190" height="48" rx="6"/>
+  <text class="corename" x="785" y="189.5">JITTER BUFFER</text>
+  <text class="sub" x="785" y="207.5">received media, in order</text>
+  <path class="wire" d="M622 206 L688 206" marker-end="url(#a)"/>
+  <text class="tag" x="655" y="198">packets</text>
+  <path class="wire" d="M785 220 L785 252" marker-end="url(#a)"/>
+  <rect class="purple-box" x="690" y="254" width="190" height="52" rx="6"/>
+  <text class="name" x="785" y="275.5">CODECS</text>
+  <text class="sub" x="785" y="293.5">encoded audio and video</text>
+  <path class="wire" d="M688 280 L656 280 L656 236 L622 236" marker-end="url(#a)"/>
+  <path class="live" d="M402 116 L470 116 L470 150 L560 150 L560 188" marker-end="url(#al)"/>
+  <path class="live" d="M560 150 L785 150 L785 168" marker-end="url(#al)"/>
+  <text class="tag" x="672" y="142">start · stop</text>
+  <rect class="green-box" x="250" y="410" width="150" height="56" rx="6"/>
+  <text class="name" x="325" y="433.5">DTLS</text>
+  <text class="sub" x="325" y="451.5">handshake</text>
+  <path class="wire" d="M325 350 L325 408" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="334" y="384">handshake records</text>
+  <rect class="green-box" x="500" y="410" width="200" height="56" rx="6"/>
+  <text class="name" x="600" y="433.5">KEY VAULT</text>
+  <text class="sub" x="600" y="451.5">keys never leave it</text>
+  <path class="wire" d="M402 438 L498 438" marker-end="url(#a)"/>
+  <path class="wire" d="M402 330 L470 330 L470 424 L498 424" marker-end="url(#a)"/>
+  <text class="lab" x="290" y="512">KEY</text>
+  <rect class="core" x="342" y="500" width="22" height="16" rx="4"/>
+  <text class="tagl" x="372" y="512">Wave</text>
+  <rect class="green-box" x="422" y="500" width="22" height="16" rx="4"/>
+  <text class="tagl" x="452" y="512">Fluxor</text>
+  <rect class="purple-box" x="512" y="500" width="22" height="16" rx="4"/>
+  <text class="tagl" x="542" y="512">application</text>
+</svg>

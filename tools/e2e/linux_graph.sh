@@ -4,8 +4,8 @@
 # Boots Wave's `http` module inside a REAL Fluxor graph on the host — real
 # scheduler, real `linux_net` transport, real TCP socket — and asserts it end to
 # end with curl. The harness interop suites bridge a socket to a mocked runtime;
-# this is the complement, and `../standards/rig.md` §7 names it as the proxy a rig
-# graph should pass before it is worth booting silicon.
+# this is the complement, and what a rig graph should pass before it is
+# worth booting silicon.
 #
 #   tools/e2e/linux_graph.sh              # all three, one after the other
 #   tools/e2e/linux_graph.sh --plain      # plaintext

@@ -1,173 +1,202 @@
-# `sip` — RFC 3261 subset UAC/UAS for two-party PCMU voice
+# `sip`
 
-Voice is split three ways and this module holds the middle: **Spectra** owns the
-G.711 codec, **Wave** owns the wire mechanics, and **Conclave** owns the call
-semantics above both. This module is SIGNALLING ONLY: a
-UDP endpoint wrapper around two cores in `modules/common` — `sip_core` (message
-formatters and response/SDP parsers) and `sip_dialog` (the transaction FSM).
-The media path is the separate `rtp` (endpoint, packetise/depacketise) and
-`jitter` (reorder/depacketize) modules, driven over control records.
+A SIP user agent (RFC 3261 subset) that sets up two-party PCMU voice calls over
+UDP. The module carries signalling only: it places, answers and ends calls, and
+tells the media modules when to run and where to send. It builds for rp2350,
+bcm2712 and linux.
 
-With the `srtp` module wired as well, every call is a secured one: see
-[Secured calls](#secured-calls).
-
-## What it owns, and what it does not
-
-It owns **protocol facts**: when an INVITE is legal, what an ACK answers, and
-when a transaction has timed out. It owns
-no **call policy** — who may call whom, what a busy answer means, how a call is
-recorded — that is Conclave's, above this module. It owns neither transport (the
-datagram endpoints are Fluxor's) nor codec (µ-law is Spectra's `g711`).
-
-It is a **two-party** user agent. Multi-party mixing, transfer, hold, forking,
-registration, and authentication are not implemented and are not claimed.
-
-## Shape
-
-One datagram endpoint, and control records fanned to the media modules:
-
-```text
-  peer UA  <--- sip_net_in/out (SIP signalling) --->  sip_dialog FSM
-                                    rtp_ctrl ---> `rtp` (endpoint) + `jitter` (ctrl)
-```
-
-The dialog decides when media runs; the media modules do the running. On
-establishment this module emits `SET_ENDPOINT` (the negotiated peer) and
-`START`; on BYE, `STOP` — the same records to both consumers, fanned by the
-graph.
+Media is sent and received by [`rtp`](../rtp/README.md) and
+[`jitter`](../jitter/README.md), and encrypted by [`srtp`](../srtp/README.md)
+when calls are [secured](#secured-calls). Call policy, such as who may call and
+what a busy answer means, belongs to the application, for example Conclave, and
+the G.711 codec to Spectra. The diagram in
+[realtime.md](../../../docs/architecture/realtime.md) shows the wiring.
 
 ## Ports
 
-| Port | Idx | Direction | Content type | Meaning |
+| Port | Idx | Direction | Content type | Carries |
 | --- | --- | --- | --- | --- |
-| `sip_net_in` | 0 | input | `OctetStream` | Inbound SIP datagrams |
-| `sip_net_out` | 0 | output | `OctetStream` | Outbound SIP datagrams |
-| `rtp_ctrl` | 1 | output | `OctetStream` | 8-byte control records to `rtp.endpoint` and `jitter.media_ctrl` |
-| `command_in` | 1 | input | `OctetStream` | `SipCommand` records: dial, accept, reject, hang up, cancel |
-| `event_out` | 2 | output | `OctetStream` | `SipEvent` records: one per call transition |
-| `identity_in` | 2 | input | `OctetStream` | `SrtpIdentity` records from `srtp.identity`: the certificate our media shows |
-| `srtp_ctrl` | 3 | output | `OctetStream` | `SrtpPeer` records to `srtp.peer`: whose media the call's is, and its end |
-| `call` | — | ctrl_input | `FmpMessage` | Any byte: place a call from `Ready`, hang up from `Active` |
+| `sip_net_in` | 0 | input | `OctetStream` | Datagram events for the signalling endpoint |
+| `sip_net_out` | 0 | output | `OctetStream` | Bind and send commands |
+| `command_in` | 1 | input | `OctetStream` | `SipCommand` records from the application |
+| `rtp_ctrl` | 1 | output | `OctetStream` | Media control, for `rtp.endpoint` and `jitter.media_ctrl` |
+| `identity_in` | 2 | input | `OctetStream` | `SrtpIdentity` records from `srtp.identity` |
+| `event_out` | 2 | output | `OctetStream` | `SipEvent` records to the application |
+| `srtp_ctrl` | 3 | output | `OctetStream` | `SrtpPeer` records for `srtp.peer` |
+| `call` | n/a | ctrl_input | `FmpMessage` | Any byte places a call to `authority` when idle, and hangs up an established one |
 
-### Commands and events
-
-A `SipCommand` names one call and what to do about it, carrying the peer and
-media endpoints with it rather than taking them from construction-time
-parameters: a connector that can only ever call one address is not a connector.
-
-`SipEvent` reports what happened to that call — offered, provisional,
-established with the negotiated remote media endpoint and payload type, and
-exactly one terminal outcome: rejected with its status, timed out, failed,
-hung up by the peer, closed locally, or declined by this end. Every call
-reaches exactly one terminal event, which is what lets a caller free what it
-was holding without guessing.
-
-**An incoming call is not answered until a decision names it.** While
-`command_in` is wired the module holds the `INVITE`, reports it as offered, and
-answers only on an accept — or refuses with the status a reject chose. Ringing
-a caller and then having nobody able to accept is a worse outcome than a
-refusal, so the decision comes first.
-
-When `command_in` is wired, `auto_answer` does not apply. A graph that wired a
-decision port and also let the module answer on its own would answer twice, and
-the first answer would be the one nobody authorised.
-
-### Which calls are taken
-
-**None, unless the graph says so.** Either `command_in` is wired and an
-application decides each call, or `auto_answer` is 1 and the module answers by
-itself. With neither, an `INVITE` is ignored: it gets no response and starts no
-audio. This end can still place calls.
-
-**Only the configured peer's.** An `INVITE` counts only from `authority`'s
-address, and the answer goes to `authority`. Every other message counts only
-from the address of the call in hand, so a third party can neither answer,
-confirm nor end a call. An `INVITE` that comes while a call is offered or
-running changes nothing about that call.
-
-**An answer has to be confirmed.** Media starts with the `200 OK`. If no `ACK`
-comes, the answer is repeated seven times and then given up after four seconds:
-the call ends as timed out and its media stops.
-
-The peer is known by its source address and by nothing else. That is no
-authentication, and it does not hold where a stranger can send from a forged
-address. Use this module on a network you trust, or behind a proxy that
-authenticates callers and is the `authority` named here.
-
-### Secured calls
-
-Wire `identity_in` and `srtp_ctrl` to an `srtp` module, and calls are for
-DTLS-SRTP (RFC 5763, RFC 5764) or are not made at all. The module does not start
-with only one of the two wired.
-
-- **An offer** must have one audio stream with PCMU among its formats, under
-  `UDP/TLS/RTP/SAVP` or `SAVPF`, with one SHA-256 `a=fingerprint`, an `a=setup`
-  and `a=rtcp-mux`. Any other is refused with 488. The answer keeps the offer's
-  profile, names our certificate, and takes the handshake where it may.
-- **An answer** to our offer must have the same. One that does not is confirmed
-  and the call is ended at once with a `BYE`; its event is `FAILED`.
-- **Until `srtp` has told our certificate** commands wait in their channel and
-  offers get no answer, which has the caller repeat them.
-
-A module without `srtp` refuses the reverse: an offer that is not for plain
-`RTP/AVP` or `AVPF` gets 488 too.
-
-`rtp_port` must be `srtp`'s `local_port`. The fingerprints travel in the
-signalling, which this module sends over plain UDP: who can change that can put
-themselves in the middle of a secured call. `srtp`'s README has the rest of the
-graph.
-
-Messages up to 1472 bytes are read. A browser's own offer is longer than that:
-a gateway that speaks SIP for one has to leave out what no phone needs.
+`rtp_ctrl` emits `SET_ENDPOINT` with the negotiated media address and then
+`START` when media begins, and `STOP` when it ends. The record is defined in
+[`rtp`'s README](../rtp/README.md#starting-and-stopping). `SrtpIdentity` and
+`SrtpPeer` are defined in [`srtp`'s](../srtp/README.md#records).
 
 ## Parameters
 
-| Id | Name | Default | Meaning |
-| --- | --- | --- | --- |
-| 1 | `local_ip` | 0 | Local address, used in Via/Contact and SDP |
-| 2 | `local_sip_port` | 5060 | Local signalling port |
-| 5 | `rtp_port` | 5004 | Local RTP receive port, advertised in SDP |
-| 6 | `auto_answer` | 0 | 1 answers an inbound `INVITE` without asking above; 0 ignores it. Does not apply while `command_in` is wired |
-| 9 | `authority` | (none) | Peer signalling endpoint as `host[:port]`, port 5060, a v4 literal. The only address calls are taken from |
+| Id | Name | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| 1 | `local_ip` | u32 | 0 | This end's IPv4 address as a number (`127.0.0.1` is `0x7f000001`), written into headers and SDP |
+| 2 | `local_sip_port` | u16 | 5060 | Local signalling port |
+| 5 | `rtp_port` | u16 | 5004 | Local media port advertised in the SDP |
+| 6 | `auto_answer` | u8 | 0 | 1 answers incoming calls without asking. Ignored while `command_in` is wired |
+| 9 | `authority` | str | (none) | The peer's signalling address as `host[:port]`, a v4 literal, port 5060 |
 
-Ids 3, 4, 7 and 8 are closed and the next is 10 — the ids are wire positions, so a gap stays a
-gap rather than being reused.
+Ids 3, 4, 7 and 8 are reserved. `local_ip` and `authority` are both required:
+without either the module starts but does nothing. An `authority` that is not a
+v4 literal is refused at construction.
+
+## Commands
+
+A `SipCommand` is 19 bytes. Integers are little-endian and addresses are in
+network order:
+
+```text
+[op: u8][cid: u32][code: u16][peer_ip: 4][peer_port: u16][media_ip: 4][media_port: u16]
+```
+
+| Op | Command | Applies | Effect |
+| --- | --- | --- | --- |
+| `0x90` | Dial | Idle | Calls `peer_ip:peer_port`, or the current peer when `peer_port` is 0 |
+| `0x91` | Accept | A call is offered | Answers it with `200 OK` |
+| `0x92` | Reject | A call is offered | Refuses it with status `code`, or 603 when `code` is 0 |
+| `0x93` | Hang up | Established | Sends `BYE` |
+| `0x94` | Cancel | Dialling | Abandons the call locally; no `CANCEL` is sent |
+
+For dial and accept, a non-zero `media_port` replaces `rtp_port` for this and
+later calls. `media_ip` is not used. The module has one call at a time, and
+applies a command to that call without comparing `cid`. A command that does not
+apply in the current state is answered with a `FAILED` event carrying the
+command's `cid`.
+
+## Events
+
+A `SipEvent` is a 17-byte header, in the same byte order, and `detail_len` bytes
+of detail. This module always sends an empty detail:
+
+```text
+[0x9F: u8][cid: u32][event: u8][code: u16][media_ip: 4][media_port: u16]
+[payload_type: u8][detail_len: u16][detail]
+```
+
+| Event | Name | Ends the call | Meaning |
+| --- | --- | --- | --- |
+| 0 | `OFFERED` | no | A call has arrived and awaits accept or reject |
+| 1 | `PROVISIONAL` | no | A 1xx response, with its status in `code` |
+| 2 | `ESTABLISHED` | no | The call is up, with the remote media endpoint |
+| 3 | `REJECTED` | yes | The peer refused, with its status in `code` |
+| 4 | `TIMEOUT` | yes | A request or an answer went unanswered |
+| 5 | `FAILED` | yes | The peer's answer was unusable, or a command did not apply |
+| 6 | `REMOTE_HANGUP` | yes | The peer sent `BYE` |
+| 7 | `LOCAL_CLOSED` | yes | This end hung up or cancelled |
+| 8 | `DECLINED` | yes | This end rejected an offered call |
+
+`cid` is the dial command's, or one the module assigns to an offered call.
+`payload_type` is 0 (PCMU) once a media endpoint is known, and `0xFF` before.
+
+If the `BYE` that follows `LOCAL_CLOSED` or `FAILED` goes unanswered, a
+`TIMEOUT` event follows as well. One event is held for a full channel, and one
+that occurs meanwhile is lost, so the application must keep `event_out` drained.
+Calls placed or ended through `call`, and calls taken by `auto_answer`, have no
+`cid` of their own, and a hang-up through `call` emits no event: use
+`command_in` where events matter.
+
+Source: `modules/common/sip_wire.rs`.
+
+## Incoming calls
+
+- **With `command_in` wired**, a call is reported as `OFFERED` and the caller
+  gets no response until an accept or a reject.
+- **With `auto_answer` at 1**, and `command_in` unwired, a call is answered at
+  once.
+- **With neither**, an `INVITE` gets no response. This end can still place
+  calls.
+
+An `INVITE` is taken only from `authority`'s address. Every other message is
+taken only from the address of the peer in the current call. Source ports are
+not compared. A new `INVITE` during a call is ignored, as is one whose SDP names
+no audio port.
+
+The source address is the only identification of a peer and is not
+authentication, because it can be forged. Use the module on a trusted network,
+or behind a proxy that authenticates callers and is the `authority`.
+
+Media starts when the `200 OK` is sent. If no `ACK` arrives, the answer is
+repeated and then abandoned as described under [Timing](#timing), and media
+stops.
+
+An offer that is not for plain `RTP/AVP` or `RTP/AVPF` is refused with 488
+unless calls are secured. The formats it lists are not checked.
+
+## Secured calls
+
+With `identity_in` and `srtp_ctrl` wired to `srtp`, every call uses DTLS-SRTP
+(RFC 5763, RFC 5764) and none is made without it. The module refuses to start
+with only one of the two wired.
+
+- **An offer** must have exactly one media stream, which is audio with PCMU
+  among its formats, under `UDP/TLS/RTP/SAVP` or `UDP/TLS/RTP/SAVPF`, with a
+  SHA-256 `a=fingerprint`, an `a=setup` and `a=rtcp-mux`. Any other is refused
+  with 488. The answer keeps the offer's profile and names this end's
+  certificate, and starts the handshake unless the offer is `a=setup:active`.
+- **An answer** to this end's offer must meet the same conditions. One that does
+  not is acknowledged, reported as `FAILED`, and ended with `BYE`.
+- **Until `srtp` reports this end's certificate**, commands wait in their
+  channel and offers get no response.
+
+`rtp_port` must equal `srtp`'s `local_port`. The fingerprints travel in the
+signalling, which is plain UDP: anyone who can alter it can place themselves in
+the middle of a secured call. The settings of the rest of the graph are in
+[`srtp`'s README](../srtp/README.md#settings-of-the-other-modules).
+
+Source: `modules/common/webrtc_sdp.rs`, `modules/common/srtp_wire.rs`.
 
 ## Timing
 
-`timer_class = "wall_clock"`. One clock, `dev_millis`: the T1 retransmit timer
-(500 ms, in the `Inviting` / `WaitAck` / `ByeSent` states). A scheduler-pass
-proxy would stretch the retransmit interval whenever the tick relaxed.
+`timer_class = "wall_clock"`. An unanswered `INVITE`, `200 OK` or `BYE` is
+resent every 500 ms, seven times, and given up 4 s after it was first sent. The
+interval does not grow. A provisional response restarts the count.
 
-## Shared cores
+## Observability
 
-Mounted by `#[path]` from `modules/common`, so the device build and the host
-vectors compile identical bytes:
+One state line a second while telemetry is collected, with every value but `b`
+and `id` in hexadecimal:
 
-- `sip_core.rs` — INVITE/ACK/BYE/200-OK formatters, response and SDP parsers;
-- `sip_dialog.rs` — the bounded UAC/UAS transaction FSM, protocol facts only;
-- `webrtc_sdp.rs` — the SDP reader for secured offers and answers;
-- `srtp_wire.rs` — the records to and from `srtp`, and fingerprints as text;
-- `hex_core.rs` — hex for byte-valued parameters.
+```text
+[sip] s=0003 rx=0005 sip=0005 b=3 ep=0001 id=1
+```
 
-## Not claimed
+| Field | Meaning |
+| --- | --- |
+| `s` | 0 idle, 1 dialling, 2 awaiting `ACK`, 3 established, 4 awaiting the reply to `BYE` |
+| `rx`, `sip` | Datagrams received on the signalling endpoint, and those that start like a SIP message |
+| `b`, `ep` | Bind phase and endpoint id |
+| `id` | 0 while a secured graph has no certificate yet, otherwise 1 |
 
-TLS/SIPS, digest authentication, REGISTER, re-INVITE, transfer, hold, forking,
-multi-party mixing, RTCP, ICE, keys in the SDP (SDES), and any codec other than
-PCMU.
+The module publishes no metrics.
 
-## Status
+## Not implemented
 
-The wrapper's behavioural contract: silence until its endpoints are bound and a
-call is up, media started at the endpoint the peer's SDP named with
-`SET_ENDPOINT` strictly before `START`, T1 retransmits byte-identical to the
-original request, and an unconfigured module staying inert.
+- TLS and SIPS, digest authentication and REGISTER.
+- Re-INVITE, transfer, hold, forking, `CANCEL` on the wire and multi-party
+  mixing.
+- ICE, keys in the SDP (SDES), and codecs other than PCMU.
+- Full RFC 3261 response matching. Responses are built from the module's own
+  dialog state and do not copy the request's `Via` branch, `From` tag or `CSeq`.
+  A `Call-ID` is kept to 16 bytes and a tag to 4 hexadecimal digits. A peer that
+  matches responses strictly rejects them.
+- Compact and differently cased header names: `Call-ID: `, `From:` and `To:` are
+  matched as written.
+- Messages over 1472 bytes, which are cut. A browser's own offer can be longer,
+  so a gateway must shorten it.
+- IPv6.
 
-**No rig scenario.** The media path has never run on real silicon. That needs a
-graph and an independent RTP peer on the host, and it is the remaining gap for
-this module.
+Source: `modules/foundation/sip/mod.rs`, `modules/common/sip_core.rs`,
+`modules/common/sip_dialog.rs`.
 
-One behaviour worth knowing, though it lives in `jitter`: the reorder window
-takes its base from the *first* packet it sees, so a sequence number below that
-one is out of window and dropped by design. Loss is reported downstream as a
-discontinuity, not concealed — concealment is the decoder's.
+## Related documentation
+
+- [realtime.md](../../../docs/architecture/realtime.md): the realtime modules
+  composed, and the port they share.
+- [protocol-surfaces.md](../../../docs/architecture/protocol-surfaces.md): the
+  content types and records on each port.
+- [`srtp`](../srtp/README.md): encryption for secured calls.
+- [`rtp`](../rtp/README.md) and [`jitter`](../jitter/README.md): the media path.

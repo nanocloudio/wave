@@ -61,7 +61,7 @@ use fluxor_rt::StepReturn;
 pub(crate) const MAX_FWD_HEADERS: usize = 4096;
 
 /// Longest request target (path and query) forwarded, in bytes. A request
-/// target past it is refused with 414. A presigned object URL carries its
+/// target past it is refused with 431. A presigned object URL carries its
 /// signature in the query, which is what this is sized for.
 pub(crate) const MAX_TARGET: usize = 2048;
 

@@ -91,7 +91,7 @@ if ! cmp -s deps/fluxor/target/pi5/firmware.bin target/pi5/firmware.bin 2>/dev/n
   cp deps/fluxor/target/pi5/firmware.bin target/pi5/firmware.bin
 fi
 # 2. Build Wave's own modules for the target silicon, then combine.
-# Pre-flight (../standards/rig.md §4). Versioned in the repo so a fresh
+# Pre-flight. Versioned in the repo so a fresh
 # clone gets it; catches 0-byte fmods and dangling rig backends before
 # they surface as unrelated-looking errors.
 bash tools/rig/preflight.sh modules bcm2712

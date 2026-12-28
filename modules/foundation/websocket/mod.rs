@@ -133,11 +133,10 @@ struct WsState {
 /// One WebSocket, with everything that belongs to it and nothing that does
 /// not.
 ///
-/// The state is held per link even at `WS_LINKS == 1`, which is what
-/// ../standards/fluxor-modules.md §6 asks of a component that can serve more
-/// than one logical instance: the alternative it forbids is a second module
-/// instance with ports of its own, so the identity a consumer addresses has
-/// to be carried in the frame. `WsFrame`'s `conn` field is that identity, and
+/// The state is held per link even at `WS_LINKS == 1`, so that a
+/// build with more links serves them from one module instance and one set of
+/// ports. The identity a consumer addresses then has to be carried in the
+/// frame. `WsFrame`'s `conn` field is that identity, and
 /// it is the index of the link here.
 #[repr(C)]
 #[derive(Clone, Copy)]

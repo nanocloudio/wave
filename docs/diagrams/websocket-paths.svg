@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">What can stand behind a WebSocket route</title>
+  <desc id="d">Browsers connect to Wave's HTTP server over HTTP/1.1, HTTP/2 or HTTP/3. The server owns the upgrade, the frames on the wire and ping, pong and close, and exchanges messages with the graph, each naming its connection. One of three things stands on the other side. The byte stream adapter, ws_stream, turns one connection into plain bytes for an application that reads a byte stream. The transport adapter, ws_net, turns every connection into a transport connection, for an application that expects one, such as a broker. A session worker reads the messages itself, and can be replaced while the connection stays open.</desc>
+  <style>
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="box" x="40" y="172" width="124" height="72" rx="6"/>
+  <text class="name" x="102" y="195.5">BROWSERS</text>
+  <text class="sub" x="102" y="213.5">HTTP/1.1 · HTTP/2</text>
+  <text class="sub" x="102" y="229.5">HTTP/3</text>
+  <path class="wire" d="M174 208 L218 208" marker-end="url(#a)" marker-start="url(#as)"/>
+  <rect class="core" x="220" y="148" width="180" height="120" rx="6"/>
+  <text class="corename" x="310" y="187.5">HTTP</text>
+  <text class="sub" x="310" y="205.5">upgrade</text>
+  <text class="sub" x="310" y="221.5">frames · fragments</text>
+  <text class="sub" x="310" y="237.5">ping · pong · close</text>
+  <text class="band" x="675" y="46">CHOOSE ONE</text>
+  <rect class="core" x="470" y="64" width="206" height="72" rx="6"/>
+  <text class="corename" x="573" y="87.5">BYTE STREAM</text>
+  <text class="sub" x="573" y="105.5">ws_stream</text>
+  <text class="sub" x="573" y="121.5">one connection, as bytes</text>
+  <rect class="purple-box" x="740" y="64" width="140" height="72" rx="6"/>
+  <text class="name" x="810" y="95.5">APPLICATION</text>
+  <text class="sub" x="810" y="113.5">reads a stream</text>
+  <path class="wire" d="M686 100 L738 100" marker-end="url(#a)" marker-start="url(#as)"/>
+  <rect class="core" x="470" y="172" width="206" height="72" rx="6"/>
+  <text class="corename" x="573" y="195.5">TRANSPORT</text>
+  <text class="sub" x="573" y="213.5">ws_net</text>
+  <text class="sub" x="573" y="229.5">many connections, kept apart</text>
+  <rect class="purple-box" x="740" y="172" width="140" height="72" rx="6"/>
+  <text class="name" x="810" y="203.5">APPLICATION</text>
+  <text class="sub" x="810" y="221.5">such as a broker</text>
+  <path class="wire" d="M686 208 L738 208" marker-end="url(#a)" marker-start="url(#as)"/>
+  <rect class="purple-box" x="470" y="280" width="410" height="72" rx="6"/>
+  <text class="name" x="675" y="303.5">SESSION WORKER</text>
+  <text class="sub" x="675" y="321.5">many connections, message by message</text>
+  <text class="sub" x="675" y="337.5">replaceable while they stay open</text>
+  <path class="wire" d="M410 208 L468 208" marker-end="url(#a)" marker-start="url(#as)"/>
+  <path class="wire" d="M434 208 L434 100 L468 100" marker-end="url(#a)"/>
+  <path class="wire" d="M434 208 L434 316 L468 316" marker-end="url(#a)"/>
+  <text class="tag" x="310" y="288">messages, by connection</text>
+  <text class="lab" x="330" y="394">KEY</text>
+  <rect class="core" x="382" y="382" width="22" height="16" rx="4"/>
+  <text class="tagl" x="412" y="394">Wave</text>
+  <rect class="purple-box" x="472" y="382" width="22" height="16" rx="4"/>
+  <text class="tagl" x="502" y="394">application</text>
+</svg>

@@ -23,51 +23,29 @@ file_server = "wave_files"
 fluxor = { abi = 1 }
 
 [ci]
-# Silicon targets `fluxor modules build --all` produces artefacts for. Which
-# modules build for which silicon is decided per module by `manifest.toml`'s
-# `hardware_targets`: `websocket`, `smtp` and `s3` are bcm2712-only, `http` and
-# `ws_stream` reach down to rp2040, and the rest of the protocol set is
-# rp2350 + bcm2712. The three bcm2712-only modules are all OUTBOUND connectors,
-# which is why rp2350 can serve WebSocket but not dial one; that is an
-# unexamined default rather than a requirement.
+# Silicon targets `fluxor modules build --all` produces artefacts for. Each
+# module's `manifest.toml` decides which of them it builds for
+# (`hardware_targets`). `linux` is a runtime host that loads the bcm2712
+# artefacts, so it is not a target here.
 #
 # rp2040 is listed because `tools/ci/fmod_size_budget.sh` holds ceilings for its
-# artefacts, and a ceiling on a target CI never builds is a gate that reports
-# MISSING rather than a size. `linux` is a *runtime* host, not a silicon, so it
-# is not listed here.
+# artefacts, and reports MISSING for a target that is not built.
 targets = ["rp2040", "rp2350", "bcm2712", "wasm"]
 
-# An unregistered ceiling in a file `docs/architecture/limit_register.md`
-# names FAILS rather than warns. The register's coverage list is empty, and
-# this is what stops it growing again: the report exists to be worked to zero
-# once, and a zero nothing holds is a zero that does not stay.
-#
-# It binds only the files the register names, so it is not a tax on the whole
-# tree — adding a file to the register is what opts its ceilings in.
+# The register of the ceilings Wave sets. A ceiling in a file the register names
+# that the register does not list fails the check. Files it does not name are not
+# covered, so naming one opts its ceilings in.
+limit_register          = "docs/architecture/limit-register.md"
 limit_register_coverage = "fail"
 
-# No `[ci.cargo]`. Wave has NO root cargo workspace: it was retired on
-# 2026-08-08 along with `crates/wave-cores`, because the shared cores are
-# `include!`d by the modules rather than linked, so the crate around them bought
-# nothing but a second place for a core to live on after every module stopped
-# mounting it. The cores now sit in `modules/common/` and the vector suites reach
-# the same sources through the module rlibs. The only host crates left are
-# `tests/harness` and `tools/load/wave-bench`, each standing alone with its own
-# `[workspace]`.
+# There is no `[ci.cargo]`: Wave has no root cargo workspace. The shared cores are
+# `include!`d by the modules rather than linked, and the vector suites reach them
+# through the modules' host builds. The two host crates, `tests/harness` and
+# `tools/load/wave-bench`, each have a `[workspace]` of their own.
 #
-# `host_tools_crate` would be the wrong tool for either of them:
-#   * `tests/harness` is already phase 4's job — `cargo-test (harness)` is
-#     built in and keys off the directory existing, so naming it here would run
-#     those suites TWICE per CI run.
-#   * `tools/load/wave-bench` holds no tests to run in phase 2; what it needs is to be
-#     BUILT and linted, which tools/ci/host_crates.sh does below.
-# With the key absent and no root manifest, phase 2 is omitted rather than
-# skipped — the work it would have done is covered, not dropped.
-
-# No `[[ci.lints.exemption]]`: the opt-in audit it feeds matches exemptions
-# against workspace-member paths and is omitted entirely without a root
-# manifest. `tools/load/wave-bench` still inlines its relaxed `[lints]` mirror —
-# there is simply no workspace left for it to have opted out of.
+# Neither is named as a `host_tools_crate`. The built-in harness phase already
+# runs `tests/harness`, and `wave-bench` has nothing to test but must be built and
+# linted, which tools/ci/host_crates.sh does.
 
 [ci.setup]
 # Run before every other phase. dev_certs.sh mints the throwaway certificate the
@@ -103,7 +81,7 @@ scripts = ["tools/ci/dev_certs.sh"]
 #     entry fails the gate.
 #   * envelope_table.sh — the connection envelope, generated from the
 #     constants that compile it (SDK profile + Wave sources) and diffed
-#     against docs/reference/envelope.md, so the ceiling a reader consults is
+#     against docs/architecture/envelope.md, so the ceiling a reader consults is
 #     the ceiling the module compiled.
 #   * fmod_pic_relocs.sh — no module may store an address of its own image in
 #     its data. A `.fmod` is mapped at an arbitrary base with no relocations

@@ -1,124 +1,137 @@
-# `mail` — RFC 5322 inbound message parser
+# `mail`
 
-Turns an inbound message into bounded **format facts** and a streamed body. The
-format mechanics live in the host-tested `modules/common/rfc5322.rs`; this
-module is the pump around them. What an address means, which conversation a
-message belongs to, and whether an attachment is retained are Conclave's; the
-format facts are Wave's.
+An inbound message parser (RFC 5322, with MIME multipart). It takes a message in
+spans and emits its header facts as bounded records and its body as a stream. It
+builds for bcm2712.
 
-## Why it is a compiled module and not a codec
-
-A message is as large as it happens to be, and it arrives in whatever spans the
-ingress produces. The parser therefore holds the header block until it is
-complete — the only part it must see whole — parses it once, and forwards
-everything after it as it arrives. That is connection-shaped state across many
-records, not a stateless transform of one buffer.
+What an address means, which conversation a message belongs to and whether an
+attachment is kept belong to the caller. Another module obtains the message,
+for example `http` behind a webhook.
 
 ## Ports
 
-| Port | Idx | Direction | Content type | Meaning |
+| Port | Idx | Direction | Content type | Carries |
 | --- | --- | --- | --- | --- |
-| `message_in` | 0 | input | `OctetStream` | `MailChunk` spans of an inbound message |
-| `facts_out` | 0 | output | `OctetStream` | One `MailFacts` record per message |
+| `message_in` | 0 | input | `OctetStream` | `MailChunk` records: spans of an inbound message |
+| `facts_out` | 0 | output | `OctetStream` | `MailFacts` records: one per message, and one per part |
 | `body_out` | 1 | output | `OctetStream` | `MailBody` or `MailPart` records: the body |
 
-A message begins with a `MAIL_OP_MESSAGE` record carrying a caller-chosen
-correlation id, and continues over `MAIL_OP_MORE` records under that id. Every
-record this module emits echoes the id.
+A message begins with a `MESSAGE` record carrying a correlation id chosen by the
+caller, and continues in `MORE` records under that id. Every record emitted
+carries the same id. One message is parsed at a time, so ids may not interleave.
 
-### What a facts record states
+The module has no parameters. It reads no clock, and advances only as records
+arrive and its outputs drain.
 
-The addresses that parsed (`From`, `Sender`, `Reply-To`, `To`, `Cc`, each
-recipient separately), the display name on `From` where there was one, the
-subject and date as written, and the `Message-ID`, `In-Reply-To` and
-`References` identifiers without their angle brackets and otherwise unaltered.
+## Records
 
-The identifier fields are reported as evidence, nothing more. Which
-conversation a message belongs to is decided above this module, from these
-identifiers and the conversation's own bindings: a parser that picked a thread
-would be deciding conversation membership from a header the sender chose.
+Multi-byte fields are little-endian:
 
-The date is reported verbatim rather than parsed into a timestamp. A date is a
-claim by the sender, and turning it into one number hides how much of one.
+```text
+MailChunk  [op u8][cid u32][flags u8][chunk_len u32][chunk]
+MailBody   [op u8][cid u32][flags u8][chunk_len u32][chunk]
+MailPart   [op u8][cid u32][part u16][flags u8][chunk_len u32][chunk]
+MailFacts  [op u8][cid u32][status u8][field_count u16][fields_len u32][fields]
+field      [kind u8][len u16][bytes]
+```
 
-### What it refuses
+| Op | Record | Port |
+| --- | --- | --- |
+| `0x70` | `MailChunk`, first span of a message | `message_in` |
+| `0x71` | `MailChunk`, later span | `message_in` |
+| `0x7C` | `MailPart`, body bytes of one part | `body_out` |
+| `0x7D` | `MailFacts` for one part | `facts_out` |
+| `0x7E` | `MailFacts` for the message | `facts_out` |
+| `0x7F` | `MailBody`, body bytes of a message that is not multipart | `body_out` |
 
-A status accompanies every record and says which of these happened:
+Flag `0x01` is MORE, set on every record of a body but the last. An empty body
+still gets one final record.
 
-- the header block does not parse — a bare CR or LF among the fields, a field
-  beginning with folding whitespace, a name carrying a forbidden byte, a line
-  past the length the standard allows, or no empty line ending the block;
-- the header block is larger than the module holds;
-- an address field did not parse;
-- more facts were found than one record carries.
+A `MailChunk` carries at most 4096 bytes.
 
-In each case **no fields are attached at all**. That is deliberate for the
-address case in particular: an identity-bearing field repaired into something
-plausible is how a message comes to claim a sender it never had, and half a
-recipient list names the wrong recipients.
+Source: `modules/common/mail_wire.rs`.
 
-Group address syntax (`friends: a@x, b@y;`) is refused rather than guessed at,
-for the same reason.
+## Header facts
 
-## Parameters
+| Kind | Field | Kind | Field |
+| --- | --- | --- | --- |
+| 1 | `From` address | 10 | `Content-Type` |
+| 2 | `From` display name | 11 | `Reply-To` address |
+| 3 | `To` address, one per recipient | 12 | `Sender` address |
+| 4 | `Cc` address, one per recipient | 13 | Part index |
+| 5 | `Subject` | 14 | Part type |
+| 6 | `Date` | 15 | Part transfer encoding |
+| 7 | `Message-ID` | 16 | Part disposition |
+| 8 | `In-Reply-To` | 17 | Part filename |
+| 9 | One `References` identifier | 18 | Part `Content-ID` |
 
-None. The parser's behaviour is fixed by the format.
+Values are unfolded and otherwise reported as written. Identifiers lose their
+angle brackets, the date is not converted to a timestamp, and a filename is not
+sanitised. Only the first field of each name is read.
 
-## Timing
+The part index and transfer encoding are decimal text. The encoding is 0 `7bit`,
+1 `8bit`, 2 `binary`, 3 `quoted-printable`, 4 `base64` or 255 for one the module
+does not know.
 
-`timer_class = "agnostic"`. This module reads no clock. It is driven entirely
-by the records that arrive and the room downstream has for what it produces, so
-a variable cadence changes nothing about what it emits.
+## Refusals
 
-## Scope — read this before wiring it
+Each `MailFacts` record has a status:
 
-**Structure, not content.** A part's bytes are forwarded as they were sent.
-Decoding base64 or quoted-printable is the reader's, using the encoding this
-module reports; the mechanics for both live in `modules/common/mime.rs`
-alongside the rest of the MIME parsing.
+| Status | Meaning |
+| --- | --- |
+| 0 | Parsed |
+| 1 | The header block is malformed, or an identifier field does not parse |
+| 2 | The header block is over 16384 bytes |
+| 3 | An address field does not parse |
+| 4 | The facts are over 4096 bytes, or one value is over 2048 |
 
-No character-set conversion, and no validation that a part's bytes are the type
-it declares.
+A message refused with any of these carries no fields, so a repaired address or
+a partial recipient list is never reported. Its body is still forwarded, as
+`MailBody`.
 
-No transport: something else obtains the message. The first inbound profile
-delivers it through an HTTP webhook, which is `http`'s job, not this module's.
+A header block is malformed when it holds a bare CR or LF, begins with folding
+whitespace, has a field name with a forbidden byte, has a line over 998 bytes,
+or is not ended by an empty line. A message with no empty line yields the facts
+record and no body. Group address syntax (`friends: a@x, b@y;`) is refused.
 
-No character-set decoding of encoded words (`=?utf-8?B?…?=`) in the subject or
-display names. They are reported exactly as the message wrote them.
+## Multipart
 
-### Multipart
+A `multipart/*` message with a boundary of at most 70 bytes is walked. Each part
+gets a `MailFacts` record with its index, type, encoding, disposition, filename
+and `Content-ID`, and its body arrives in `MailPart` records under the same
+index. The preamble and the epilogue are discarded.
 
-A message whose `Content-Type` is `multipart/*` with a boundary parameter is
-walked: each part gets its own facts record — its index, declared type,
-transfer encoding, disposition, filename and `Content-ID` — and its body
-arrives as `MailPart` records carrying that index. The preamble before the
-first delimiter and the epilogue after the closing one belong to no part and
-are discarded.
+- A part whose `Content-Type` is not `type/subtype` has status 1 and keeps its
+  other fields.
+- A part's header block is at most 4096 bytes.
+- A part type over 128 bytes, or a filename over 256, is left out.
+- Both the `filename` of `Content-Disposition` and the `name` of `Content-Type`
+  are reported as filenames.
+- Without a usable boundary, the body is forwarded whole as `MailBody`.
 
-The part index is in the body record rather than implied by which facts record
-came before it. Two ports whose ordering has to be assumed against each other
-is a bug waiting for a busy channel.
+Source: `modules/foundation/mail/mod.rs`, `modules/common/rfc5322.rs`,
+`modules/common/mime.rs`.
 
-A filename is reported exactly as the message wrote it: not sanitised, not
-resolved, not decoded. A filename repaired into something that looks safe is a
-filename the message did not send, and deciding what is safe belongs where the
-file is written.
+## Observability
 
-A `multipart/*` type with no usable boundary is walked as a flat body. There is
-no structure to follow, and inventing a delimiter would split the body at bytes
-the message never marked.
+The module declares no metrics.
 
-## Status
+## Not implemented
 
-The module's behavioural contract: a message parses identically however its
-bytes are split across records, including a split inside a header value; a
-header block is held only until it is complete and never assembled with the
-body; the body is forwarded in order and in full; a message with an empty body
-still terminates; and every refusal names what was wrong and attaches no guess.
+- Decoding `base64` or `quoted-printable`. Part bytes are forwarded as sent,
+  with the encoding reported.
+- Walking nested multipart. A part that is itself `multipart/*` is forwarded as
+  raw bytes with its type reported.
+- Recovering a multipart message that has no closing delimiter. The module
+  waits for the delimiter and takes no later message.
+- Character-set conversion, and decoding of encoded words (`=?utf-8?B?...?=`) in
+  subjects and display names.
+- Checking that a part's bytes match its declared type.
 
-Known gaps, stated rather than implied:
+## Related documentation
 
-- **`bcm2712` only.** Nothing has needed it from `rp2350`.
-- **Nested multipart is not descended.** A part that is itself `multipart/*`
-  reaches the caller as that part's raw bytes, with its declared type reported;
-  walking it needs a boundary stack this module does not keep yet.
+- [Protocol surfaces](../../../docs/architecture/protocol-surfaces.md): content
+  types and Wave-local records by port.
+- [Limit register](../../../docs/architecture/limit-register.md): every
+  registered ceiling.
+- [`smtp`](../smtp/README.md): the outbound submission client.

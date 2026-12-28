@@ -1,140 +1,99 @@
-# `stun` — STUN Binding, both roles
+# `stun`
 
-Tells a peer the address its packets arrived from, and asks a server the same
-question. That one fact is what a peer behind a NAT cannot learn any other way,
-and it is the first thing an ICE agent gathers. The message mechanics live in
-the host-tested `modules/common/stun_core.rs` and the client's transaction
-schedule in `modules/common/stun_txn.rs`; this module is the pump around them.
+STUN Binding (RFC 5389) over one UDP endpoint, in both roles. As a server the
+module tells a peer the address its packets arrived from. As a client it asks
+one server the same question once and reports the answer, which is how a host
+behind a NAT learns its public address. It builds for rp2350 and bcm2712.
 
-## Two roles, one module
-
-A Binding request and its response differ by two bits of the message type, and
-both travel over the same socket. Splitting the roles would duplicate the
-parse, the FINGERPRINT check and the endpoint pump and buy nothing. Setting
-`server_ip` arms the client; leaving it zero is the responder-only module this
-was before, which sends nothing and reports nothing.
-
-## Why it is a compiled module and not a codec
-
-The codec is not: `stun_core.rs` is a stateless transform and is exactly that.
-This module exists because answering a request means owning a datagram
-endpoint — binding it, learning its id, and holding a reply until the transport
-takes it. That is connection-shaped state, which a codec does not have. The
-client adds a second kind: a transaction with a deadline, which is why the
-manifest attests `wall_clock` even though the responder still reads no clock.
-
-## The client
-
-Over UDP an unanswered request is indistinguishable from an undelivered one, so
-the client retransmits on the RFC 5389 §7.2.1 schedule — seven transmissions,
-500 ms doubling, 39.5 s in total — and only then gives up. Only a CONFIRMED
-write advances that schedule: counting a refused one would burn a transmission
-the server never had a chance to see.
-
-**A response is accepted only when its source address and its transaction id
-both match.** Anyone can send a STUN response to an open UDP port, and being
-told your own address by a stranger is the one thing this exchange must not
-allow — the reflexive address becomes an ICE candidate, and a forged one points
-a media path wherever the forger likes. A present-but-wrong FINGERPRINT is
-refused for the same reason.
-
-`XOR-MAPPED-ADDRESS` is preferred and `MAPPED-ADDRESS` accepted as the RFC 3489
-fallback — a server old enough to send only the latter is still telling the
-truth about what it saw. A success carrying neither is reported as
-`STUN_RES_NO_ADDRESS` rather than as an address of zeroes, because zeroes where
-a candidate goes is worse than a stated failure.
-
-**Every transaction produces exactly one result**, timeouts included, and the
-record is held until `result_out` takes it. A client that reported nothing when
-a server went away would leave whatever wired it waiting forever, with no other
-way to learn the address was never learned.
-
-One transaction at a time, and one per instance: this client asks one server
-for one address. Asking repeatedly would be a keepalive and asking several
-servers at once would be candidate gathering — both are ICE, and both are
-policy this module has no standing to decide.
-
-## What it is not
-
-**Not an ICE agent.** It gathers no candidates, forms no pairs, schedules no
-connectivity checks and nominates nothing. Those are decisions about
-reachability, and reachability policy is the ICE agent's; this module answers a
-question and does not decide what to do with the answer.
-
-**Not a TURN server.** It relays nothing.
+The server is always active. Setting `authority` adds the client.
 
 ## Ports
 
-| Port | Idx | Direction | Content type | Meaning |
+| Port | Idx | Direction | Content type | Carries |
 | --- | --- | --- | --- | --- |
-| `net_in` | 0 | input | `OctetStream` | `MSG_DG_BOUND` / `MSG_DG_RX_FROM` |
-| `net_out` | 0 | output | `OctetStream` | `CMD_DG_BIND` / `CMD_DG_SEND_TO` |
-| `result_out` | 1 | output | `OctetStream` | One client result per transaction; silent in responder-only mode |
+| `net_in` | 0 | input | `OctetStream` | Datagram events for the bound endpoint |
+| `net_out` | 0 | output | `OctetStream` | Bind and send commands |
+| `result_out` | 1 | output | `OctetStream` | The client's result; silent without `authority` |
 
 ## Parameters
 
-| Id | Name | Default | Meaning |
-| --- | --- | --- | --- |
-| 1 | `port` | 3478 | UDP port to bind |
-| 2 | `server_ip` | 0 | u32 LE of the server's IPv4 address, big-endian within. Non-zero ARMS the client |
-| 3 | `server_port` | 3478 | The server's UDP port |
-| 4 | `txn_seed` | 0 | Varies the transaction-id sequence between instances counting from the same place |
+| Id | Name | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| 1 | `port` | u16 | 3478 | UDP port to bind |
+| 4 | `txn_seed` | u32 | 0 | Varies the transaction id between instances |
+| 5 | `authority` | str | (none) | Server to ask as `host[:port]`, a name or a v4 literal, port 3478, at most 64 bytes. Setting it enables the client |
 
-## The result record
+Ids 2 and 3 are reserved. An `authority` that does not parse is refused at
+construction.
 
-`[status:u8][ip:4 BE][port:u16 LE][code:u16 LE]` — 9 bytes.
+## Server
+
+A Binding request is answered with a success response that carries
+`XOR-MAPPED-ADDRESS` and `FINGERPRINT`. Everything else is refused or dropped:
+
+| Received | Outcome |
+| --- | --- |
+| A datagram that is not STUN, or is malformed | Dropped |
+| An indication, or a response that is not the client's | Dropped |
+| A request for a method other than Binding | Error 400 |
+| A `FINGERPRINT` that is present and wrong | Dropped |
+| An unknown comprehension-required attribute | Error 420 |
+
+`USERNAME`, `MESSAGE-INTEGRITY`, `PRIORITY` and `USE-CANDIDATE` are recognised,
+so they do not cause error 420, but they are not acted on and no credentials are
+checked. Error 420 does not list the attributes it refers to.
+
+One reply is held at a time and is offered to `net_out` until it is taken.
+
+## Client
+
+The client starts one transaction when the endpoint is bound, and never starts
+another. The request is sent up to seven times, first 0.5 s apart and then at
+intervals that double to 16 s. After a last wait of 8 s, 39.5 s in all, the
+client gives up. A send that the channel refuses does not count.
+
+A response is accepted only if its source address and port are the server's and
+its transaction id matches. A `FINGERPRINT` that is present and wrong is
+refused. When `authority` is a name, the first response on the server's port
+that matches the transaction id fixes the server's address.
+
+The address is taken from `XOR-MAPPED-ADDRESS`, or from `MAPPED-ADDRESS` for
+older servers. The outcome is one 9-byte record on `result_out`, held until the
+channel takes it:
+
+```text
+[status: u8][ip: 4, big-endian][port: u16 LE][code: u16 LE]
+```
 
 | Status | Meaning |
 | --- | --- |
-| 0 `OK` | `ip`/`port` are the reflexive address the server saw |
-| 1 `TIMEOUT` | Every transmission went unanswered |
-| 2 `ERROR` | The server answered with an error; `code` is its STUN error code |
-| 3 `NO_ADDRESS` | A success carrying no address this client could read |
+| 0 | `ip` and `port` are the address the server saw |
+| 1 | No response arrived in time |
+| 2 | The server answered with an error, whose STUN code is `code` |
+| 3 | The server's success response carried no IPv4 address |
 
-The address is big-endian because that is how it travels in STUN and on this
-repo's datagram surface; the two integers are little-endian because that is how
-records are read here. The mix is deliberate — re-encoding the address would
-mean a consumer that logs it has to undo the tidying.
+`ip` and `port` are 0 unless the status is 0, and `code` is 0 unless it is 2.
 
 ## Timing
 
-`timer_class = "wall_clock"`. The responder still reads no clock — a request is
-answered from the datagram it arrived in — but the client holds the RFC 5389
-§7.2.1 deadline, and a module attests once for everything it compiles.
-A schedule counted in scheduler passes would stretch with the cadence, which is
-the drift a module attested `agnostic` promises not to have.
+`timer_class = "wall_clock"`: the client's retransmissions are real time. The
+server reads no clock.
 
-## Scope — read this before wiring it
+## Not implemented
 
-A Binding request gets a success response carrying `XOR-MAPPED-ADDRESS` and
-`FINGERPRINT`. Anything else gets an answer that says why, or nothing at all:
+- ICE: gathering candidates, connectivity checks and nomination.
+- TURN relaying.
+- Credentials, short-term or long-term, and `ALTERNATE-SERVER`.
+- Repeating the query, as a keepalive would.
+- IPv6.
+- Metrics.
 
-- a datagram that is not STUN is dropped silently, because this endpoint may
-  carry other traffic and a datagram never addressed to this protocol deserves
-  no reply;
-- a response or an indication is dropped: it belongs to a transaction this
-  module did not start;
-- a method other than Binding is refused with 400;
-- a comprehension-required attribute this responder does not understand is
-  refused with 420, rather than ignored — answering a request whose terms were
-  not understood claims an agreement that was not reached;
-- a `FINGERPRINT` that is present and wrong means the bytes are not what the
-  sender sent, so the message is dropped.
+Source: `modules/foundation/stun/mod.rs`, `modules/common/stun_core.rs`,
+`modules/common/stun_txn.rs`.
 
-No long-term credentials, no `REALM`/`NONCE` challenge, and no `ALTERNATE-SERVER`
-redirection. `MESSAGE-INTEGRITY` is understood by the core and is not required
-by this responder: a public Binding server that demanded it could not answer
-the requests it exists to answer.
+## Related documentation
 
-## Status
-
-One reply is owed per request and is retained until the transport takes it: a
-reply dropped because the channel was briefly full leaves a peer retransmitting
-against a responder that already decided.
-
-Known gaps, stated rather than implied:
-
-- **IPv4 only.** The core parses and builds IPv6 addresses; this module binds
-  and answers over IPv4 because that is what the datagram provider emits today.
-- **No credential mechanism.** Short-term credentials are what ICE uses, and
-  the agent that needs them lives elsewhere.
+- [model.md](../../../docs/architecture/model.md): what Wave is, and its module
+  catalogue.
+- [protocol-surfaces.md](../../../docs/architecture/protocol-surfaces.md): the
+  content types and records on each port.

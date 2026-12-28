@@ -1,887 +1,770 @@
-# `http` — HTTP/1.1, HTTP/2 and HTTP/3 server and client
+# `http`
 
-One module carrying the server, the HTTP/1 and HTTP/2 clients, the WebSocket
-upgrade path, and the gRPC-over-HTTP/2 composition.
+An HTTP server and client in one module. The server speaks HTTP/1.1, HTTP/2 and
+HTTP/3, answers from static bodies, templates, item sources and files, relays to
+backends, and hands requests and WebSocket frames to other modules. The client
+performs either one request fixed by its parameters or the requests other
+modules send it. `mode` selects the role, and the build variant selects the
+generations and roles compiled in.
 
-## Roles
+| Role | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---|---|---|
+| Server: static and template routes | yes | yes | yes |
+| Server: application routes | yes | yes | yes |
+| Server: WebSocket echo, fan-out and session routes | yes | yes | yes |
+| Server: WebSocket admission | yes | 501 | 501 |
+| Server: item source (`file`) | yes | yes | by the application, else 501 |
+| Server: proxy | yes | 501 | by the application, else 501 |
+| Server: `stream`, `fs_file`, `fs_list` | yes | 501 | 501 |
+| Server: gRPC | no | yes | 501 |
+| Server: dynamic routes, `fs_root` | yes | no, 404 | no, 404 |
+| Client: one request from parameters | yes | yes, with WebSocket and gRPC | yes |
+| Client: exchange provider | one at a time | up to 16 at once | one at a time |
 
-| Role | Generation | State |
-| --- | --- | --- |
-| Server | HTTP/1.1 | Implemented, on silicon, curl-verified |
-| Server | HTTP/2 (h2c + ALPN) | Implemented, on silicon, load-tested |
-| Server | WebSocket (RFC 6455 upgrade + fan-out) | Implemented, on silicon |
-| Server | gRPC (HEADERS/DATA/trailers) | Implemented, verified against `grpcio` |
-| Server | Application fan-out (`HANDLER_APP`) | Implemented on h1 + h2 |
-| Client | HTTP/1 | Implemented — speaks **HTTP/1.0** (see deviations) |
-| Client | HTTP/2, incl. gRPC and WS-over-h2 (RFC 8441) | Implemented |
-| Server | HTTP/3 | Implemented — served end to end over `quic`, verified against aioquic |
+HTTP/2 is accepted by prior knowledge (h2c) or on a connection whose TLS stage
+negotiated `h2`. HTTP/3 runs over Fluxor's `quic` module: an instance with `h3`
+set to 1 serves HTTP/3 and nothing else.
 
 ## Variants
 
-`[[variant]]` in `manifest.toml` selects the feature set. A target takes only the
-generations it serves:
-
-| Variant | Artefact | Features |
-| --- | --- | --- |
-| `full` (default) | `http.fmod` | h1, h2, ws, h3, app, fs_root |
-| `exchange` | `http-exchange.fmod` | `full` plus the client as an exchange provider |
-| `h1_exchange` | `http-h1_exchange.fmod` | h1 and the client as an exchange provider, nothing else |
-| `h2` | `http-h2.fmod` | h1, h2, ws, app |
-| `app` | `http-app.fmod` | h1, app |
-| `web` | `http-web.fmod` | h1, ws |
-
-The point is flash. `web` is less than half the size of `full`, which is what makes
-the h1-only path viable on rp2350. Each artefact is held to a byte ceiling and to
-the subset relation — `http-web` strictly smaller than `http-h2`, which is
-strictly smaller than `http` — so a variant cannot quietly stop paying for
-itself. Current sizes are not repeated here, because a number in prose is a
-number that rots.
-
-`h1` and `ws` are declared markers, always compiled. A `min` (h1-only) variant
-would need the WebSocket seams gated first. Most of that code is now one file
-(`server/ws.rs`), but the call sites are not: ~145 `ws` references remain
-scattered across the core, `h1`, `h2` and `h3`, because a WS tunnel is reachable
-from every generation. The prize is small either way — the functions of
-`server/ws.rs` and `wire/ws.rs` that keep a name of their own in `http-web.elf`
-are under a tenth of it, the rest being inlined into the shared request path — so
-it is worth doing against a specific flash target the `web` variant misses, not on
-principle.
-
-## Ports
-
-| Port | Idx | Direction | Content type | Meaning |
-| --- | --- | --- | --- | --- |
-| `net_in` / `net_out` | 0 | in / out | `NetProto` | Transport events and commands |
-| `variables` | 1 | input | `FmpMessage` | Template variable updates |
-| `file_data` | 2 | input | `OctetStream` | Body bytes for file-backed routes; the producer serves `stream_select` here. An item it ends with ERR is a 500, or a reset once its body is under way, and is never cached |
-| `body_out` | 1 | output | `OctetStream` | Client mode: the response body |
-| `ws_out` / `ws_in` | 2 / 3 | out / in | `WsFrame` | WebSocket fan-out (handler 5) |
-| `request_out` / `response_in` | 6 | out / in | `ExchangeRequest` / `ExchangeResponse` | Application fan-out (handler 11): the server as exchange requester |
-| `ws_admit_out` / `ws_admit_in` | 7 | out / in | `OctetStream` | WebSocket admission request and decision |
-| `ws_event_out` | 8 | output | `OctetStream` | Committed WebSocket lifecycle facts |
-| `request_in` | 8 | input | `ExchangeRequest` | Requests for the client as exchange provider (`exchange`, `h1_exchange`) |
-| `response_out` | 9 | output | `ExchangeResponse` | Their answers, and LINK (`exchange`, `h1_exchange`) |
-| `peer_identity` | 9 | input | `OctetStream` | Verified peer from a mutual-TLS handshake, for the application (variants with `app`) |
-
-Indices are per direction, so an input and an output may share a number
-without sharing an edge. Indices 4 and 5 are unused: the store tables (routes,
-listeners, the session trigger) need no port, because the store signals the
-module's own kernel event and the module reads what changed. Every port past the first is optional: a graph wires
-what its deployment uses, and an unwired port is silent rather than an error.
-
-## Parameters
-
-`mode` (0 server / 1 client), `port` (server: the listen port), `body`, `path`,
-`protocol`, `request_body`, `websocket`, `host_tcp`, `grpc`, then eight route blocks of
-`route_N_{path,body,handler,proxy_ip,proxy_port,source,content_type,fs_path,fs_list,fs_filter}`,
-and the high-tag set: `routes_prefix`, `listeners_prefix`, `table_volume`,
-`fs_root`, each route's body ceiling `route_N_max_body_kib`, then the connection-lifetime
-set `header_timeout_ms`, `keepalive_idle_ms`, `pressure_idle_ms`, `stall_ms`,
-`ws_idle_ms`, and the client's `authority`.
-Tags are wire positions: append, never renumber; tags 4, 101, 103, 120 and 121
-are unassigned.
-
-`h2_max_streams` (parameter 102) is how many HTTP/2 streams the server carries
-at once on one connection: advertised as `SETTINGS_MAX_CONCURRENT_STREAMS` and
-enforced as the same figure, one past it refused `REFUSED_STREAM`. 1 to 16, the
-stream table's size; 0, the default, is all 16. A larger figure refuses the
-module at construction rather than advertising streams the table cannot hold.
-A client that sends more than that as it connects, before it can know the
-figure, has the rest refused too. It may send them again (RFC 9113 §8.7), and
-not every client does by itself.
-
-`fs_root` (parameter 131) serves a directory tree: a request no route matches,
-nor a dynamic route, is answered with `<fs_root><path>` through the FS
-provider, the query dropped. A path ending in `/`, or naming a directory,
-serves that directory's `index.html`; the content type follows the
-extension (an `index.html` is `text/html`); a `..` segment is refused with
-400 and a missing file is 404. Links resolve as the provider resolves them,
-so a root that links to directories elsewhere serves them. It is what
-`packaging/stack/wave_files.yaml` serves with. Carried by `full` and
-`exchange`; inert in the other variants, as `h3` is.
-
-`table_volume` (parameter 130) names the store every table follows — the
-dynamic routes, the listeners and the session trigger: a keyed
-`storage.namespace` volume, or `platform` for the platform's own store beneath
-a graph-local default. It is the `storage.namespace` claim's `selector_param`,
-so the composer checks the store it names; empty, the tables follow the
-graph's default store. A graph whose own store is fed through `http` names
-another (`platform`), or the composer refuses it. A name longer than 64 bytes
-refuses the module at construction.
-
-`authority` (parameter 112) is the client's one address: `host[:port]` — a
-DNS name, a dotted quad or a bracketed IPv6 literal. It is where the client
-connects (a name goes to the network provider as a name, for it to resolve),
-what a `tls` node in front verifies, and what every request carries verbatim
-as `Host:` / `:authority`. An authority that is not `host[:port]` refuses
-construction. Left empty, the client is OPEN: each request's `host` header
-names the authority it is for (below). An HTTP/3 client cannot be open and is
-refused without one: every request goes down the one session its transport
-holds, so a request for some other host would reach the wrong peer.
-
-`default_port` (parameter 132, default 80) is the port dialled for an
-authority — the client's own or a request's `host` — that names none. It
-changes only the dial: the authority still goes on the wire as written. A
-client behind `tls` sets it to 443, so a request for `https://example.com/`
-writes `host: example.com`, dials 443, and sends `Host: example.com` — the
-URL's authority with its default port left out, as a browser sends it and
-RFC 9110 §7.2 asks. An authority naming a port (`example.com:8443`) is dialled
-on that port and sent with it. 0 refuses construction.
-
-## Connection lifetime
-
-Nothing else on the path closes an established connection that stops
-talking — not `tls`, and not `ip`, whose timers cover SYN retransmit and
-unacknowledged data only. So the server keeps one wall-clock stamp per
-connection, moved by every byte the peer sends, every byte the transport
-takes, and every response completed, and closes a connection whose stamp is
-older than the limit for its phase. The header limit is the exception: it is
-measured from the moment the wait for a head began, not from the last byte,
-so a head trickled one byte at a time is bounded in total. Milliseconds; 0
-disables a limit.
-
-| Waiting for | Limit | Default | Counter |
+| Variant | Artefact | Features | Ports omitted |
 |---|---|---|---|
-| a complete request head, from accept or from the first byte of the next request | `header_timeout_ms` | 10 000 | `conns_timeout_header` |
-| the next request on a keepalive | `keepalive_idle_ms`, or `pressure_idle_ms` once the slot table is three quarters full | 60 000 / 2 000 | `conns_timeout_idle` |
-| a body still arriving, a response still draining, a proxy relay, a cache stream to the client | `stall_ms` | 15 000 | `conns_timeout_stall` |
-| the same on HTTP/2: a stream waits for the rest of its request or for window to send into, and nothing moves on the connection; GOAWAY then close | `stall_ms` | 15 000 | `conns_timeout_stall` |
-| one such stream of an HTTP/2 connection that is busy otherwise; it ends alone, with 408 if its request is not whole and no answer has begun, and a reset otherwise | `stall_ms` | 15 000 | `conns_timeout_stall` |
-| a WebSocket frame over HTTP/1.1 or HTTP/2 (ping at half, close 1001 at full) | `ws_idle_ms` | 0 (off) | `conns_timeout_idle` |
-| room for the CLOSE that ends a WebSocket over HTTP/1.1 | the shorter of `stall_ms` and the keepalive limit | | `conns_timeout_stall` |
-| the head of an HTTP/3 request; 408 | `header_timeout_ms` | 10 000 | `conns_timeout_header` |
-| the rest of an HTTP/3 request's body that somebody waits for; 408, or a reset where the answer has begun | `stall_ms` | 15 000 | `conns_timeout_stall` |
-| room for what an HTTP/3 stream has to send, a WebSocket's frames included; a reset | `stall_ms` | 15 000 | `conns_timeout_stall` |
-| an HTTP/2 or HTTP/3 request on a session with no stream open; GOAWAY then close | the keepalive limit | | `conns_timeout_idle` |
+| `full` (default) | `http.fmod` | `h1`, `h2`, `ws`, `h3`, `app`, `session`, `fs_root`, `dyn_tables` | `request_in`, `response_out` |
+| `exchange` | `http-exchange.fmod` | those of `full`, and `exchange` | none |
+| `h2` | `http-h2.fmod` | `h1`, `h2`, `ws`, `app`, `session`, `dyn_tables` | `request_in`, `response_out` |
+| `app` | `http-app.fmod` | `h1`, `app` | `request_in`, `response_out`, `ws_in`, `ws_out`, the `ctrl` and `ws2` ports |
+| `h1_exchange` | `http-h1_exchange.fmod` | `h1`, `exchange` | `request_out`, `response_in`, `peer_identity`, `ws_in`, `ws_out`, the `ctrl` and `ws2` ports |
+| `web` | `http-web.fmod` | `h1`, `ws` | `request_out`, `response_in`, `request_in`, `response_out`, `peer_identity`, the `ctrl` and `ws2` ports |
 
-The application fan-out keeps its own 30 s deadline (`app_timeouts`), and a
-phase that is waiting on this server rather than on the peer — the file
-provider, the admission decision — is not measured. Neither is a connection
-whose bytes may still be behind another's on the channel they share (below): its
-time starts again.
+| Feature | Adds |
+|---|---|
+| `h1`, `ws` | HTTP/1.1 and WebSocket. Compiled into every variant. |
+| `h2`, `h3` | the generation, for the server and the client |
+| `app` | application routes and the verified peer |
+| `exchange` | the client as an exchange provider |
+| `session` | the session anchor, which moves WebSocket sessions between workers |
+| `fs_root` | the directory tree behind the routes |
+| `dyn_tables` | the route and listener tables in the store |
 
-On HTTP/3 `header_timeout_ms` also covers the client's SETTINGS, which an answer
-has to go by, and `stall_ms` an application that does not take the request, which
-is 503. A session's keepalive clock starts when the last of its streams ends, so
-an answer that took longer than the limit is not the end of it. A silent
-WebSocket over HTTP/3 has no limit here: QUIC ends a session that has been idle
-for as long as its own timeout.
+The module builds for `rp2040`, `rp2350`, `bcm2712` and `linux`. Every variant
+declares the capability `transport.anchor.stream`; `exchange` and `h1_exchange`
+also declare `stream.ordered_ack.exchange`.
 
-An accept that finds no free slot closes the connection that has had nothing to
-be served for longest and takes its slot: a keepalive between requests, or one
-whose request head has been arriving for over a second. It is counted as
-`conns_evicted_idle`. A new caller is never refused
-in favour of a silent one, so opening as many sockets as there are slots does
-not keep the others out. That, and the pressure limit, are
-what let the table empty again when load falls. The `[http] state` heartbeat
-reports `act=` (slots allocated now) and `hw=` (the peak since boot), so a
-capture shows both.
+Source: `modules/foundation/http/manifest.toml`.
 
-### The channel all connections share
+## Capacities
 
-Every connection's bytes arrive on one channel, in order. One whose receive
-buffer is full leaves its bytes at the head of it, and everything behind them
-waits: the other connections, and also what the server itself has to hear to go
-on, such as send credit or the answer to a dial. These rules keep that short:
+| Capacity | aarch64 | Pico 2 | Pico |
+|---|---|---|---|
+| Server connections | 256 | 4 | 2 |
+| Configured routes | 8 | 4 | 4 |
+| Dynamic routes, and backends of each | 64, 8 | 8, 4 | 8, 4 |
+| Receive buffer, which bounds an HTTP/1.1 head | 8192 | 2048 | 2048 |
+| Send buffer | 4100 | 4100 | 4100 |
+| Route path | 200 | 32 | 32 |
+| File path | 256 | 64 | 64 |
+| Inline body pool | 256 KiB | 16 KiB | 4 KiB |
+| HTTP/2 streams on a connection | 16 | 16 | 16 |
+| HTTP/3 streams, sessions | 16, 8 | 4, 2 | 4, 2 |
 
-- **What nobody can take yet is put by**, in 1.5 MiB for all connections
-  together. The receive buffer of a client whose bytes have held the channel for
-  50 ms grows to 72 KiB, and to 192 KiB when it waits for something on the
-  channel itself or has held it for a second. What a backend sends faster than
-  its client reads is put by at once, as far as half of that memory goes. All of
-  it is given back when the wait is over. The Picos have no memory for this.
-- **A client that sends and does not read** gets no more send credit, so
-  nothing it asks for next can be answered. Once it has been read as far ahead
-  as may be, its later HTTP/1.1 requests are dropped, the response in hand is
-  finished if it reads again, and the connection closes after that. On HTTP/2 or
-  a WebSocket, or while the body of the request in hand is still arriving, it is
-  reset after 250 ms.
-- **Requests behind one that is still being answered** are dropped in the same
-  way after 250 ms, whoever keeps that answer waiting. So is a client that sends
-  on before its upgrade is answered, with a reset.
-- **What is left of a request body whose answer is complete** is dropped.
-- **A connection that keeps others waiting too long is reset.** The transport
-  gives the id of a closed connection to nobody else until this server has
-  closed it too, or until five seconds after the report of the close was read.
-  Behind `tls` it is `tls` that reads it, so those five seconds run while the
-  report waits here behind another connection's bytes, and an answer sent under
-  the id could reach a stranger. So the server
-  sends nobody anything while the channel may hold something over four seconds
-  old, which it assumes of a channel that never ran empty in that time and moved
-  less than 80 KiB (10 KiB on the Picos). If there is anything to send then, or a
-  connection is due to be closed for its silence, the one whose bytes are in
-  front is reset: after a second in which it took nothing, or two seconds in all.
-  While the channel to the transport is full nothing could be sent anyway, and
-  that time does not count, for up to ten seconds.
-- **Anything else that fills its receive buffer** is reset at `stall_ms`. An
-  upload to a slow application or backend that is in nobody's way may take that
-  long. With `stall_ms` at 0 it has no limit.
+Sizes are in bytes unless a unit is given. The template table holds 16 variables
+of up to 16 bytes each.
+[limit-register.md](../../../docs/architecture/limit-register.md) lists every
+ceiling and [envelope.md](../../../docs/architecture/envelope.md) the
+connections each target carries.
 
-What this comes to for honest clients: an upload that its application or backend
-takes at less than about 20 KB/s (2.5 KB/s on a Pico) is reset once it is longer
-than what can be put by, unless nothing is to be sent meanwhile. So is a relayed
-answer that its client reads as slowly.
+Some memory is taken only by an instance that uses it, and the composer charges
+it to the module's heap:
 
-What a graph should know:
+| When | Heap |
+|---|---|
+| inline bodies exceed the pool | the excess |
+| `ws_in` is wired | 2 MiB on aarch64, 16 KiB elsewhere, for WebSocket replay |
+| `request_in` is wired | 2 KiB for each head of `request_queue`, and 6192 bytes |
+| `h3` is 1 | 193 104 bytes on aarch64, 21 584 elsewhere |
 
-- Leave the `buffer_bytes` of the edges between the transport and this module at
-  their defaults. Larger ones hold more than the four-second rule counts on.
-- A client that sends without pause while it reads, as a WebSocket client may,
-  gets all its answers only if the transport lets more out at a time than waits
-  in front of its credit reports. `linux_net` does at its default
-  `write_buf_kib` of 256, with and without `tls` in front. At 192 such a client
-  can be reset if its messages are small, and at 160 it is reset in any case.
+An instance whose heap cannot hold its bodies is refused at construction, and
+the log names `heap.arena_bytes`.
 
-## Timing
+## Routing
 
-`timer_class = "wall_clock"` — the client connect timeout and the proxy dial and
-retry deadlines all read `dev_millis`. Nothing counts scheduler passes as time.
+A request is matched against the configured routes, then the dynamic routes,
+then `fs_root`, and is otherwise 404. HTTP/2 and HTTP/3 consult the configured
+routes alone. The query takes no part in the match.
 
-**Every dial has an id of its own**, which its answer repeats
-(`modules/common/dials.rs`). So requests dial side by side, and one whose host
-says nothing keeps no other waiting. A dial cannot be taken back. A connection
-that opens after its request gave up or left is closed on arrival, and never
-taken for another's. The transport answers within 15 s. Until then such a dial
-counts against the most that may be out: as many as the server has slots, and 8
-for a client (2 on a Pico). One that is never answered is written off 45 s after
-the last dial. A request that this limit keeps from dialling waits inside its
-connect timeout.
+- A configured route takes its own path. One whose path is longer than `/` and
+  ends in `/` also takes what lies below it: `/api/` takes `/api/x` and not
+  `/api`. An `fs_list` route takes what lies below it however its path is
+  written, and an application route on `/` takes everything. An exact match
+  wins, then the longest path.
+- A dynamic route takes its path and what lies below it by whole segments:
+  `/api` takes `/api` and `/api/x`, and not `/apifoo`.
 
-## Draining
+A server with no route and a `body` serves that body on `/`. With no route, no
+`body` and `file_data` wired, `/<n>` serves item `n` of the source.
 
-Asked to shut down, the server stops answering and reports itself finished only
-once nothing it accepted is still outstanding — a request mid-parse, one waiting
-on an application, and a response still flushing all hold the drain open until
-they end. So does a dial with no answer yet: the connection it may still open is
-this module's to close.
+### Handlers
 
-Connections themselves are not outstanding work, and the distinction is what
-makes the drain terminate at all: a keep-alive connection between requests is
-closed, an HTTP/2 connection is sent GOAWAY naming the last stream it took and
-closed once none is open, an HTTP/3 session with no open stream is sent GOAWAY
-naming the first request it will not process and then closed, and a WebSocket —
-over any generation — is sent a `1001 going away` close. Each of those is an
-ending the peer can act on, where waiting for the peer to close first would
-simply never finish. A WebSocket an application accepted over HTTP/2 or HTTP/3
-is a body of that application's, so there it is the stream that ends, and the
-application is told with ABORT `DRAINING`.
+| `route_N_handler` | Name | Answer |
+|---|---|---|
+| 0 | `static` | the route's body, or the item its `source` names |
+| 1 | `template` | the same, with template variables substituted |
+| 2 | `file` | `/<route>/<n>` serves item `n` (0 to 32767) of `file_data` |
+| 3 | `proxy` | the backend's answer |
+| 4 | `websocket` | a WebSocket that echoes |
+| 5 | `websocket_fanout` | a WebSocket on `ws_out` and `ws_in`, with replay |
+| 6 | `stream` | item `source` of `file_data`, streamed |
+| 7 | `fs_file` | the file `fs_path` names. Selected by setting `fs_path`. |
+| 8 | `fs_list` | a JSON listing of a directory, and the files in it. Selected by setting `fs_list`. |
+| 9 | `websocket_session` | as 5, without replay |
+| 10 | `grpc` | a fixed gRPC reply with `grpc-status: 0`, for checking a client |
+| 11 | `app` | the application's, over `request_out` and `response_in` |
+| 12 | `websocket_admit` | as 5, once the application admits the upgrade |
 
-An HTTP/3 session is closed right behind the last thing it was sent. QUIC
-delivers what was written before the close first, for up to ten seconds.
+`static` and `template` default to `text/html`; `file` and `stream` to
+`application/octet-stream`; file handlers take the type from the extension.
+`content_type` overrides the default. `Content-Length` and keep-alive go with a
+`static` answer; a template, an item or a stream of unknown length ends with the
+connection on HTTP/1.1. An error answer closes the connection.
 
-Admission stops the moment the drain begins. A connection accepted afterwards is
-closed rather than served, and a new HTTP/2 or HTTP/3 stream is refused; the
-GOAWAY identifier tells the peer which requests it may re-issue elsewhere. So a
-client that always has a request in flight, as a proxy in front does, does not
-keep the drain open. Bytes for work already accepted keep flowing, because that
-work still has to finish.
+**Item sources.** `file` answers 404 for an item that does not exist and 400 for
+a suffix that is not a number. `stream` answers 500 when its item cannot be
+selected. An item that its producer ends with an error is a 500, or a reset once
+its body is under way, and is never cached. A `static` or `template` item is
+cached in the body pool, and one larger than the pool is refused. One item is
+read at a time; an HTTP/2 request that finds the source busy is 503.
+
+**Files.** `fs_file` and `fs_list` send `Accept-Ranges` and serve a single
+`Range` as 206, or 416 when it cannot be satisfied. A `Range` with several parts
+is answered whole, as is any range of a file whose provider cannot seek. A
+missing file is 404, a provider that is absent or fails is 502, one that does
+not open the file within 30 s is 503, and one that stalls for 30 s on a later
+call is 504. A file of 4 GiB or more is 502.
+
+**Listings.** `fs_list` answers its own path with `{"items":[...]}`, the names
+of the files in the directory without its subdirectories. `fs_filter` keeps the
+extensions in a comma-separated list, compared without case. A listing holds
+2048 bytes, and names past that are left out. A `..` segment, NUL or backslash
+in a file name is 400.
+
+**`fs_root`** serves `<fs_root><path>` for a request that no route takes. A
+directory, or a path ending in `/`, serves its `index.html`. A `..` segment is
+400, a path that does not fit 414 and a missing file 404. Links resolve as the
+file provider resolves them, so a link out of the root is followed.
+
+### Route and listener tables
+
+`routes_prefix` and `listeners_prefix` name keys in a `storage.namespace` store.
+The server follows changes to them while it runs.
+
+```text
+<routes_prefix><name>      host=<host>;path=<prefix>;be=<host[:port]>:<weight>:<ready>,...
+<listeners_prefix><port>   proto=tcp;tls=<0|1>
+```
+
+An empty `path` matches any path and an absent `host` any host. The longest path
+wins. Backends are chosen by weighted round-robin among those with a non-zero
+`ready`; a weight is at most 255, a backend's address at most 64 bytes, and its
+port defaults to 80. A matched route with no ready backend is 502.
+
+A row is refused whole, and counted in `routes_dropped`, when its host does not
+canonicalise or exceeds 64 bytes, its path exceeds the route path, or its key
+exceeds 255 bytes (64 on a Pico). A backend that does not parse, or is past the
+most a route holds, is dropped and counted the same way.
+
+Up to 8 listeners are followed. A row with `tls=0` opens its port and one with
+`tls=1` is recorded without opening it. A withdrawn row closes its listener. A
+port the transport refuses is not asked for again until its row is withdrawn.
+
+Source: `modules/foundation/http/server/routes.rs`,
+`modules/foundation/http/server/listeners.rs`.
+
+## Authority
+
+A request names its origin in an absolute-form target, in `:authority`, or in
+`Host`. The server reduces the name to one spelling: lower case, one trailing
+dot removed, the scheme's default port removed, an IPv6 literal in brackets. For
+matching, the path has its dot segments removed and its percent-encoding
+normalised, with `%2F` left encoded.
+
+These requests are refused as malformed and counted in `requests_host_refused`:
+
+- HTTP/1.1: a repeated `Host`, whether or not the values agree (400).
+- HTTP/2 and HTTP/3: a `host` that disagrees with `:authority`, or an authority
+  longer than 255 bytes. The stream is reset. On HTTP/2 so is an `:authority`
+  after a `host` field. A `host` that agrees is folded into one.
+
+Non-ASCII and percent-encoded hosts are not canonicalised. Hosts of dynamic
+routes are compared against port 80, since that listener reads plaintext.
+
+Source: `modules/common/http_route_key.rs`.
 
 ## Methods and request bodies
 
-The server recognises `GET HEAD POST PUT PATCH DELETE OPTIONS CONNECT` on h1,
-h2 and h3, from one table (`wire/method.rs`). A well-formed request naming
-anything else is **501**, not 400 — the bytes were fine, the method is not
-implemented. One table for every generation is what makes a request mean the
-same thing whichever carried it.
+The server takes `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` and
+`CONNECT` on every generation. Another well-formed method is 501, as is a
+`CONNECT` that names no protocol.
 
-A request body is never held whole. It is framed by `Content-Length`, by
-`Transfer-Encoding: chunked`, or on h2 and h3 by the stream, and read only once
-the route is matched, because the route decides what happens to it:
+A request body is read once its route is known. An application route streams it
+to the application, a proxy route relays it, and every other route drops it.
 
-- an application route streams it to the application on credit (below);
-- a proxy route relays it to the upstream as it was framed, and no further
-  (below);
-- every other route reads it and drops it, so the next request on a keep-alive
-  connection begins where this one ends.
+| Request | Answer |
+|---|---|
+| both `Content-Length` and `Transfer-Encoding` | 400 |
+| a malformed head: whitespace before a colon, a folded line, a line without a colon, a control byte, a line not ended by CRLF, a malformed request line | 400 |
+| `POST`, `PUT` or `PATCH` with no length | 411 |
+| a body past the route's ceiling | 413, or the end of the connection or stream once an answer has begun |
+| a target past the route path, on a route other than an application's | 414 |
+| a head past the receive buffer | 431, or 400 when the request line alone does not fit |
+| a body that disagrees with its `content-length` on HTTP/2 or HTTP/3 | a stream reset; an application is told with ABORT |
 
-A message carrying both framing headers is refused with 400 rather than
-resolved in favour of one — RFC 9112 §6.3, and the reason is request
-smuggling, not tidiness. For the same reason an HTTP/1.1 head has to read the
-same to everybody: a line that is no field (whitespace before the colon, a
-folded line, no colon, a control byte), a line that ends in anything but CRLF,
-and a request line with more or less in it than a method, a target and
-`HTTP/1.x` are 400, and the connection ends with them. On h2 and h3, where the
-stream frames the body, a `content-length` has to agree with it: a body that is
-longer or shorter ends its stream (`PROTOCOL_ERROR`, `H3_MESSAGE_ERROR`), and an
-application is told with an ABORT, never that such a body is all there. A method
-that must carry a body and states no length is 411. A target with whitespace in
-it is refused there too, since it would read as two words in an HTTP/1.1 request
-line, and `cookie` fields sent apart reach the application or the backend as one
-(RFC 9113 §8.2.3). A CONNECT that asks for no protocol, which is a request for a
-tunnel to somewhere else, is 501.
+`route_N_max_body_kib` sets each route's ceiling, 64 KiB by default. A declared
+length is judged before any of the body is read, and any other body at the byte
+that crosses the ceiling. A body is never truncated.
 
-Every route has a body ceiling, `route_N_max_body_kib` (tags 122-129, KiB; 64
-KiB when a route declares none; at most 1 TiB, past which construction is
-refused). A declared length past it is **413** before a byte of the body is
-read and before `100 Continue` invites it. A body that grows past it — chunked,
-or on h2 and h3 without a length — is refused at the byte that crosses it: 413 if nothing of a
-response has gone out, otherwise the connection or stream ends. A body is never
-truncated.
-
-`Expect: 100-continue`, which `docker push` and `curl -T` send and then wait
-on, is answered when the body is wanted: at once on a route that reads or drops
-it, and on an application route when the application first grants credit. An
-application that answers without granting any sends no 100; the connection
-closes after its response, because the body was never read.
-
-A head has to fit in `RECV_BUF_SIZE`, 8192 bytes on aarch64 and 2048 on an
-embedded target. A longer one is **431**, or 400 when its request line alone
-does not fit, and the connection closes. Nothing of it is acted on.
+On HTTP/1.1 `Expect: 100-continue` is answered at once by a route that reads or
+drops the body, and by an application route when the application first grants
+credit. An application that answers without granting any sends no 100, and the
+connection closes after its answer. HTTP/2 and HTTP/3 send no 100: the request
+goes to the application without waiting for its body.
 
 ## Proxy routes
 
-A proxy route relays **one request**, not a byte stream. The connection closes
-after the response, and bytes the client sends past the end of its request are
-dropped: they would be another request, which this server never routed.
-
-The backend reads a head written by this server from one it has parsed whole:
+A proxy route relays one request. The connection closes after the answer, and
+bytes past the end of the request are dropped. The head sent to the backend is
+written by this module:
 
 - `Connection` is `close`. `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`,
-  `Upgrade` and every field that `Connection` named are left out.
-- `X-Forwarded-For` is the address the transport reported for the client. What
-  the client claimed is dropped, and the field is absent when the transport
-  reported nobody. It is the only field of its kind written here: a `Forwarded`,
-  `X-Real-IP` or `X-Forwarded-Proto` is the client's own claim, passed on.
-- A field is dropped that a CGI or WSGI backend would take for one of those, or
-  for `Host`, `Content-Length` or `Transfer-Encoding`, by its spelling:
-  `X_Forwarded_For`, `Content_Length`. Any other name with a `_` goes on.
-- The body goes on as the client framed it, without its trailer fields. They
-  would reach the backend with none of the checks the head had.
+  `Upgrade` and every field `Connection` names are removed.
+- `X-Forwarded-For` is the client address the transport reported, and is absent
+  when it reported none. `Forwarded`, `X-Real-IP` and `X-Forwarded-Proto` are
+  passed on as the client wrote them.
+- A field that a CGI backend would read as `X-Forwarded-For`, `Host`,
+  `Content-Length` or `Transfer-Encoding` because of an underscore is removed.
+- The body keeps the client's framing and loses its trailer fields.
 
-A head that another server might read differently is **400** and no backend is
-dialled: whitespace before a field's colon, a folded line, a bare CR, LF or
-NUL, a line with no colon, a `Transfer-Encoding` other than `chunked`, or a `.`
-or `..` segment in the path however it is written (`%2e%2e`, `..;x`, `\..\`). So
-is a path that some server reads as one another route takes first. Where
-`/admin` has a route of its own, `/admin;x`, `/admin%2Fusers` and `//admin` are
-not relayed by the route for `/`. A head longer than `SEND_BUF_SIZE` (4100 bytes)
-once it is rewritten is **431**.
+| Condition | Answer |
+|---|---|
+| a head that servers read differently: a transfer coding other than `chunked`, a `.` or `..` segment in any encoding, a request with no `Host` | 400 |
+| a path that another server could read as a route matched first, such as `/admin;x` or `//admin` where `/admin` has a route | 400 |
+| a rewritten head past 4100 bytes | 431 |
+| the backend refuses, does not open within `connect_timeout_ms`, or closes before its answer begins | 502 |
+| a configured route without `proxy_ip` or `proxy_port` | 502 |
+| an upload that holds the inbound channel for about 300 ms (250 ms on a Pico) while its backend is dialled | 503 |
+| a backend silent for `stall_ms` once open | a reset |
 
-A request for a WebSocket is relayed as one. Until the backend answers, nothing
-after the head is passed on. A `101` makes the connection opaque both ways, and
-any other answer ends it as above, an interim one (`103`) aside. An upgrade to
-anything else, `h2c` among them, reaches the backend as the plain request it also
-is.
+A dynamic route tries one other ready backend, with a connect timeout of its
+own, unless the first was sent part of the request. With no other, it asks the
+same backend once more in the time left. A configured route does not retry. The
+server does not remember a backend that failed: set its `ready` to 0 to take it
+out of the route.
 
-A backend that refuses, does not open within `connect_timeout_ms`, or closes
-before its answer began is **502**. On a dynamic route another ready backend is
-tried once first, with a timeout of its own, unless this one has been sent some
-of the request. Where there is no other, the same one is asked once more, if any
-of its timeout is left. One that opens and then stays silent is given up at
-`stall_ms`, and the client is reset.
-
-Every request dials for itself, so a backend that says nothing keeps nobody
-waiting but its own requests. The server does not remember it, though: every
-request that picks it waits the whole of `connect_timeout_ms` before it goes on
-to another or is refused. A backend known to be down belongs out of its route,
-with `ready` 0 in the route's row.
-
-An upload has to be read while its backend is dialled, since the answer to the
-dial comes behind it on the same channel. The server reads as far ahead as its
-memory for that goes. An upload that is longer still is **503** once it has kept
-that channel waiting for the answer for about 300 ms. A Pico reads nothing ahead:
-there it is 250 ms, for any upload that does not fit in `RECV_BUF_SIZE` with its
-head.
-
-Two things a relay does not do. A chunked upload is not held to the route's body
-ceiling, since its length is known only at its end; a declared length is. And a
-backend that breaks off a response it gave no length for looks to the client
-like one that finished it.
+A WebSocket upgrade is relayed. After the backend's 101 the connection is opaque
+in both directions. Any other upgrade reaches the backend as a plain request.
 
 A server with a proxy route, or with `routes_prefix` set, asks its transport for
-no send credit: the reports would come behind the backend's bytes. **There, one
-client that stops reading stops every other connection for as long as it stays.**
-`linux_net` does not go on to the next command while it cannot carry out the one
-in hand, and the close that would end that client waits behind it like all the
-rest. So keep a relay that anybody can reach apart from what must not stop, in a
-server of its own. On a server that relays nothing such a client holds up nobody
-but itself.
+no send credit. One client that stops reading can then hold up every other
+connection of that server, so give a relay open to the public a server instance
+of its own.
 
-A dynamic route takes its path and what lies below it, whole segments deep:
-`/api` takes `/api` and `/api/x`, not `/apifoo`. A static one takes its path alone,
-unless that is more than `/` and ends in one: `/api/` takes what lies below it,
-and not `/api`.
+Source: `modules/foundation/http/server/proxy.rs`.
 
-## Authority and the route key
+## Application routes
 
-A request names its origin in up to three places — an absolute-form target,
-`:authority` on h2 and h3, `Host` — and `modules/common/http_route_key.rs`
-decides what it names. That core is shared with a load balancer
-through `wave-common`, so the authority this server derives is the one the
-balancer placed the request by: lowercased, one trailing dot stripped, the
-scheme's default port removed, an IPv6 literal kept in its brackets and
-validated as one; the path with dot segments removed and percent-encoding
-normalised (unreserved characters decoded, hex uppercased, `%2F` left a
-`%2F`); the query set aside. `Example.COM:443` and `example.com` under https
-are one origin and never a reason to refuse.
+Handler 11 sends each request to the application on `request_out` and serves
+what it answers on `response_in`. The server is the requester of Fluxor's
+exchange contract.
+[http-applications.md](../../../docs/architecture/http-applications.md) defines
+the records, their ids and the credit in each direction.
 
-What IS refused — answered as malformed, counted as
-`http.requests.host_refused`, never routed on whichever spelling this server
-happened to read, because an intermediary in front of it may have read the
-other:
+| Condition | Result |
+|---|---|
+| `request_out` unwired | 503 |
+| a target past 2048 bytes, fields past 4096, or a head past the record limit | 431 |
+| the application silent for 30 s while it holds the turn | 504 and ABORT `STALLED`, counted in `app_timeouts` |
+| a response marked `HOLD` | the same rule at one hour |
+| the application writes LINK DOWN | 502 for every exchange it holds |
+| a malformed head or field, or a body past its credit | 502, counted in `app_violations` |
 
-- on h2, a `host` field that disagrees with `:authority` (`RST_STREAM
-  PROTOCOL_ERROR`), and `:authority` arriving after a `host` field, which is
-  a pseudo-header after a regular one (RFC 9113 §8.3). A `host` that agrees
-  is folded into the one `host` line the application sees;
-- on h3, the same disagreement as a message error on the stream, and an
-  `:authority` longer than `H3_MAX_AUTHORITY`, which is refused rather than
-  clipped;
-- on h1, a `Host` line that appears twice (`400`; RFC 9112 §3.2), whether or
-  not the two agree: a repeat that looks harmless here may be two values an
-  intermediary in front of this server joined into one line;
-- on any generation, an authority longer than `MAX_ROUTE_HOST` (255 bytes)
-  where the server holds it as a key.
+Once a response has begun, each of these ends the connection or stream instead.
+The client leaving, a refused body and a drain send the application an ABORT.
 
-Non-ASCII and percent-encoded hosts are not canonicalised: IDNA is out of
-this server's scope, and a guess at it would be a second key for the same
-name. A dynamic route (`host=`) is stored in the same canonical spelling, so
-`host=Edge.Local.` matches `Host: edge.local:80`. A `host=` that does not
-canonicalise or whose canonical form does not fit `MAX_DYN_HOST` (64 bytes)
-refuses the whole route and counts it in `http.routes.dropped`, never stores
-it clipped. So does a `path=` longer than `MAX_PATH`, and a store key longer than
-the table holds: any the store itself does (255 bytes), or 64 bytes on an embedded
-target. Dynamic-route hosts are canonicalised against port 80: this
-listener speaks plaintext HTTP/1.1, and a TLS terminator in front of it hands
-over the same bytes.
+A response without a content type is sent as `application/octet-stream`. On
+HTTP/1.1 its length is that of the whole record, else the application's
+`Content-Length`, else the end of the connection. `HEAD` and 304 answers forward
+the application's `Content-Length`. When a response ends before its request
+does, the server stops reading the body: HTTP/1.1 closes the connection, HTTP/2
+resets the stream with `NO_ERROR`, and HTTP/3 asks the peer to stop sending.
 
-## Application fan-out
+### The verified peer
 
-`HANDLER_APP` (route key `app: true`) hands a matched request to a downstream
-graph node on `request_out` and serves what it answers on `response_in`. The
-module keeps HTTP; the application keeps what the request means — the split
-`docs/specification.md` draws.
+With `peer_identity` wired to a mutual-TLS stage, the request head carries the
+fingerprint of the peer's key in its `peer` field. The field is empty for an
+anonymous connection, and always on HTTP/3. An identity counts only when the
+handshake succeeded, the certificate chain validated and the peer proved
+possession of its key.
 
-The module is the REQUESTER of fluxor's exchange contract
-(`abi::contracts::exchange`) and the application its provider. One exchange is
-one request and its response, and both are streamed as records: a HEAD, then
-BODY records while a body continues, each record naming its exchange by a
-14-byte id the module packs (`[origin][0][conn u32][stream u64]`, where
-`stream` is a number no other exchange is given) and the application echoes.
-The HEAD speaks the HTTP binding (`exchange_http`): the method is its verb (a
-CONNECT an OPEN, every other method a CALL), the request's header fields its
-meta, keyed by their lower-case names; the application answers with an outcome
-and the HTTP status as its detail (an answer with no detail is written with the
-outcome's canonical status), and its meta fields become the response's header
-lines. A request body already received whole that fits what the application
-takes inline rides in the HEAD, which then ends the request; a client waiting
-for `100 Continue`, or a body longer than that, has its body follow on the
-application's credit. How much is inline, and how large a record may be, the
-application declares and the composer writes into this module
-(`app_inline_body`, parameter 135, from the application's `inline_body` fact;
-`app_record_limit`, parameter 136, from its `accepts_record`): the smallest of
-every application `request_out` feeds. A body is split into BODY records at the
-record bound, and a request whose head — target, header fields and peer —
-cannot fit it is answered 431 without reaching the application. The composer
-refuses an application that accepts records below 1024 bytes (`record_floor`).
-Every connection on every generation shares the one channel pair, so each
-direction runs on credit rather than on channel backpressure:
+An identity is matched to its connection by the connection's id and the number
+of its TLS session, and is released with the connection. One whose connection
+does not arrive within 30 s is dropped. A rising `peers_unbound` on a listener
+that requires client certificates means requests reach the application without
+the peer they should carry.
 
-- the module forwards request-body bytes only as the application grants them
-  (CREDIT records), and stops reading the connection when the application
-  holds a body back — the transport's window closes on the client, and every
-  other exchange keeps moving;
-- the application sends response-body bytes only up to the credit in the
-  request HEAD plus the CREDIT records the module sends as bytes leave for the
-  peer.
+Source: `modules/foundation/http/server/app.rs`,
+`modules/foundation/http/server/peers.rs`.
 
-Either side ends an exchange early with an ABORT carrying a reason: the module
-when the peer goes, a body is refused, or the server drains; the application
-when it cannot finish. An application whose own backend goes writes LINK DOWN,
-and every exchange it holds without a complete response is answered for it —
-502, or a cut-off response once one began. A response that ends before the request does ends the
-exchange: the module stops reading the body (h1 closes after the response, h2
-resets the stream with `NO_ERROR`, h3 asks the peer to stop sending).
+## WebSocket routes
 
-An application that goes silent for 30 seconds while it holds the turn —
-measured from its last record or credit, so a long upload it keeps crediting is
-never cut off — is answered 504 for it (or the stream ends, mid-response), and
-told so with an ABORT. A response flagged `HOLD`, a watch, runs under an hour
-instead.
+A handshake without version 13 or a key is 400. HTTP/2 and HTTP/3 use extended
+CONNECT (RFC 8441, RFC 9220) and answer 200. An HTTP/2 connection carries one
+WebSocket at a time, and a second CONNECT is refused with `REFUSED_STREAM`.
 
-On h1 a response's length is the record's when it is whole, the application's
-own `Content-Length` when it streams one, and otherwise the connection's end.
-A HEAD response, or a 304, forwards the application's `Content-Length`, which
-is the length the GET would carry. On h2 and h3 END_STREAM ends the body and the
-application's header fields are sent lowercased, without the
-connection-specific ones those generations forbid. On every generation a field
-whose name is not a token, or whose value holds a control byte (CR, LF and NUL
-among them), is not sent and the exchange is answered 502. That goes for
-`content-type` too, which an application may have from whoever stored an object.
+| Close code | Cause |
+|---|---|
+| 1001 | the server drains, the `ws_idle_ms` limit passed, or a newer client took the single seat |
+| 1002 | an unmasked or malformed frame, or an unknown opcode |
+| 1009 | a frame longer than the receive buffer |
+| 1011 | no worker holds the session |
+| 1013 | the client held up other clients' frames for one second, or no seat is free for an HTTP/3 tunnel |
 
-Record layouts, correlation, backpressure and streaming are documented in
-[`docs/architecture/http_multiconn.md`](../../../docs/architecture/http_multiconn.md).
-The two edges are framed, so the build gives each a mailbox of its own; a graph
-wires `http.request_out -> app.request_in` and `app.response_out ->
-http.response_in` and nothing else.
+With `ws_multi_client` at 0, a fan-out route has one HTTP/1.1 client and a new
+one displaces it. Handler 5 then keeps the last burst of frames and replays it
+to the next client; a burst begins after 50 ms of quiet. HTTP/2 and HTTP/3
+clients receive no replay. With `ws_multi_client` at 1, frames are addressed to
+connections, any number of clients may be open, and nothing is replayed.
 
-Behind the `app` feature, so the `web` variant does not carry it — an rp2350
-serving h1 from config should not pay for a handler that forwards to a module it
-does not run.
+An envelope is at most 8192 bytes. One that cannot be delivered is dropped and
+counted in `ws_envelopes_dropped`.
 
-### Who is calling
+On an application route the WebSocket is the application's: the request carries
+the verb `WS_CONNECT`, a 200 accepts it, and the bytes that follow are the body
+of the exchange.
 
-A TLS handshake establishes who the peer is. The request that follows is where
-an application decides what that peer may do, and the two facts arrive on
-different channels: the identity on `peer_identity`, the request on the
-transport. Joining them is this module's job.
+### Admission
 
-When `peer_identity` is wired and a handshake verified the peer, the request
-HEAD carries the peer's key fingerprint in its `peer` field; it is empty for an
-anonymous connection.
+Handler 12 sends the upgrade to `ws_admit_out` and answers only when a decision
+for that connection arrives on `ws_admit_in`. An accept may name the
+subprotocol. A refusal carries a status, 403 when it is 0, and a reason. Any
+decision other than an explicit accept refuses. An upgrade undecided after 30 s
+is 503.
 
-A field of the record rather than a synthetic header such as
-`X-Forwarded-Client-Cert`: a header is forgeable by the client unless the
-server strips every copy of it first, and one missed strip promotes an
-anonymous caller to whoever it claims to be. The record sits in a structure the
-client cannot reach.
+The request carries up to 256 bytes of path, 1024 of headers and 256 of offered
+subprotocols, each cut at its length. The decision carries up to 64 bytes of
+subprotocol and 128 of reason.
 
-An identity binds only for a handshake that succeeded, whose certificate chain
-validated, and whose peer proved possession of the key. A certificate that was
-merely presented is a different fact from a peer that was authenticated.
+Any number of upgrades may wait and be decided in any order. One question is
+open for each connection id: an upgrade on an id whose last question is
+unanswered waits for that answer, for up to 60 s, and the answer is discarded.
+The application must therefore answer every request, including one whose client
+has left, within a minute.
 
-The identity is held against the connection's session, by the connection's id
-and the number `tls` gave the session on it. It arrives once per handshake, on a
-channel of its own, so it may be read before the accept it belongs to or after
-the connection has ended, and by then the id may be another client's. The number
-tells the two apart. An identity is released when its connection ends, and one
-whose connection has not come within 30 s is dropped.
+`ws_event_out` reports `opened` once the upgrade is on the wire and `closed`,
+with its origin and code, once the connection has ended. Up to 8 events wait for
+room; past that they are dropped and counted in `ws_events_dropped`.
+[http-applications.md](../../../docs/architecture/http-applications.md) gives
+the record layouts.
 
-Wire nothing and every request is anonymous. The `peers_unbound` counter is the
-signal that something in between is wrong: non-zero on a listener configured
-for mutual TLS means callers are reaching the application anonymous, which
-nothing at request level shows — the request succeeds, and the application
-simply never learns who made it.
+Source: `modules/foundation/http/server/ws.rs`, `modules/common/ws_admit.rs`.
 
-## The client as an exchange provider
+### Session anchor
 
-The `exchange` and `h1_exchange` variants make the client a PROVIDER of the
-exchange contract: a requester writes request records on `request_in`, the
-client performs each as an HTTP request, and answers on `response_out` under
-the requester's own exchange id. `client/provider.rs` states the conventions in
-full; in short:
+With `ctrl_out` wired, the server can move a WebSocket session from one worker
+to another while the client stays connected. `ctrl_*` and `ws_*` serve the first
+worker, `ctrl2_*` and `ws2_*` the second. The anchor needs `ws_multi_client` at
+1, does not accept a handler 5 route, and needs `session_drain_ms` under half of
+`ws_idle_ms` when that is set; otherwise construction is refused.
+[session-continuity.md](../../../docs/architecture/session-continuity.md)
+describes the exchange.
 
-- **The request.** `method` is `METHOD_GET` … `METHOD_OPTIONS`; `CONNECT`,
-  `PUBLISH` and anything else are answered 400, as are the `BROADCAST`,
-  `WEBSOCKET` and `WEBTRANSPORT` flags. `HOLD` asks for a HELD exchange — a
-  watch, an event stream — which its origin ends: its answer is marked
-  `HOLD | MORE`, and once its head has come no whole-exchange deadline
-  (`client_total_ms`) cuts it short (over HTTP/2 and HTTP/3 not
-  `client_stall_ms` either: PING, and the QUIC transport's own idle limit, tell
-  a quiet origin from one that is gone). `target` is the request target,
-  `/path[?query]`, sent verbatim (empty means `/`). `headers` are `name:
-  value\r\n` lines sent as given — `content-type` among them — and must be
-  well-formed field lines naming no field this client frames the request with
-  (`connection`, `keep-alive`, `transfer-encoding`, `te`, `trailer`, `upgrade`,
-  `proxy-connection`, `expect`), or the request is answered 400 before any
-  connection opens. A `content-length` must equal the body's length; the
-  client writes its own. The body rides inline in the HEAD or follows in BODY
-  records under the credit the client grants at once for the rest of its
-  bound, and the request is performed once it is whole.
-- **Where it goes.** With `authority` set the client is PINNED: every request
-  is dialled there and sent with it as `Host` / `:authority`, and a request
-  whose `host` header names anything else (compared case-insensitively) is
-  answered 400. With `authority` empty the client is OPEN: each request's
-  `host` header names the `host[:port]` dialled and sent; a request without one
-  is 400, one past 128 bytes 413. An authority naming no port is dialled on
-  `default_port` and sent as written, so a requester puts the URL's authority
-  in `host` verbatim.
-- **The answer.** A response HEAD with the origin's status verbatim, its
-  `content-type` in the content-type field, and its header block without the
-  fields that framed it on the wire (`connection`, `keep-alive`,
-  `transfer-encoding`, `te`, `trailer`, `upgrade`, `proxy-connection`;
-  `content-length` stays). The body follows inline and in BODY records, never
-  past the requester's `resp_credit` plus its CREDIT grants; a response whole
-  in one read is answered in one HEAD.
-- **Refusals the client raises itself.** 400 for a request it will not perform,
-  413 past its bounds (path 1024, headers 1024, body 8192 bytes), 502 for an
-  origin that answers with something that does not parse or an open client's
-  failed connection, 503 while its request queue is full or it drains, 504
-  for a deadline, the wait for its turn included. After the HEAD has gone a failure is an ABORT.
-- **LINK.** A pinned client's origin is its backend link. A connection that
-  cannot be opened, or drops before a response completes, is reported LINK
-  DOWN instead of an answer: everything the client holds is unknowable, and
-  the requester issues it again after LINK UP. Every time the client drops an
-  exchange that way it says DOWN — also when the link was already down: a
-  request taken after the last DOWN, whose own dial then fails, was not
-  covered by it. A dial a session stage in front refuses — a failed handshake
-  (`REFUSED`), an identity not yet certified (`RETRY`) — is the link's
-  like any other. The client probes the origin itself — 1 s, doubling with
-  each failure to 30 s — and reports LINK UP once a connection opens, always
-  after any DOWN still owed. Over HTTP/3 the link is the QUIC session the
-  transport announces, and the transport dials the next one (`redial_ms` on
-  `quic`); a session its server is retiring (GOAWAY) is closed after the answer
-  in hand and is not reported DOWN.
-- **Concurrency.** Over HTTP/1.1 one request is performed at a time. Over
-  HTTP/2 up to 16 exchanges share one connection, one stream each, fewer when
-  the origin's `SETTINGS_MAX_CONCURRENT_STREAMS` says so (below). Behind them
-  up to `request_queue` (tag 134; 64 on aarch64, 4 on the MCUs) request HEADs
-  wait their turn in the order they came, in 2 KiB of heap each (and room for
-  one whole-record HEAD besides) taken when `request_in` is wired. A waiting request holds its head alone: the credit
-  for its body is granted only when it is next, so its body is sent only
-  then, straight into the fields it is performed from. A HEAD past the queue
-  is answered 503 (or, while nothing in flight could be waiting on a record
-  behind it, left on the channel); one that waits past its `client_total_ms`
-  (`connect_timeout_ms` when that is 0) is answered 504 unperformed. A
-  requester ABORT ends its exchange — over HTTP/1.1 by closing
-  the connection under it, over HTTP/2 and HTTP/3 by resetting its stream — and nothing
-  more is written for it. Drain answers what is held 503 (or ABORTs a
-  response under way) and reports done once nothing is owed. Requests are
-  never replayed automatically.
-- **Which generation.** A connection speaks the protocol the session stage in
-  front negotiated for it (TLS ALPN, reported on `MSG_CONNECTED`): `h2` opens
-  HTTP/2 on it, `http/1.1` sends HTTP/1.1, whatever `protocol` says — the
-  origin agreed to that protocol on that connection. With nothing negotiated
-  (plain TCP), `protocol` decides: 1 is HTTP/2 by prior knowledge (h2c). The
-  choice is `client::generation_for`, and the protocol last negotiated is the
-  one the next connection is expected to speak.
+Source: `modules/foundation/http/server/session.rs`.
 
-The fluxor debug stack's OTLP export (`../fluxor/stacks/debug.toml`) is this provider
-behind `exchange_poster`, pinned to the collector's authority.
+## Connection lifetime
 
-## HTTP/2 client streams
+The server closes a connection that waits on its peer for longer than the limit
+of its phase. The header limit runs from the moment the wait began, so a head
+that arrives slowly is bounded in total. Every other limit runs from the last
+progress: a byte from the peer, a byte the transport took, or a completed
+response. Limits are in milliseconds and 0 disables one.
 
-`client/h2_streams.rs` carries the exchange provider's HTTP/2. One connection
-to the origin holds a stream per exchange, ids odd and increasing; a
-connection whose ids run out, that the origin sends GOAWAY on, or that an
-open client needs for another authority opens no more streams, and closes
-once its last one has ended.
+| Waiting for | Limit | Default | Counter |
+|---|---|---|---|
+| a complete request head, from the accept or the first byte of the next request | `header_timeout_ms` | 10 000 | `conns_timeout_header` |
+| the next request, on a kept connection or an HTTP/2 or HTTP/3 session with no stream open | `keepalive_idle_ms`; `pressure_idle_ms` if shorter, once three quarters of the slots are taken | 60 000; 2 000 | `conns_timeout_idle` |
+| a request body, room for a response, a relay | `stall_ms` | 15 000 | `conns_timeout_stall` |
+| a WebSocket frame, on HTTP/1.1 or HTTP/2 | `ws_idle_ms` | 0 | `conns_timeout_idle` |
+| room for the CLOSE of an HTTP/1.1 WebSocket | the shorter of `stall_ms` and the keepalive limit | | `conns_timeout_stall` |
 
-- **Flow control.** A stream's receive window is its requester's credit: the
-  client advertises `SETTINGS_INITIAL_WINDOW_SIZE = 0` and opens each stream's
-  window by WINDOW_UPDATE as far as its requester has granted. The origin
-  never sends a stream more than its requester takes, so every DATA byte is
-  forwarded as it arrives — a frame of any length streams through — and a
-  requester that stops reading holds back its own stream and no other. The
-  connection's window is opened to 1 MiB and refilled as it is spent. Request
-  bodies go out under the origin's stream and connection windows and its
-  `SETTINGS_MAX_FRAME_SIZE`.
-- **Per-stream ends.** RST_STREAM answers its exchange alone: 503 for
-  `REFUSED_STREAM` (never processed, safe to repeat), 502 otherwise, ABORT
-  `PEER_GONE` once its head has gone. GOAWAY answers the streams past its last
-  id 503 and lets the earlier ones finish.
-- **Waiting.** Up to the stream limit, requests open streams as they arrive,
-  and up to `request_queue` more wait behind them; past that a request is
-  answered 503, as over HTTP/1.1. While no stream is open — the connection
-  still being dialled — and the queue is full, requests wait in the channel
-  instead of being refused, so the burst a requester opens with reaches the
-  connection whole.
-- **Deadlines.** `client_header_ms` bounds the wait for a stream's head,
-  `client_total_ms` its whole exchange, `client_stall_ms` a response whose
-  window is open and whose origin sends nothing; each answers that stream 504
-  (an ABORT `STALLED` after its head) and resets it. A held exchange is
-  bounded only until its head. A connection carrying streams that has been
-  silent for `client_stall_ms` is sent a PING, and is lost if that goes
-  unanswered as long again.
-- **A lost connection.** On a pinned client it is LINK DOWN for every stream
-  on it and every request held; an open client answers each stream 502, or
-  ABORT once its head has gone.
-- **Scope.** HPACK static table and literals, no dynamic table
-  (`SETTINGS_HEADER_TABLE_SIZE = 0`); no CONTINUATION, so a response header
-  block is one HEADERS frame of at most the 8 KiB receive buffer; no push.
-  Trailers end the answer and are not carried. Requests are `https` when a
-  session stage negotiated the protocol, `http` otherwise.
+How the connection ends depends on the generation:
 
-The one-shot param client (`protocol: 1` without `request_in`) keeps its
-single stream in `client/h2.rs`, with the WebSocket and gRPC bootstraps.
+- An idle HTTP/2 or HTTP/3 session, and an HTTP/2 connection on which nothing
+  moves, is sent GOAWAY and closed.
+- One stalled HTTP/2 stream on an otherwise busy connection ends alone: 408 when
+  its request is incomplete and no answer has begun, and a reset otherwise.
+- An HTTP/3 stream past `header_timeout_ms` or `stall_ms` is 408, or a reset
+  once its answer has begun. `header_timeout_ms` also covers the client's
+  SETTINGS. An application that does not take the request within `stall_ms` is
+  503.
+- A silent WebSocket is pinged at half of `ws_idle_ms` and closed with 1001 at
+  the whole. Over HTTP/3 only the QUIC idle timeout applies.
 
-## HTTP/1 client response framing
+A wait on the application, the file provider or an admission decision is outside
+these limits and has its own. A connection whose bytes may be waiting behind
+another's on the inbound channel has its clock restarted.
 
-Response heads are bounded to 2048 bytes. The client accepts up to 16
-informational responses before a final response, streams Content-Length and
-chunked bodies, and completes an unframed body only at EOF. Truncated bodies,
-malformed or conflicting framing, unsupported transfer codings and malformed
-trailers fail the exchange. HEAD, 204 and 304 complete at their bodyless framing
-boundary. A full output channel retains both decoded and unread transport bytes.
+An accept that finds no free slot takes the slot of the connection idle for
+longest: one between requests, or one whose head has been arriving for over a
+second. It is counted in `conns_evicted_idle`.
 
-The client uses separate wall-clock deadlines: `client_header_ms` (15000) is
-absolute from request transmission to a final response head, `client_stall_ms`
-(15000) bounds lack of byte progress, and `client_total_ms` (60000) bounds the
-whole request including connect and blocked output. Zero disables an individual
-limit. A trickled header does not restart its head deadline.
+### The shared inbound channel
 
-## HTTP/1 client connections
+All connections of a server arrive on `net_in` in order, so one that is not read
+delays the rest. [http-server.md](../../../docs/architecture/http-server.md)
+describes how the server reads ahead. These are the effects a peer can see:
 
-The client speaks HTTP/1.1. `Host:` is the authority of the connection in
-hand, verbatim. `method` (parameter 113) takes the HTTP binding's method codes
-(`exchange_http::method`), and defaults to GET.
+| Peer | Effect |
+|---|---|
+| sends requests and does not read the answers | its later HTTP/1.1 requests are dropped, and the connection closes after the answer in hand |
+| does the same on HTTP/2 or a WebSocket, or with a request body unfinished | reset after 250 ms |
+| pipelines requests behind an unfinished answer | the later requests are dropped after 250 ms and the connection closes after the answer |
+| sends on before its upgrade is answered | reset after 250 ms |
+| keeps other connections waiting until the channel may hold data over four seconds old | reset, after one second in which it took nothing or two seconds in all |
+| fills its receive buffer for any other reason | reset at `stall_ms` |
 
-An open client keeps one connection and parks one more for the authority it
-was opened for, so alternating between two origins does not redial each time;
-a request for a third authority sets the one in hand aside and dials anew.
+The four-second rule protects connection ids: the transport may reuse the id of
+a closed connection five seconds after the close is read. The server assumes the
+channel is that old when it has not run empty in that time and has moved less
+than 80 KiB (10 KiB on a Pico). An upload that its application or backend takes
+at less than about 20 KB/s (2.5 KB/s on a Pico) can therefore be reset once it
+exceeds what the server reads ahead: 1.5 MiB across all connections, and nothing
+on a Pico. The same holds for a relayed answer read as slowly.
 
-`client_keep_alive` (parameter 114, default 0) lets one connection to an origin
-serve exchanges in sequence. Only a complete, reusable response returns its
-connection to that bounded pool; a peer close, an idle expiry
-(`client_stall_ms`), a failure and a drain each retire it. A request is never
-replayed automatically, so a connection that dies mid-exchange fails that
-exchange rather than repeating a side effect. With keep-alive off, the client
-closes at completion.
+Leave the `buffer_bytes` of the edges between the transport and this module at
+their defaults, since larger ones hold more than the rule allows for. Under
+Fluxor's `linux_net`, keep `write_buf_kib` at its default of 256 or above when
+clients send without pause while they read.
 
-## HTTP/3 client requests
+Source: `modules/foundation/http/server/lane.rs`,
+`modules/foundation/http/server/ahead.rs`.
 
-An HTTP/3 request is composed from the same `path`, `body`, `authority` and
-`method` parameters — or from a requester's request, its header lines sent as
-fields with lowercased names — and the head/stall/total deadlines apply
-unchanged. A configured field too large for its buffer fails the request rather
-than being truncated.
+## Draining
 
-HEADERS and DATA are split to the mux provider's send bound and retained across
-a refusal, with FIN following the complete body. Response DATA streams through
-bounded staging independently of frame length, while a response header block
-stays capped at 1024 encoded bytes. Status, Content-Length, informational
-responses, trailers, stream identity, FIN, reset and session closure are all
-validated before an exchange completes. CONNECT is rejected: a tunnel needs an
-interface of its own, and answering it on the request path would give a caller
-a tunnel that silently is not one.
+On a drain the server takes no new connection or stream, finishes the work it
+has accepted, and reports itself done when none is left.
 
-One request is performed at a time, each on a stream of its own. The transport
-moves its receive windows only for bytes the client says it has taken, and
-carries three streams of the client's at once, so the client credits every byte
-it reads — of the server's control and QPACK streams too — and ends both halves
-of a stream it leaves before the server has: a request given up on, an answer
-that is over before the whole request was sent, an open that is answered late.
-A server that breaks the protocol has its session closed with the matching
-code; one that refuses a request unread (`H3_REQUEST_REJECTED`, or a GOAWAY
-below its stream) leaves the requester a 503, which is safe to send again.
+| Open at the drain | Ending |
+|---|---|
+| an HTTP/1.1 connection between requests | closed |
+| an HTTP/2 connection | GOAWAY naming the last stream taken; closed when none is open |
+| an HTTP/3 session | GOAWAY naming the first request it will not take, once no stream is open, then closed |
+| a WebSocket | closed with 1001 |
+| a WebSocket of an application, over HTTP/2 or HTTP/3 | the stream ends, and the application receives ABORT `DRAINING` |
+| a dial not yet answered | waited for, and its connection closed |
 
-## Declared deviations
+QUIC delivers what was written before the close for up to ten seconds. A client
+that drains answers what it holds with 503, or ABORT once a response has begun.
 
-- **`bytes=500-499` returns 416** where RFC 7233 §3.1 says an unsatisfiable-looking
-  range whose first-byte-pos exceeds last-byte-pos should be ignored (→ 200).
-  Preserved from the origin rather than corrected.
-- **An HTTP/1.1 request without a `Host` is served**, by the routes that ask
-  for none, where RFC 9112 §3.2 asks for a 400. It names no other server than
-  this one, so there is nothing two readers could take it for. A proxy route
-  does refuse it.
+## The client
 
-## HTTP/3 — what exists and what does not
+A client whose `request_in` is unwired performs the request its parameters
+describe, writes the response body to `body_out`, and finishes. A client with
+`request_in` wired (`exchange` and `h1_exchange`) serves requests until it is
+drained.
 
-**What exists:**
+`protocol` selects HTTP/1.1 (0) or HTTP/2 by prior knowledge (1), and `h3` at 1
+selects HTTP/3. An exchange provider follows the TLS stage instead when that
+negotiated `h2` or `http/1.1`. A single HTTP/1.1 request fails on a connection
+that negotiated `h2`.
 
-- the frame layer — varint type/length framing, truncation, grease types, and
-  request-stream frame legality (RFC 9114 §7.1);
-- QPACK — the static table, the prefixed-integer codec, block prefix, and field
-  lines including **Huffman-coded names and values** (RFC 9204 §4.1.2 reuses the
-  RFC 7541 table, shared with HPACK as `modules/common/huffman_core.rs`);
-- the **request header section decoder** — pseudo-header extraction with the
-  RFC 9114 §4.3 message rules enforced (mandatory pseudo-headers, no repeats, no
-  pseudo after a regular field, lowercase field names), a bounded path, and
-  `content-length`;
-- RFC 9220 extended CONNECT recognition (`:protocol: websocket`);
-- the **response encoder** — QPACK field section plus HEADERS/DATA framing, all
-  or nothing;
-- per-frame request-stream ingest returning headers, a DATA payload range, or an
-  RFC 9114 §8.1 error code. A HEADERS frame has to fit `H3_RECV_BUF` (6 KiB,
-  1.5 KiB on the MCUs), or its stream ends with `H3_EXCESSIVE_LOAD`; one field
-  too long to decode is 431 where an application would have been given it;
-- **dispatch** — a decoded request matched against the module's real route table
-  and a `HANDLER_STATIC` route rendered from the same body pool h1 and h2 serve
-  from, with the route's own content type, and a self-rendered 404 on a miss.
+`authority` is the one address of the client: where it connects, and what it
+sends as `Host` or `:authority`. It is `host[:port]` with a DNS name, an IPv4
+address or a bracketed IPv6 literal. `default_port` is dialled when the
+authority names no port, and does not change what is sent: behind `tls`, set it
+to 443. An HTTP/3 client needs an `authority`.
 
-- the **stream-multiplexed pump** — `pump_stream_in` / `pump_next_out` over
-  `[stream_id u64][flags][len u16][payload]` records, the same envelope
-  `ws_stream` uses to multiplex WebSocket frames. Sixteen request slots on
-  aarch64 and four elsewhere, shared by all sessions, each with its own
-  accumulator and response buffer. They take turns to send, and a stream past
-  the last slot is refused with `H3_REQUEST_REJECTED`, which is safe to send
-  again.
+| Bound | One request from parameters | Exchange provider |
+|---|---|---|
+| Path | 128 bytes | 1024 bytes |
+| Request headers | none | 1024 bytes |
+| Request body | 256 bytes | 8192 bytes |
+| Response head | 2048 bytes, 1024 over HTTP/3 | the same; one HEADERS frame of 8 KiB over HTTP/2 |
 
-**How it is wired:** Fluxor's `quic` surfaces h3 request streams over the `mux`
-contract — an `h3` ALPN is all it takes, since the transport has no responder of
-its own to displace; `http` with `h3 = 1` consumes them on its
-ordinary `net_in`/`net_out` (mux opcodes are disjoint from net_proto's, so one
-channel pair carries both). The full path interoperates with **aioquic**.
+With `protocol` at 1, `websocket` opens a WebSocket by extended CONNECT and
+`grpc` sends `request_body`, already length-prefixed, as a unary gRPC call. A
+`grpc-status` other than 0 fails the request. The WebSocket sends what arrives
+on input 1 as text frames and writes received payloads to `body_out`; with input
+1 unwired it closes after the first reply. Both options apply only to the
+request from parameters. For a WebSocket client over HTTP/1.1 use
+[`websocket`](../websocket/README.md).
 
-The HTTP/3 state — the server's stream and session tables, or the client's
-exchange state — is taken from the heap at construction, and only when `h3` is
-1 (anything past 1 is refused). The composer charges it to exactly those
-instances through the manifest's `heap_per_param` term on tag 100
-(`H3_HEAP_BYTES`: 193 104 B on aarch64, 21 584 B on the MCUs); an instance that
-never speaks HTTP/3 carries none of it, in its state or its heap.
+### Responses
 
-**Handlers served over h3:** `HANDLER_STATIC` and `HANDLER_TEMPLATE`, with the
-content type of the route, or HTML where it names none, as on every version. A
-route whose page comes from a `source:` is 501 over h3. Templates
-go through the *same* renderer h1 and h2 use — `render_template_route_into`,
-which is `render_template_into` with its two connection-scoped dependencies
-(which route, how far through the body) lifted into parameters. HTTP/1 and
-HTTP/2 pass their per-connection slot; HTTP/3 passes its per-STREAM slot,
-because it multiplexes and a connection-scoped cursor would interleave two
-responses into each other. A template that does not fit the scratch is refused,
-never truncated — a truncated page renders, looks complete, and is missing
-whatever came after the cut.
+An HTTP/1.1 body is framed by `Content-Length`, by chunks, or by the end of the
+connection. `HEAD`, 204 and 304 have none. Up to 16 informational responses may
+precede the final one. A truncated body, conflicting framing, an unknown
+transfer coding, a malformed trailer, or bytes after the end of the response
+fail the request. HTTP/2 and HTTP/3 trailers end the answer and are not carried.
 
-**WebSocket over HTTP/3 (RFC 9220)** is served too. An extended CONNECT
-(`:method CONNECT`, `:protocol websocket`) on a `HANDLER_WEBSOCKET` route is
-answered with a bare 200 — no `Sec-WebSocket-Accept`, which is an HTTP/1
-handshake header with no meaning here (RFC 8441 §5.1) — and the stream becomes a
-tunnel carrying RFC 6455 frames inside h3 DATA frames. The frame layer is
-`wire::ws`, unchanged: it is transport-agnostic, which is why WebSocket did not
-have to be written a third time.
+An HTTP/3 server that breaks the protocol has its session closed with the
+matching code. One that refuses a request unread, by `H3_REQUEST_REJECTED` or a
+GOAWAY below its stream, gives the requester 503.
 
-What *was* new is the lifecycle, and it is the reason this took a separate
-piece of work: a request slot is released the moment its response drains, and a
-tunnel must outlive the 200 that opened it. Client frames must be masked
-(RFC 6455 §5.3), PING draws a PONG, and CLOSE ends the tunnel. A frame may be as
-long as over HTTP/1.1, header and all (`RECV_BUF_SIZE`), and a longer one is
-closed with 1009. Frames that have nowhere to go yet are held and not given back
-as credit, which is what holds the client back.
+### The exchange provider
 
-A fan-out or session route's tunnel takes a seat in the connection table, under an
-id of its own, so workers see it as they see any other client. The ids count up,
-so what a worker still has to say to a client that has gone does not reach the
-next one. With no seat free the tunnel is closed with 1013. An application route's tunnel is the application's: the request
-goes to it with the verb `WS_CONNECT`, its 200 accepts, and what follows either way
-is the body of that exchange.
+A request record is a `CALL` with a method from `GET` to `OPTIONS`:
 
-**File and proxy routes over h3** are handed to the application, their HEAD
-carrying the HTTP binding's `:route` field (`file` or `proxy`), when one is
-wired to `request_out`: those handlers
-thread more than a cursor through `server::cur_slot_mut` — file handles, relay
-connection state — and a graph that wants them over h3 serves them downstream.
-With no application wired, dispatch answers **501** and names the handler: not
-a 404 (the route exists), not a 500 (nothing failed), not a stream reset
-(nothing is wrong with the connection). `http.h3.handler_unavailable` counts
-it, so the mismatch is visible to whoever configured the route and not only to
-the client that hit it. An admission route is served over HTTP/1.1 alone, and
-answers 501 here too.
+- `target` is `/path[?query]`, sent as written. Empty means `/`.
+- Fields are sent as header lines. `host` selects the authority. A
+  `content-length` must equal the length of the body.
+- The body rides in the head or follows on credit. The request is performed when
+  the body is whole.
+- `HOLD` marks a watch. It is answered `HOLD | MORE` and its origin ends it.
 
-**Application routes over h3** are exchanges like h1's and h2's. Request DATA
-is held per stream and acknowledged to the transport only as it is forwarded,
-so the peer's QUIC flow control is the backpressure; bytes on any other route
-are acknowledged as they are read and dropped.
+With `authority` set, every request goes to that address and a `host` naming
+another is 400. With it empty, each request's `host` names where it goes, and
+the client keeps the connection in use and one more.
 
-There is no second implementation to reconcile with: Fluxor's `quic` carries
-no QPACK and no HTTP/3 responder of its own, so QPACK exists once in the
-stack, here. See `docs/architecture/http3-ownership.md`.
+The answer carries the origin's status and its fields, `content-length` among
+them, without `connection`, `keep-alive`, `transfer-encoding`, `te`, `trailer`,
+`upgrade` and `proxy-connection`. The body follows within the requester's
+credit.
 
-## WebSocket admission
+| Status raised by the client | Cause |
+|---|---|
+| 400 | another operation or method, `BROADCAST`, a malformed target or field, a missing, repeated or foreign `host`, a wrong `content-length`, or a field the client writes itself: those listed above and `expect` |
+| 413 | a path, header block, body or `host` past its bound |
+| 502 | an answer that does not parse, or a failed connection of a client without `authority` |
+| 503 | the queue is full, the client drains, or the origin refused the request unread |
+| 504 | a deadline passed, the wait in the queue included |
 
-A route using the admission handler does not grant its own upgrade. The
-request is reported on `ws_admit_out` — connection id, path, headers and
-requested subprotocols — and the 101 is composed only when a decision naming
-that connection arrives on `ws_admit_in`. An accept may name the subprotocol to
-echo; a refusal carries an HTTP status and a bounded reason.
+After the head has gone, a failure is an ABORT. Requests are never replayed.
 
-The distinction that matters is when. A gate downstream of a completed upgrade
-can refuse to act on frames, but the socket is already open and the peer already
-believes it is talking to the application. Here nothing downstream ever sees a
-frame from a connection it did not admit.
+**LINK.** A client with an `authority` reports a connection that cannot be
+opened or drops early as LINK DOWN, in place of an answer. It covers every
+exchange the client holds, and the requester issues them again after LINK UP.
+The client probes the origin after 1 s, doubling to 30 s, and writes LINK UP
+when a connection opens. Over HTTP/3 the link is the QUIC session, which the
+transport redials.
 
-`ws_event_out` carries what happened rather than what was asked for: `opened`
-once the upgrade is on the wire, and `closed` once the connection has actually
-ended, with its origin and close code. A connection that never opened owes no
-closure.
+**Queue.** Up to `request_queue` request heads wait in order. A waiting request
+is granted no body credit. One that waits past `client_total_ms`, or
+`connect_timeout_ms` when that is 0, is 504. While nothing in flight could be
+waiting on a later record, a full queue leaves requests on the channel instead
+of refusing them.
 
-Any number of upgrades may wait at once, and they may be decided in any order. An
-upgrade that has waited 30 s is refused with a 503, whether the application did
-not decide it or never took the request. Any decision byte that is not an
-explicit accept refuses.
+**HTTP/2.** One connection carries up to 16 exchanges, fewer when the origin's
+`SETTINGS_MAX_CONCURRENT_STREAMS` says so. The receive window of a stream is its
+requester's credit, so a requester that stops reading delays no other. A stream
+the origin resets is 503 for `REFUSED_STREAM` and 502 otherwise. GOAWAY gives
+503 to the streams past its last id. A connection that carries streams and is
+silent for `client_stall_ms` is pinged, and is lost when the ping goes
+unanswered for as long again.
 
-A decision names its connection by the id alone, and the transport may give the
-id of a client that has gone to the next one. So one question is out for each id
-at a time: an upgrade on an id whose last question has no answer yet waits for
-that answer, which is then dropped, or for a minute, whichever comes first. An
-application therefore answers every request it takes, also one whose client has
-gone, and answers it within a minute.
+**Reuse.** With `client_keep_alive` at 1, an HTTP/1.1 connection serves further
+requests to the same authority until its peer closes it, it is idle for
+`client_stall_ms`, or a request fails. An ABORT from the requester closes the
+HTTP/1.1 connection, or resets the stream on HTTP/2 and HTTP/3.
+
+Source: `modules/foundation/http/client/provider.rs`,
+`modules/foundation/http/client/h2_streams.rs`.
+
+## Ports
+
+Indices are per direction. Every port except `net_in` and `net_out` is optional.
+Input indices 4, 5 and 13 and output indices 4, 5 and 12 are unused.
+
+| Port | Index | Direction | Content type | Carries |
+|---|---|---|---|---|
+| `net_in` | 0 | in | `NetProto` | transport events: `net_proto` for HTTP/1.1 and HTTP/2, `mux` for HTTP/3 |
+| `variables` | 1 | in | `FmpMessage` | server: template variables. Client: outbound WebSocket payload. |
+| `file_data` | 2 | in | `OctetStream` | items for `file`, `stream` and `source`; the producer serves `stream_select` |
+| `ws_in` | 3 | in | `WsFrame` | frames to WebSocket clients |
+| `response_in` | 6 | in | `ExchangeResponse` | the application's answers |
+| `ws_admit_in` | 7 | in | `OctetStream` | admission decisions |
+| `request_in` | 8 | in | `ExchangeRequest` | requests for the client to perform |
+| `peer_identity` | 9 | in | `OctetStream` | verified peers from the TLS stage |
+| `ctrl_in` | 10 | in | `OctetStream` | session control from the first worker |
+| `ctrl2_in` | 11 | in | `OctetStream` | session control from the second worker |
+| `ws2_in` | 12 | in | `WsFrame` | frames from the second worker |
+| `net_out` | 0 | out | `NetProto` | transport commands |
+| `body_out` | 1 | out | `OctetStream` | client: the response body |
+| `ws_out` | 2 | out | `WsFrame` | frames from WebSocket clients |
+| `ctrl_out` | 3 | out | `OctetStream` | session control to the first worker |
+| `request_out` | 6 | out | `ExchangeRequest` | requests to the application |
+| `ws_admit_out` | 7 | out | `OctetStream` | upgrades awaiting a decision |
+| `ws_event_out` | 8 | out | `OctetStream` | WebSocket opened and closed events |
+| `response_out` | 9 | out | `ExchangeResponse` | the client's answers, and LINK |
+| `ctrl2_out` | 10 | out | `OctetStream` | session control to the second worker |
+| `ws2_out` | 11 | out | `WsFrame` | frames to the second worker |
+
+Exchange records and WebSocket envelopes are at most 8192 bytes. The application
+on `request_out` must accept records of at least 1024. The route, listener and
+session tables need no port: the module reads them from the store.
+[protocol-surfaces.md](../../../docs/architecture/protocol-surfaces.md) defines
+the content types.
+
+## Parameters
+
+Ids 4, 92 to 99, 101, 103, 120 and 121 are unassigned.
+
+### Common
+
+| Id | Name | Type | Default | Meaning |
+|---|---|---|---|---|
+| 0 | `mode` | `u8` | 0 | 0 server, 1 client |
+| 100 | `h3` | `u8` | 0 | 1 speaks HTTP/3. A larger value is refused, and a variant without `h3` fails. |
+| 8 | `host_tcp` | `u8` | 0 | 1 sends whole frames where the transport segments them. Used outside aarch64. |
+| 133 | `connect_timeout_ms` | `u32` | 10000 | time for a dial, redials included; 0 means the default |
+
+### Server
+
+| Id | Name | Type | Default | Meaning |
+|---|---|---|---|---|
+| 1 | `port` | `u16` | 80 | listening port |
+| 2 | `body` | `str` | empty | body of route 0, or of `/` when there is no route |
+| 90 | `routes_prefix` | `str` | empty | store prefix of the dynamic routes, up to 64 bytes. Needs `dyn_tables`. |
+| 91 | `listeners_prefix` | `str` | empty | store prefix of the listeners, up to 64 bytes. Needs `dyn_tables`. |
+| 130 | `table_volume` | `str` | empty | store the tables are read from, such as `platform`; empty is the graph's default. Refused past 64 bytes. |
+| 131 | `fs_root` | `str` | empty | directory served behind the routes. Ignored without the `fs_root` feature. |
+| 102 | `h2_max_streams` | `u8` | 0 | HTTP/2 streams on a connection, 1 to 16; 0 is 16. A larger value is refused. |
+| 104 | `header_timeout_ms` | `u32` | 10000 | limit on a request head |
+| 105 | `keepalive_idle_ms` | `u32` | 60000 | limit between requests |
+| 106 | `pressure_idle_ms` | `u32` | 2000 | the same, when slots run short |
+| 107 | `stall_ms` | `u32` | 15000 | limit without progress |
+| 108 | `ws_idle_ms` | `u32` | 0 | limit on a silent WebSocket |
+| 115 | `ws_multi_client` | `u8` | 0 | 1 addresses fan-out frames to many clients |
+| 135 | `app_inline_body` | `u32` | 8192 | body bytes the application takes in the head; written by the composer |
+| 136 | `app_record_limit` | `u32` | 8192 | longest record the application accepts, 1024 to 8192; written by the composer |
+
+### Routes
+
+Route `N` is 0 to 7, of which a Pico holds the first four. Its parameters are
+`route_N_<name>` with the id `10 * (N + 1)` plus the offset below.
+
+| Offset | Name | Type | Default | Meaning |
+|---|---|---|---|---|
+| 0 | `path` | `str` | empty | the route's path |
+| 1 | `body` | `str` | empty | inline body |
+| 2 | `handler` | `u8` | 0 | see [Handlers](#handlers) |
+| 3 | `proxy_ip` | `u32` | 0 | backend IPv4 address |
+| 4 | `proxy_port` | `u16` | 0 | backend port |
+| 5 | `source` | `u16` | 65535 | item of `file_data`; the default is none |
+| 6 | `content_type` | `str` | empty | content type, up to 32 bytes |
+| 7 | `fs_path` | `str` | empty | file to serve; sets handler 7 |
+| 8 | `fs_list` | `str` | empty | directory to list; sets handler 8 |
+| 9 | `fs_filter` | `str` | empty | extensions to list, up to 64 bytes |
+
+`route_N_max_body_kib` (`u32`, ids 122 to 129) is the body ceiling in KiB. 0,
+the default, is 64 KiB, and a value past 1 TiB is refused. Paths, content types
+and filters longer than their bound are cut to it.
+
+### Session anchor
+
+| Id | Name | Type | Default | Meaning |
+|---|---|---|---|---|
+| 116 | `anchor_id` | `str` | `WAVEHTTP` | identity of the anchor, as 16 hex characters. Another form is refused. |
+| 117 | `session_drain_ms` | `u32` | 500 | time a worker has to hand its sessions over |
+| 118 | `handoff_after_frames` | `u32` | 0 | swap workers after this many frames; 0 never does |
+| 119 | `sessions_prefix` | `str` | empty | store prefix whose row `<prefix>active`, 0 or 1, selects the worker |
+
+### Client
+
+| Id | Name | Type | Default | Meaning |
+|---|---|---|---|---|
+| 112 | `authority` | `str` | empty | `host[:port]`, up to 128 bytes. A malformed or longer one is refused. |
+| 132 | `default_port` | `u16` | 80 | port dialled when the authority names none; 0 is refused |
+| 5 | `protocol` | `u8` | 0 | 0 HTTP/1.1, 1 HTTP/2; see [The client](#the-client) |
+| 113 | `method` | `u8` | 1 | method code of the HTTP exchange binding; 1 is `GET`. An unknown code is refused. |
+| 3 | `path` | `str` | `/` | request target |
+| 6 | `request_body` | `str` | empty | request body |
+| 7 | `websocket` | `u8` | 0 | 1 opens a WebSocket, with `protocol` at 1 |
+| 9 | `grpc` | `u8` | 0 | 1 sends a gRPC call, with `protocol` at 1 |
+| 109 | `client_header_ms` | `u32` | 15000 | from the request sent to the final response head; 0 disables |
+| 110 | `client_stall_ms` | `u32` | 15000 | without progress; 0 disables |
+| 111 | `client_total_ms` | `u32` | 60000 | the whole request; 0 disables |
+| 114 | `client_keep_alive` | `u8` | 0 | 1 reuses HTTP/1.1 connections, for the exchange provider |
+| 134 | `request_queue` | `u16` | 64; 4 off aarch64 | requests that may wait, 1 to 1024. Another value is refused. |
+
+Source: `modules/foundation/http/mod.rs`.
+
+## Timing
+
+`timer_class` is `wall_clock`: every deadline is read from the clock and none
+counts scheduler passes.
+
+A dial refused because the transport is busy is repeated after 100 ms, doubling
+to 1.6 s, inside `connect_timeout_ms`. Any other refusal is final. A server has
+at most as many dials out as it has connection slots, and a client 8 (2 off
+aarch64). A connection that opens after its request gave up is closed, and a
+dial never answered is written off 45 s after the last one.
+
+The three client deadlines apply to HTTP/1.1, to HTTP/3 and to the exchange
+provider on HTTP/2. After its head, a `HOLD` exchange is bounded by
+`client_stall_ms` on HTTP/1.1 and by no deadline on HTTP/2 and HTTP/3. A single
+HTTP/2 request from parameters has only its connect timeout.
+
+## Observability
+
+Metrics are emitted every 5 s. The span `http.server.request` continues a
+`traceparent` header, or else the context of the connection.
+
+| Metrics | Count |
+|---|---|
+| `bytes_in`, `bytes_out` | payload received and sent |
+| `requests_total`, `request_latency_us` | HTTP/1.1 requests, and a 16-bucket histogram from 250 µs to 10 s |
+| `backpressure_steps`, `demux_stalls`, `credit_waits` | waits on the transport, on a full connection buffer, and on send credit |
+| `conns_refused_slots`, `conns_refused_arena`, `conns_evicted_idle` | connections refused for want of a slot or memory, and idle ones evicted |
+| `conns_timeout_header`, `conns_timeout_idle`, `conns_timeout_stall` | limits reached, see [Connection lifetime](#connection-lifetime) |
+| `requests_host_refused`, `bodies_refused` | refused authorities, and bodies past a ceiling |
+| `routes_dropped`, `proxy_retries`, `proxy_5xx` | table entries refused, backends tried again, and relays failed |
+| `h2_streams_refused`, `h3_handler_unavailable`, `h3_field_limit_refused` | streams past the limit, handlers not served over HTTP/3, and answers past the peer's field limit |
+| `app_exchanges`, `app_aborts`, `app_timeouts`, `app_violations` | exchanges opened, ended by the server, timed out, and ended for breaking the contract |
+| `app_records_stale`, `app_records_malformed`, `peers_unbound` | records for no open exchange, records that do not parse, and identities that matched no connection |
+| `ws_envelopes_dropped`, `ws_envelopes_misowned`, `ws_events_dropped` | envelopes not delivered, envelopes from a worker that does not own the session, and events lost |
+| `sessions_attached`, `sessions_moved`, `swaps_completed`, `swaps_refused` | the session anchor's work |
+
+With traffic the module also logs, every 5 s, a line of byte counts and, as a
+server, the state of its slots. `act` is the slots in use and `hw` the most in
+use since the start:
+
+```text
+[http] tlm dt=… rx=… tx=… idle=… bp=…
+[http] state ph=… conn=… pc=… rl=… so=… sl=… act=… hw=…
+```
+
+## Not implemented
+
+- HTTP/2: server push, CONTINUATION frames and the HPACK dynamic table. A header
+  block must fit one HEADERS frame; a CONTINUATION frame is a connection error.
+- HTTP/3: server push and the QPACK dynamic table. A static or template answer
+  must fit one 2048-byte buffer with its head, and a template 1024 bytes, or the
+  stream is reset with `H3_INTERNAL_ERROR`. A route with a `source` is 501. A
+  HEADERS frame past 6144 bytes (1536 off aarch64) is `H3_EXCESSIVE_LOAD`.
+- `CONNECT` as a tunnel to another host, in the server and in the client.
+- An item index: a `file` route requested without an item number answers with an
+  empty body.
+- Internationalised host names.
+- Listeners with TLS: a `tls=1` row is recorded and not opened.
+- A body ceiling on chunked uploads through a proxy route: only a declared
+  length is held to it.
+- Detection of a relayed response cut short when its backend declared no length.
+
+Two answers differ from the RFCs. A range whose end precedes its start, such as
+`bytes=500-499`, is 416 rather than ignored. An HTTP/1.1 request without `Host`
+is served, except by a proxy route, where RFC 9112 asks for 400.
+
+## Related documentation
+
+- [What Wave is](../../../docs/architecture/model.md): what Wave owns.
+- [The HTTP server](../../../docs/architecture/http-server.md): how the server
+  shares its transport, and HTTP/3 over QUIC.
+- [HTTP applications](../../../docs/architecture/http-applications.md):
+  application, WebSocket and admission records.
+- [Session continuity](../../../docs/architecture/session-continuity.md): moving
+  sessions between workers.
+- [Protocol surfaces](../../../docs/architecture/protocol-surfaces.md): content
+  types and Wave-local records by port.
+- [Connection envelope](../../../docs/architecture/envelope.md): connections per
+  target.
+- [Limit register](../../../docs/architecture/limit-register.md): every
+  registered ceiling.
+- [Running Wave](../../../docs/guides/running.md): how to run a graph.

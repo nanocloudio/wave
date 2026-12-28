@@ -89,7 +89,7 @@ QUIET_PROTOCOL = "quiet"
 
 # h3 is the one protocol wave-loadgen cannot drive: it has no QUIC client, and
 # adding one would mean a QUIC implementation in the load generator — the very
-# duplication docs/architecture/http3-ownership.md argues against. aioquic is an
+# duplication docs/architecture/http-server.md argues against. aioquic is an
 # independent implementation already used by tools/e2e/h3_server.sh, so the rig probe
 # borrows the same oracle rather than growing a second one.
 H3_PROTOCOL = "h3"

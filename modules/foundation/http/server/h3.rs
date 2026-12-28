@@ -2209,7 +2209,7 @@ pub unsafe fn test_pump_next_out(state: *mut u8, out: &mut [u8]) -> Option<usize
 // frames, so the protocol logic stays testable without a socket and the
 // transport stays free of protocol knowledge.
 //
-// WHY THIS LIVES IN WAVE. `docs/specification.md` puts QUIC transport, streams
+// WHY THIS LIVES IN WAVE. `docs/architecture/http-server.md` puts QUIC transport, streams
 // and packet protection in Fluxor, and HTTP/3 request/response semantics and
 // QPACK in Wave.
 

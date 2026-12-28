@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shadow-checkout guard (../standards/test-tracking.md §7): tests/ and
+# Shadow-checkout guard: tests/ and
 # examples/ are shadow-tracked (.git-shadow/), so a runner holding only
 # the primary repo has zero files there and the test phases would pass
 # vacuously. Hard-fail instead of reporting a green gate that ran
@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [ -z "$(ls -A tests 2>/dev/null)" ]; then
   echo "ci-shadow-guard: tests/ is empty or absent — the shadow-tracked tree" >&2
-  echo "is not materialised on this machine (../standards/test-tracking.md §7)." >&2
+  echo "is not materialised on this machine." >&2
   exit 1
 fi
 # A tier being gitignored does not untrack what is already committed, so a

@@ -1,44 +1,34 @@
 # Running Wave
 
-This guide brings up the smallest useful Wave graph on a Linux host
-and smoke checks it: the `http` module serving two routes over the
-host network surface. It is self-contained: the config is embedded
-below and piped straight into `fluxor run` on stdin, so there is
-nothing else to fetch.
+This guide starts a small HTTP server on a Linux machine and checks it with
+`curl`. It uses one module, `http`, with two routes. The machine must be aarch64,
+such as a Raspberry Pi 5.
 
-Source: `modules/foundation/http/mod.rs` (the module the graph runs);
-the `run` command and the hosted runtime are fluxor's.
+## Build
 
-## Prerequisites
+Wave needs a Fluxor checkout beside it. Install the `fluxor` command and publish
+Fluxor's modules to the local store once:
 
-Follow the setup in the repository [README](../../README.md) (fluxor
-CLI on PATH, fluxor published into the local OCI store), then build
-the module palette:
+```bash
+make -C ../fluxor install
+make -C ../fluxor publish
+```
 
-```sh
+Then, from the root of the Wave checkout, build the modules:
+
+```bash
 fluxor modules build --all
 ```
 
-The Linux host loads the bcm2712 artefacts directly: both are
-aarch64, so `linux` is a runtime host rather than a separate build
-target.
-
 ## Run
 
-The graph is one `http` module listening on TCP port 18080, wired to
-the host network surface (`platform: net` provides the built-in
-`linux_net` module). `host_tcp: 1` tells the module the kernel owns
-TCP segmentation, so it pushes whole buffers instead of capping at
-one MSS. Passing `-` as the config argument makes `fluxor run` read
-the YAML from stdin, so the whole bring-up is one shell command:
+`fluxor run -` reads a graph from standard input:
 
-```sh
-fluxor run - <<'EOF'
+```bash
+fluxor run - <<'EOF_GRAPH'
 target: linux
 tick_us: 100
 
-# linux_net and http feed each other, so the scheduler must accept
-# the two-module cycle.
 scheduler:
   accept_cycles: true
 
@@ -48,7 +38,6 @@ platform:
 modules:
   - name: http
     port: 18080
-    host_tcp: 1
     routes:
       - path: "/healthz"
         body: "ok"
@@ -61,47 +50,66 @@ wiring:
     to: http.net_in
   - from: http.net_out
     to: linux_net.net_in
-EOF
+EOF_GRAPH
 ```
 
-To serve on a different port, change `port:` in the config. Startup
-logs similar to these mean the graph is live:
+- `platform: net` adds `linux_net`, the module that opens sockets on the host.
+- `accept_cycles` is needed because `linux_net` and `http` feed each other.
+- `port` is the TCP port to listen on.
+
+The server is ready when the log shows:
 
 ```text
-[... INFO fluxor_linux] [fluxor] linux platform boot
-[... INFO fluxor::kernel::exec::scheduler::setup] [graph] modules=2 edges=2
-[... INFO fluxor::kernel::module::syscalls] [http] server ready
-[... INFO fluxor_linux] [inst] module 1 ready
+[http] server ready
 ```
 
-## Smoke check
+## Check
 
 From another terminal:
 
-```sh
+```bash
 curl http://127.0.0.1:18080/healthz
-# ok
-curl http://127.0.0.1:18080/
-# <html><body>wave http ok</body></html>
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/nowhere
-# 404
 ```
 
-The answers come from the running graph: bytes enter through
-`linux_net`, the `http` module matches the path against its route
-table, and the response leaves the same way. The 404 for an
-unmatched path is rendered by the module.
+```text
+ok
+```
 
-## Stopping
+```bash
+curl http://127.0.0.1:18080/
+```
 
-Ctrl+C in the terminal running `fluxor run` stops the runtime. Each
-run is stateless; running the command again starts fresh.
+```text
+<html><body>wave http ok</body></html>
+```
 
-## Richer graphs
+A path without a route is answered by the module itself:
 
-The same module serves TLS by wiring fluxor's `tls` module between
-`linux_net` and `http`, and HTTP/3 by wiring fluxor's `quic` module
-there instead — the wiring shapes are in the
-[README](../../README.md#composition-not-more-modules) and
-[../architecture/http3-ownership.md](../architecture/http3-ownership.md).
-[docs/overview.md](../overview.md) indexes the full doc set.
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/nowhere
+```
+
+```text
+404
+```
+
+## Stop
+
+Press Ctrl+C in the terminal that runs the graph. The server keeps nothing
+between runs.
+
+## Going further
+
+- **HTTPS and HTTP/3** place Fluxor's `tls` or `quic` module between `linux_net`
+  and `http`. [What Wave is](../architecture/model.md#composition) gives the
+  wiring.
+- **Your own module** can answer requests on a route.
+  [HTTP applications](../architecture/http-applications.md) defines the records.
+- **Files, proxies and WebSockets** are route settings, described in the
+  [module's README](../../modules/foundation/http/README.md#handlers).
+
+## Related documentation
+
+- [What Wave is](../architecture/model.md): the modules and how they compose
+- [The HTTP server](../architecture/http-server.md): what the running module
+  does with its connections

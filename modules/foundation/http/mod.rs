@@ -290,7 +290,7 @@ struct HttpState {
     /// Server mode: serve HTTP/3 over the `mux` contract on the same
     /// `net_in`/`net_out` pair, instead of HTTP/1+2 over net_proto. Set by the
     /// `h3` parameter; the transport in front is Fluxor's `quic` with an `h3`
-    /// ALPN (see docs/architecture/http3-ownership.md).
+    /// ALPN (see docs/architecture/http-server.md).
     h3_mode: u8,
 
     /// The earliest clock deadline (`dev_millis`) a step tested and found
@@ -422,7 +422,7 @@ mod params_def {
 
         // Serve HTTP/3 over the `mux` contract on net_in/net_out instead of
     // HTTP/1+2 over net_proto. The transport in front is fluxor's `quic` with
-    // an `h3` ALPN — see docs/architecture/http3-ownership.md.
+    // an `h3` ALPN — see docs/architecture/http-server.md.
     //
     // Tag 100, deliberately clear of the route block: route `n` occupies
     // `10*(n+1) + field` up to 89, 90/91 are the routes/listeners prefixes, and

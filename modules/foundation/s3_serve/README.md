@@ -1,243 +1,254 @@
-# `s3_serve` — an S3 server over `storage.object`
+# `s3_serve`
 
-`s3_serve` answers S3 requests that `http` hands it on an application route,
-and stores objects through whichever `storage.object` provider the graph binds.
-It never names a provider and never holds a body whole: request bodies move to
-the provider's streamed put record by record, and objects move to the peer
-through ranged reads, each side paced by credit.
+An S3 server over a `storage.object` provider. It answers the S3 requests that
+`http` hands it on an application route, authenticates each with AWS Signature
+Version 4, and streams objects to and from whichever provider the graph binds.
+It builds for bcm2712 and linux.
 
-Source: `mod.rs` (exchanges and provider calls), `../../common/s3_serve_core.rs`
-(operations, naming, errors, XML, ranges, `aws-chunked`, credentials,
-listings, part lists), `../../common/sigv4_core.rs` (signatures).
+Bodies are never held whole. Uploads pass to the provider's streamed put record
+by record, and downloads are ranged reads, both paced by credit.
 
-## Wiring
+## Ports
 
-| Port | Direction | Content type | Edge |
-|---|---|---|---|
-| `request_in` | input | `ExchangeRequest` | from `http.request_out` |
-| `response_out` | output | `ExchangeResponse` | to `http.response_in` |
+| Port | Idx | Direction | Content type | Carries |
+| --- | --- | --- | --- | --- |
+| `request_in` | 0 | input | `ExchangeRequest` | Requests from `http.request_out`, records up to 8192 bytes |
+| `response_out` | 0 | output | `ExchangeResponse` | Responses to `http.response_in`, records up to 8192 bytes |
 
-The module is a PROVIDER of the exchange contract (`abi::contracts::exchange`)
-and `http` its requester. `http` routes the S3 namespace to the application
-with an `app: true` route whose ceiling covers the largest object
-(`route_N_max_body_kib`). A body `http` already holds whole rides inline in the
-request HEAD and is taken as the first body record, owing no credit; a longer
-one follows in BODY records under the credit this module grants. Every
-answer is an S3 response: its status and error documents are S3's, and the
-exchange id `http` chose is echoed on every record.
-
-Resources: `storage.object` (write), `fs` (read, for the credentials file).
-
-The module's heap holds a response record and a put's stash for each of its
-32 exchanges, and its `work_areas` work areas, taken as one block when it is
-built. A listing or a multipart completion runs in a work area: its cursors,
-its part-list reader, and its buffer (the listing document, or the part
-numbers and entity tags). One that finds every area taken waits, in arrival
-order, until one is free; it is not refused. A queued exchange is granted no
-request-body credit and holds nothing a running one needs, so the queue
-always drains. A request the heap cannot serve is answered `503 SlowDown`.
-
-The manifest's `[capacities] heap_per_param` charges exactly that: `base`
-(the arena `module_facts!` declares, 2949120 bytes) plus `WORK_AREA_BYTES`
-(371440 on aarch64) per work area.
+Route the S3 namespace to the module with an `app: true` route on `http`, whose
+`route_N_max_body_kib` covers the largest object. The module also needs
+`storage.object` (write) and `fs` (read, for the credentials file).
 
 ## Parameters
 
-| Tag | Name | Default | Meaning |
-|---|---|---|---|
-| 1 | `credentials` | required | Path of the credentials file, read through `fs`; at most 256 bytes |
-| 2 | `region` | `us-east-1` | The region signatures must be scoped to; at most 32 bytes |
-| 3 | `mesh_roots` | required | One or two 64-hex Ed25519 mesh root keys, comma-separated |
-| 4 | `max_object_mib` | 5120 | Largest object, MiB; at most 5 TiB |
-| 5 | `part_min_kib` | 5120 | Smallest multipart part but the last, KiB |
-| 6 | `object_volume` | (none) | The `storage.object` provider to reach: a keyed volume, or `platform` for the target's own; empty, the graph's default. At most 64 bytes |
-| 7 | `work_areas` | 4 | Listings and multipart completions in progress at once, 1 to 32; one past it waits for an area |
+| Id | Name | Default | Meaning |
+| --- | --- | --- | --- |
+| 1 | `credentials` | required | Path of the credentials file, at most 256 bytes |
+| 2 | `region` | `us-east-1` | Region that signatures must be scoped to, at most 32 bytes |
+| 3 | `mesh_roots` | required | One or two Ed25519 mesh root keys as 64 hex digits, comma-separated |
+| 4 | `max_object_mib` | 5120 | Largest object in MiB, 1 to 5242880 |
+| 5 | `part_min_kib` | 5120 | Smallest multipart part other than the last, in KiB |
+| 6 | `object_volume` | (none) | The `storage.object` provider: a keyed volume, `platform`, or the graph's default when empty; at most 64 bytes |
+| 7 | `work_areas` | 4 | Listings and multipart completions in progress at once, 1 to 32 |
 
-A missing credentials path or roots, a path past 256 bytes, roots that do not
-parse, a region past 32 bytes, an `object_volume` past 64 bytes and an object
-ceiling of 0 or past 5 TiB refuse construction, as do `work_areas` of 0 or past
-32 and a heap that cannot hold the work areas.
-
-`object_volume` chooses where objects live when a graph holds more than one
-`storage.object` provider, each under its own `volume:`. Each access key's
-grant is minted by that provider, and the grant's handle names it, so every
-operation for that key reaches the same one.
+A value outside these bounds refuses construction, as does a heap that cannot
+hold the work areas. The heap is 2949120 bytes plus 371440 for each work area.
 
 ## Credentials
 
-One credential per line; `#` starts a comment:
+The file holds one credential per line, and `#` starts a comment:
 
 ```text
 <access-key> <secret> <scope> <fxcap1 chain> [peer=<fingerprint hex>]
 ```
 
-The scope is `bucket/`, granting a bucket's objects and its uploads, or
-`bucket/o/<prefix>/`, granting only the keys under a prefix. The chain is a
-mesh capability whose leaf names the scope's object (`fluxor modules cap mint
---scope <scope>`). At most 16 credentials; access keys and secrets at most
-128 bytes.
+| Field | Meaning |
+| --- | --- |
+| Access key, secret | At most 128 bytes each; an access key appears once |
+| Scope | The part of the store the key may reach, as an [object name](#object-names) prefix |
+| Chain | A mesh capability whose leaf names the scope's object, minted with `fluxor modules cap mint --scope <scope>` |
+| `peer=` | Optional: the mutual-TLS identity the connection must have |
 
-When the file is loaded, every chain is verified against `mesh_roots` and the
-trusted clock, and must name its scope's object. Any line that does not parse
-and any chain that does not verify leaves the module serving nothing: every
-request is answered `503`. Loading waits for a trusted clock.
+At startup the module waits for a trusted clock, verifies every chain against
+`mesh_roots`, and presents each chain to the provider. Every operation made with
+an access key then runs under the grant the provider returned, so the provider
+decides what each key may reach.
 
-Each chain is then presented to the provider (`PRESENT`) once, and every
-operation made with that access key runs under the grant the provider answered.
-Whether a key reaches a bucket is the provider's decision on each operation;
-the module keeps no list of what a key may touch. A provider that keeps no
-authority (`PRESENT` answers `UNKNOWN_OP`) is refused for the same reason: the
-scope would be enforced by nothing.
+The module serves nothing if any line does not parse, any chain does not verify,
+or the provider does not support grants or streamed puts. Until it is serving,
+every request is answered `503 ServiceUnavailable` with `retry-after: 1`.
 
-`peer=` binds a key to the mutual-TLS identity `http` reports for the
-connection. A bound key is refused (`AccessDenied`) on a connection that
-verified no peer or a different one; an unbound key is accepted whatever the
-channel. The binding is opt-in per key because the signature already proves the
-caller holds the secret; binding adds that it must also hold the client key,
-which a deployment chooses where secrets travel further than certificates.
+A key with `peer=` is refused with `AccessDenied` on a connection that verified
+no peer or a different one. A key without it is accepted on any connection.
 
 ## Authentication
 
-Every request must carry a SigV4 signature, in the `Authorization` header or
-as presigned query parameters. Unsigned requests are refused `403
-AccessDenied`. The credential scope must name this server's region and the
-`s3` service; the request time must be within 15 minutes of the trusted clock,
-counting the clock's uncertainty against the request; a presigned URL is
-refused once its lifetime (at most seven days) has passed, by the same
-conservative reading. Without a trusted clock requests are answered `503`.
+Every request must carry a SigV4 signature, in `Authorization` or as presigned
+query parameters. An unsigned request is refused `403 AccessDenied`.
 
-Payload forms:
+- The credential scope names the configured region and the `s3` service.
+- The request time is within 15 minutes of the trusted clock.
+- A presigned URL is refused after its lifetime, which is at most seven days.
+- The clock's uncertainty counts against the request.
 
 | `x-amz-content-sha256` | Checked |
-|---|---|
-| hex SHA-256 | as the body streams; a mismatch aborts the write (`XAmzContentSHA256Mismatch`) |
-| `UNSIGNED-PAYLOAD` | not hashed |
-| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | each `aws-chunked` chunk's signature, chained from the request's |
+| --- | --- |
+| Hex SHA-256 | As the body streams; a mismatch abandons the write with `XAmzContentSHA256Mismatch` |
+| `UNSIGNED-PAYLOAD` | Not hashed |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | The signature of each `aws-chunked` chunk |
 
-A header this server would ignore is refused `501 NotImplemented` rather than
-accepted and dropped:
+Any other form is `501 NotImplemented`. A presigned request's body is not
+hashed, and one that declares a hash is `501`. A request with both an
+`Authorization` header and presigned parameters is `400 InvalidArgument`.
 
-| Header | Refused on |
-|---|---|
-| `x-amz-*` but `x-amz-date`, `x-amz-content-sha256`, `x-amz-decoded-content-length` and `x-amz-user-agent`: among them `x-amz-meta-*`, `x-amz-acl`, `x-amz-storage-class`, `x-amz-tagging`, `x-amz-security-token`, `x-amz-checksum-*`, `x-amz-trailer`, `x-amz-copy-source` | every operation |
-| `Content-MD5`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` | every operation |
-| `Content-Encoding`, but `aws-chunked` on a request in that payload form | every operation |
-| `If-Match`, `If-None-Match` | all but PutObject, GetObject and HeadObject |
-| `Cache-Control`, `Content-Disposition`, `Content-Language`, `Expires` | PutObject, CreateMultipartUpload |
-| `Content-Type` | CreateMultipartUpload: the completed object is written without one |
-
-This server keeps nothing beside an object's bytes and content type. A request
-naming retention, a legal hold or encryption would be accepted only by dropping
-what it asked, so a write the caller asked to be immutable or sealed would be
-neither, and the caller told it succeeded. Any header whose
-name contains `retain`, `retention`, `legal-hold`, `object-lock`, `key-ref`
-(each of these also spelled with `_`), `immutab` or `encryption`, compared
-without regard to case, is refused `501 NotImplemented` without a call to the
-store: `x-amz-object-lock-*`, `x-amz-bypass-governance-retention`,
-`x-amz-bucket-object-lock-enabled`, `x-amz-server-side-encryption*`.
-
-A query parameter is served only if the operation reads it. Beside the
-presigned form's own `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`,
-`X-Amz-Expires`, `X-Amz-SignedHeaders` and `X-Amz-Signature`, an operation takes
-only the parameters its row under [Operations](#operations) names. Anything else
-is refused `501 NotImplemented` without a call to the store, so nothing a
-presigned URL hoists is dropped: `x-amz-object-lock-*`, `x-amz-checksum-*`,
-`x-amz-copy-source`, `x-amz-meta-*`, `x-amz-acl`, `X-Amz-Security-Token`,
-`X-Amz-Content-Sha256`, the `response-*` overrides, and the subresources. Names
-are compared as received, so an escaped spelling such as
-`x-amz-object%2dlock-mode` or `max%2Dkeys` is refused too. So are a repeated
-name, an `encoding-type` other than `url`, a `list-type` other than `1` or `2`,
-and `fetch-owner` other than `false`, since a listing names no owner.
-
-A presigned request's body is not hashed: an `x-amz-content-sha256` header other
-than `UNSIGNED-PAYLOAD` on one is refused `501 NotImplemented`. A request signed
-in its `Authorization` header that also carries the presigned form's parameters
-is refused `400 InvalidArgument`, since `X-Amz-Expires` would go unread.
+Source: `modules/common/sigv4_core.rs`, `modules/foundation/s3_serve/mod.rs`.
 
 ## Operations
 
 | Request | Operation |
-|---|---|
-| `GET /` | ListBuckets — the bucket of the key's scope |
-| `HEAD`/`PUT /b` | HeadBucket / CreateBucket — 200 when the grant reaches the bucket |
+| --- | --- |
+| `GET /` | ListBuckets: the bucket of the key's scope |
+| `HEAD /b`, `PUT /b` | HeadBucket, CreateBucket: 200 when the grant reaches the bucket |
 | `GET /b?location` | GetBucketLocation |
-| `GET /b`, `GET /b?list-type=2` | ListObjects, ListObjectsV2 — `prefix`, `delimiter`, `max-keys` (1-1000), `continuation-token`, `start-after`/`marker`, `encoding-type=url` |
-| `PUT /b/k` | PutObject, streamed; `If-None-Match: *` and `If-Match` are conditions on the commit |
-| `GET`/`HEAD /b/k` | GetObject / HeadObject — `Range`, `If-Match`, `If-None-Match` |
-| `DELETE /b/k` | DeleteObject — 204, also for a missing key |
+| `GET /b`, `GET /b?list-type=2` | ListObjects, ListObjectsV2 with `prefix`, `delimiter`, `max-keys`, `continuation-token`, `start-after`, `marker` and `encoding-type=url` |
+| `PUT /b/k` | PutObject, with `If-None-Match: *` or `If-Match` as a condition on the commit |
+| `GET /b/k`, `HEAD /b/k` | GetObject, HeadObject with `Range`, `If-Match` and `If-None-Match` |
+| `DELETE /b/k` | DeleteObject: 204, also for a missing key |
 | `POST /b/k?uploads` | CreateMultipartUpload |
-| `PUT /b/k?partNumber&uploadId` | UploadPart, streamed |
+| `PUT /b/k?partNumber&uploadId` | UploadPart |
 | `POST /b/k?uploadId` | CompleteMultipartUpload |
 | `DELETE /b/k?uploadId` | AbortMultipartUpload |
 
-Anything else is `501 NotImplemented`; a method S3 does not define for the
+Any other operation is `501 NotImplemented`. A method S3 does not define for the
 resource is `405 MethodNotAllowed`.
 
-Every write is acknowledged only once the provider has decided it — a pending
-answer is asked again with the same request — and the fence it reported is
-returned as `x-fluxor-fence`: `volatile`, `local-durable`,
-`replicated-durable`, `content-hashed`, `revision-monotone` or
-`view-consistent`.
+- PutObject and UploadPart need a length, and are refused `411` without one.
+- A `Range` is one `bytes=` range. A request for several ranges or another unit
+  is served whole, and an unsatisfiable range is `416 InvalidRange`.
+- GetObject and HeadObject answer `application/octet-stream` for every object.
+- A write is acknowledged once the provider has decided it. PutObject,
+  UploadPart and DeleteObject return the fence it reported as `x-fluxor-fence`:
+  `volatile`, `local-durable`, `replicated-durable`, `content-hashed`,
+  `revision-monotone` or `view-consistent`.
+
+## Refused headers and parameters
+
+A header that the server would otherwise ignore is refused
+`501 NotImplemented`:
+
+| Header | Refused on |
+| --- | --- |
+| `x-amz-*` other than `x-amz-date`, `x-amz-content-sha256`, `x-amz-decoded-content-length` and `x-amz-user-agent` | Every operation |
+| `Content-MD5`, `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` | Every operation |
+| `Content-Encoding`, except `aws-chunked` on a request in that payload form | Every operation |
+| Any name containing `retain`, `retention`, `legal-hold`, `object-lock`, `key-ref`, `immutab` or `encryption`, with `_` accepted for `-` | Every operation |
+| `If-Match`, `If-None-Match` | All but PutObject, GetObject and HeadObject |
+| `Cache-Control`, `Content-Disposition`, `Content-Language`, `Expires` | PutObject, CreateMultipartUpload |
+| `Content-Type` | CreateMultipartUpload |
+
+A query parameter is accepted only when the operation above lists it or it
+belongs to the presigned form: `X-Amz-Algorithm`, `X-Amz-Credential`,
+`X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders` and `X-Amz-Signature`.
+Everything else is `501 NotImplemented`, including `response-*` overrides,
+`X-Amz-Security-Token`, an escaped spelling of a name, a repeated name, an
+`encoding-type` other than `url`, a `list-type` other than `1` or `2`, and a
+`fetch-owner` other than `false`.
+
+Source: `modules/common/s3_serve_core.rs`.
+
+## Multipart uploads
+
+An upload and its parts are staged beside the bucket's objects, under the
+[names](#object-names) below.
+
+Completion checks that the listed parts ascend, that each was staged under the
+entity tag listed for it, and that each but the last is at least `part_min_kib`.
+It then answers `200`, copies the parts into the final object while sending
+whitespace every 5 s, commits it and removes the staging. A failure after the
+`200` is reported as an `<Error>` document in the body, and leaves the upload
+open.
+
+An upload untouched for 24 hours is removed. Uploads do not survive a restart:
+staging is cleared at startup for each credential whose scope is a whole bucket.
+
+## Object names
+
+Each S3 object has one name on `storage.object`. The mapping is a contract with
+the storage provider and with whoever issues capabilities over it.
+
+| Name | Holds |
+| --- | --- |
+| `B/o/K` | The object with key `K` in bucket `B` |
+| `B/u/U` | A multipart upload, `U` being its id: 32 lower-case hexadecimal digits |
+| `B/u/U/NNNNN` | One part of it, from `00001` to `10000` |
+
+- **The bucket** is 3 to 63 bytes of lower-case letters, digits, `.` and `-`. It
+  starts and ends with a letter or digit, has no `..`, and is not in the form of
+  an IPv4 address. Any other is `400 InvalidBucketName`.
+- **The key** is percent-decoded once from the request target. An empty key, or
+  one that is not UTF-8, is `400 InvalidArgument`.
+- **The whole name** is at most 255 bytes, the storage contract's limit. A longer
+  one is `400 KeyTooLongError` and is never shortened.
+
+A listing of bucket `B` with prefix `P` lists `B/o/P` and removes `B/o/` from the
+names it returns, so it never shows an unfinished upload.
+
+A capability names a scope, which is a prefix of these names that ends in `/`:
+
+| Scope | Grants |
+| --- | --- |
+| `B/` | Every object in bucket `B`, and multipart uploads to it |
+| `B/o/P/` | The objects whose keys start with `P/`, without multipart uploads |
+
+Source: `modules/common/s3_serve_core.rs`.
 
 ## Errors
 
-S3 errors are XML `<Error>` documents (`Code`, `Message`, `Resource`,
-`RequestId`). A provider answer maps to one:
+Errors are S3 `<Error>` documents. A provider answer maps to one:
 
 | Provider | S3 | Status |
-|---|---|---|
-| `NO_UNIT`, `NOT_FOUND` | `NoSuchKey` (`NoSuchUpload` for an upload) | 404 |
-| `DENIED` | `AccessDenied` | 403 |
-| `RETAINED`: a retention or hold, set through another front to the same store, refuses the overwrite or delete | `AccessDenied` | 403 |
+| --- | --- | --- |
+| `NOT_FOUND` | `NoSuchKey` | 404 |
+| `DENIED`, `RETAINED` | `AccessDenied` | 403 |
 | `EXISTS`, `RETRY` on a write | `PreconditionFailed` | 412 |
 | `INVALID` | `InvalidArgument` | 400 |
 | `OVERFLOW` | `KeyTooLongError` | 400 |
 | `NO_SPACE` | `InsufficientStorage` | 507 |
 | `NO_MEMORY`, `BUSY` | `SlowDown` | 503 |
 | `UNKNOWN_OP` | `NotImplemented` | 501 |
-| anything else | `InternalError` | 500 |
+| Anything else | `InternalError` | 500 |
 
-`IN_PROGRESS` on a write and `RETRY` on a read are not errors: the request is
-asked again. An error after the response has begun ends it with an abort, which
-`http` turns into a reset or a closed connection; a failed completion, whose
-`200` goes out early, carries its `<Error>` in the body as S3 does.
-
-## Naming
-
-Bucket `B` and key `K` name the object `B/o/K`; multipart uploads are staged
-under `B/u/`. The full contract is
-[docs/reference/storage-object-naming.md](../../../docs/reference/storage-object-naming.md).
-
-## Multipart uploads
-
-An upload is recorded at `B/u/<id>` and each part staged at
-`B/u/<id>/<NNNNN>` through the streamed put. Completion checks the listed
-parts (ascending, each staged under the ETag listed for it, each but the last
-at least `part_min_kib`),
-answers `200` at once, copies the parts into the final object through one
-streamed put while sending whitespace every few seconds, commits, and removes
-the staging. An abort removes the staging.
-
-Uploads do not survive a restart: everything under each bucket's `u/` is
-removed when the module starts. An upload untouched for 24 hours is reclaimed
-the same way.
+`IN_PROGRESS` on a write, `RETRY` on a read, and `BUSY` on a commit or delete
+are asked again. An unknown `uploadId` is `404 NoSuchUpload`. An error after the
+response has begun ends it with an abort, which `http` turns into a reset or a
+closed connection.
 
 ## Limits
 
-Each refuses rather than clamps:
-
-| Limit | Value | Refusal |
-|---|---|---|
+| Limit | Value | Past it |
+| --- | --- | --- |
 | Object size | `max_object_mib` | `EntityTooLarge` |
 | Part size | 5 GiB | `EntityTooLarge` |
-| Part number | 1-10000 | `InvalidArgument` |
-| Key | object name within `STORAGE_KEY_MAX` | `KeyTooLongError` |
-| `max-keys` | 1000 | `InvalidArgument` |
-| `Content-Type` stored | 128 bytes | `InvalidArgument` |
+| Part number | 1 to 10000 | `InvalidArgument` |
+| Object name, bucket and prefix included | 255 bytes | `KeyTooLongError` |
+| `max-keys` | 0 to 1000 | `InvalidArgument` |
+| `delimiter` | 8 bytes | `InvalidArgument` |
+| `Content-Type` on PutObject | 128 bytes | `InvalidArgument` |
 | `If-Match`, `If-None-Match` | 200 bytes | `InvalidArgument` |
-| Exchanges in flight | 32 | `503 SlowDown` |
-| Uploads open | 64 | `503 SlowDown` |
-| Listings and completions in progress | `work_areas` | waits for a work area |
-| Provider entity tag | 32 bytes | `500 InternalError` |
-| Credentials | 16 | refuses to serve |
-| Credentials file | 16 KiB | refuses to serve |
+| Provider entity tag | 32 bytes | `InternalError` |
+| Exchanges in progress | 32 | `503 SlowDown` |
+| Open uploads | 64 | `503 SlowDown` |
+| Listings and completions in progress | `work_areas` | Waits, in arrival order |
+| Credentials | 16 | Serves nothing |
+| Credentials file | 16 KiB | Serves nothing |
+
+Each upload is granted at most 64 KiB of body credit at a time.
+
+## Observability
+
+With `telemetry` collected, the module reports every 5 s:
+
+| Id | Metric |
+| --- | --- |
+| 0 | `bytes_in` |
+| 1 | `bytes_out` |
+| 2 | `requests` |
+| 3 | `errors` |
+| 4 | `aborts` |
+| 5 | `refused` |
+
+## Not implemented
+
+- Returning an object's stored content type.
+- User metadata, ACLs, tagging, storage classes, versioning, checksums,
+  server-side encryption, object lock and CopyObject.
+- DeleteBucket. CreateBucket checks reach and creates nothing.
+- ListParts, ListMultipartUploads and multi-object delete.
+
+## Related documentation
+
+- [HTTP applications](../../../docs/architecture/http-applications.md): how
+  `http` hands requests to a module.
+- [Limit register](../../../docs/architecture/limit-register.md): every
+  registered ceiling.
+- [`s3`](../s3/README.md): the S3 client.

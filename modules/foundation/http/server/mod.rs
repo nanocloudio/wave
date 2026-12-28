@@ -715,7 +715,7 @@ pub(crate) struct ConnSlot {
     /// Observability: monotonic-micros start of this request's
     /// `http.server.request` span, latched when the request head is parsed and
     /// the telemetry port is wired (`0` = no span). Keepalive reuses the slot,
-    /// so it's re-latched per request. See `../standards/observability.md`.
+    /// so it's re-latched per request.
     pub(crate) span_start_us: u64,
     /// W3C trace context the span actually adopts (per request): the client's
     /// `traceparent` header when present, else the connection context below.

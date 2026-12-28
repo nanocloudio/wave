@@ -1,242 +1,260 @@
-# `smtp` — RFC 5321 mail submission client
+# `smtp`
 
-A connector for outbound mail **submission** only. The protocol logic lives in
-the host-tested `modules/common/smtp_core.rs` and the result layout in
-`modules/common/smtp_wire.rs`; this module is the I/O pump around them. Message
-meaning — who sends, what is in the body, what a bounce means — is Conclave's;
-the wire mechanics are Wave's.
+An outbound mail submission client (RFC 5321). It takes submissions as exchange
+requests, performs each one on a connection of its own, and answers with the
+relay's reply code and a classified outcome. It builds for bcm2712 and linux.
 
-Submissions arrive as exchange requests and are answered one for one — the
-module is a PROVIDER of fluxor's exchange contract — so a single long-running
-instance submits many messages without its graph being rebuilt.
+Who sends, what a message says and what a refusal means to the application
+belong to the caller, as do queuing and retry.
 
-## Why it is a compiled module and not a codec
+## The conversation
 
-The conversation is lockstep and server-led:
+<p align="center">
+  <img src="../../../docs/diagrams/mail-submission.svg"
+       alt="The relay greets with 220 and smtp sends EHLO, then AUTH PLAIN if a username is configured. It then sends MAIL FROM, RCPT TO, DATA and the dot-stuffed message, each after the reply to the last. The 250 that answers the end of the message decides the outcome, and QUIT follows."
+       width="920">
+</p>
 
-```text
-  connect -> 220 greeting -> EHLO/250 -> [AUTH PLAIN/235] -> MAIL FROM/250
-          -> RCPT TO/250 -> DATA/354 -> <dot-stuffed message>.CRLF/250
-          -> QUIT/221
-```
+The relay speaks first, and each command waits for the complete reply to the
+one before it.
 
-Every command waits on the 3-digit code of the previous — possibly multi-line —
-reply, and the first thing that happens is the *server* speaking. A reply-driven,
-multi-round-trip session over a server-chosen greeting is not a stateless
-transform, so it is a module rather than a shared-core codec called by someone
-else: it must own the connection lifecycle and drive the transport itself.
+| Step | Expected reply |
+| --- | --- |
+| Connection opens | 220 |
+| `EHLO <helo>` | 250 |
+| `AUTH PLAIN <credentials>`, when a username is configured | 235 |
+| `MAIL FROM:<sender>` | 250 |
+| `RCPT TO:<recipient>` | 250 or 251 |
+| `DATA` | 354 |
+| Dot-stuffed message, then a line holding only `.` | 250 |
+| `QUIT` | 221 |
+
+Any other reply before the message is accepted ends the submission, and the
+connection is closed without a `QUIT`.
+
+The 250 that answers the end of the message is the acceptance. The answer is
+produced then, and a `QUIT` that fails or times out does not change it.
+
+Dot-stuffing treats a bare CR or LF as a line boundary as well as CRLF. Line
+endings are not rewritten, and a CRLF is added before the final `.` when the
+message does not end with one.
+
+Source: `modules/common/smtp_core.rs`.
 
 ## Ports
 
-| Port | Idx | Direction | Content type | Meaning |
+| Port | Idx | Direction | Content type | Carries |
 | --- | --- | --- | --- | --- |
-| `net_in` | 0 | input | `OctetStream` | `NET_MSG_*` transport events |
-| `net_out` | 0 | output | `OctetStream` | `NET_CMD_CONNECT_TO` / `SEND` / `CLOSE` |
-| `status_out` | 1 | output | `OctetStream` | One human-readable status line per submission |
-| `request_in` | 1 | input | `ExchangeRequest` | Submissions |
-| `response_out` | 2 | output | `ExchangeResponse` | Exactly one answer per submission, its body an `SmtpResult` |
+| `net_in` | 0 | input | `OctetStream` | Transport events |
+| `net_out` | 0 | output | `OctetStream` | Dial, send and close commands |
+| `status_out` | 1 | output | `OctetStream` | One status line per submission performed |
+| `request_in` | 1 | input | `ExchangeRequest` | Submissions, records up to 2048 bytes |
+| `response_out` | 2 | output | `ExchangeResponse` | One answer per submission, its body an `SmtpResult` |
 
-### Submissions and results
+## Submissions
 
 A submission is an exchange request:
 
-- **HEAD** — method `POST`; `target` the one recipient mailbox
-  (`rcpt@example.test`, at most 256 bytes); a `mail-from: <sender>` header
-  naming the envelope sender (at most 256 bytes); optionally a
-  `mail-account: <name>` header naming the account to send from
-  ([Accounts](#accounts)); MORE when a message follows. No body rides
-  inline: `request_in` declares `inline_body = 0`, and the composer writes
-  that into the requester (`inline_body_param`) or refuses it. A HEAD that
-  carries body bytes anyway is aborted (`CREDIT_OVERRUN`) and nothing of it
-  is taken. The whole record is at most 2048 bytes (`accepts_record`), which
-  the composer writes into a requester that splits what it sends; a header
-  block too long for it is the requester's to refuse (HTTP 431).
-- **BODY** — the message — its header block and body, as they go after
-  `DATA` — never past the credit this module grants: its 2032-byte chunk at
-  once, then each byte's room again as the byte is dot-stuffed onto the
-  wire. Neither this module nor its caller holds a whole message.
-- **CREDIT** — response credit for the answer's body.
-- **ABORT** — the caller gives up the submission: the conversation is closed
-  where it stands and nothing more is written for it.
+| Record | Contents |
+| --- | --- |
+| HEAD | Method `POST`; `target` is the one recipient mailbox; headers `mail-from` and, optionally, `mail-account`; MORE when a message follows |
+| BODY | The message, header block and body, within the credit granted |
+| CREDIT | Response credit for the answer's body |
+| ABORT | Gives up the submission and closes the connection |
 
-One request carries one recipient: a message to several recipients is several
-submissions, which keeps every result recipient-scoped, since a server refusing
-one recipient says nothing about another. One submission is performed at a
-time; a second arriving meanwhile is answered `503`, and may be repeated.
+Recipient and sender are at most 256 bytes each. A message for several
+recipients is several submissions, so each result concerns one recipient.
 
-Every submission is answered exactly once, under the requester's exchange id.
-The answer's status says who decided: `200` when the relay gave its verdict —
-accepted, or refused permanently or for now, or a reply out of sequence, or
-credentials that could not be sent; `502` when the relay could not be reached
-or dropped the connection before deciding; `504` when it stopped answering. A
-request this module will not perform is answered `400` (not POST, no
-recipient or no `mail-from`, either one holding a control character, `<` or
-`>`, a `mail-account` that is not an item's name, or neither an account nor an
-`authority` to send through) or `413` (a recipient or sender past 256 bytes)
-with no body, before any connection opens.
+No message bytes ride in the HEAD: `request_in` declares `inline_body = 0`. The
+module grants 2032 bytes of credit at once when MORE is set, then returns credit
+as bytes leave for the relay, so no message is held whole.
 
-The body of every other answer is an `SmtpResult` (multi-byte fields
-little-endian; offsets in bytes):
+One submission is performed at a time. Another that arrives before the current
+one has finished, its `QUIT` included, is answered `503` and may be repeated.
+
+### Refusals
+
+These are answered with no body, before a connection opens:
+
+| Status | Cause |
+| --- | --- |
+| `400` | The method is not `POST`; the recipient or `mail-from` is missing, or holds a control character, `<` or `>`; `mail-account` is not an item name; or there is neither an account nor an `authority` |
+| `413` | The recipient or the sender is over 256 bytes |
+| `503` | Another submission is in progress, or the module is draining |
+
+A HEAD that carries body bytes, and a BODY past its credit or past the end of
+the message, are answered with ABORT `CREDIT_OVERRUN`.
+
+## Results
+
+Every other submission is answered once with an `SmtpResult`, under a status
+that says who decided:
+
+| Status | Meaning |
+| --- | --- |
+| `200` | The relay gave a verdict, or the credentials or account could not be used |
+| `502` | The relay could not be reached, or closed the connection before deciding |
+| `504` | A deadline passed |
+
+The result rides in the HEAD when the requester's credit covers it. Otherwise
+the HEAD goes first with MORE, and the result follows once credit arrives. An
+answer is retained until the channel takes it.
+
+Multi-byte fields are little-endian:
 
 | Offset | Width | Field |
 | --- | --- | --- |
 | 0 | 1 | `op`, always `0x6F` |
-| 1 | 1 | `outcome` (below) |
-| 2 | 1 | `phase`: how far the conversation got (`smtp_core::smtp_phase_code`) |
-| 3 | 2 | `code`: the final reply code |
-| 5 | 1 | enhanced status class (`0` when the reply carried none) |
-| 6 | 2 | enhanced status subject |
-| 8 | 2 | enhanced status detail |
-| 10 | 4 | `peer_ip`: the relay's v4 address, zero when the authority is a name |
+| 1 | 1 | `outcome` |
+| 2 | 1 | `phase` reached |
+| 3 | 2 | `code`, the final reply code |
+| 5 | 1 | Enhanced status class, 0 when the reply carried none |
+| 6 | 2 | Enhanced status subject |
+| 8 | 2 | Enhanced status detail |
+| 10 | 4 | `peer_ip`, the relay's v4 address, zero when it was dialled by name |
 | 14 | 2 | `peer_port` |
 | 16 | 2 | `text_len` |
-| 18 | `text_len` | the reply text, at most 256 bytes |
+| 18 | `text_len` | The last line of the reply, at most 256 bytes |
 
-`outcome` is `0` accepted, `1` refused permanently (5xx), `2` refused for now
-(4xx), `3` a protocol error, `4` the connection could not be opened, `5` a
-deadline passed, `6` the connection closed before a terminal reply, `9`
-credentials configured but not sendable. A submission that could not be sent
-from the account it names ends before any dial, with `10` no such account, or
-one lacking `host`, `username` or `password`; `11` an account this application
-may not read; `12` an account that could not be read (no provider, no root key,
-an item that does not open); `13` an account whose host, port or credentials
-cannot be used. Each is answered `200`, like `9`. The answer's body goes only as far
-as the requester's response credit: whole in the HEAD when the credit covers
-it, and otherwise the HEAD first with MORE and the result once credit arrives.
-An answer the channel cannot take yet is retained and offered again, so
-transient output pressure never loses one.
+| Outcome | Meaning | Status |
+| --- | --- | --- |
+| 0 | Accepted | `200` |
+| 1 | Refused permanently (5xx) | `200` |
+| 2 | Refused for now (4xx) | `200` |
+| 3 | Protocol error | `200` |
+| 4 | The connection could not be opened | `502` |
+| 5 | A deadline passed | `504` |
+| 6 | The connection closed before a final reply | `502` |
+| 9 | Credentials are configured but could not be sent | `200` |
+| 10 | No such account, or it lacks `host`, `username` or `password` | `200` |
+| 11 | This application may not read the account | `200` |
+| 12 | The account could not be read | `200` |
+| 13 | The account's host, port or credentials are unusable | `200` |
 
-The outcome classification states what the protocol showed and stops there:
-none of its values claims a person received or read anything.
+An outcome of 0 says the relay accepted the message, not that it was delivered.
 
-**The 250 answering end-of-data is the acceptance.** From that moment the server
-holds the message, and the QUIT that follows is graceful cleanup. A QUIT that
-fails, times out, or never completes does not un-accept it — reporting otherwise
-would have a caller submit the message again and deliver it twice.
+| Phase | Reached | Phase | Reached |
+| --- | --- | --- | --- |
+| 0 | Not connected | 6 | `DATA` |
+| 1 | Connecting | 7 | Message body |
+| 2 | Greeting | 8 | `QUIT` |
+| 3 | `EHLO` | 9 | Done |
+| 4 | `MAIL FROM` | 10 | Failed |
+| 5 | `RCPT TO` | 11 | `AUTH` |
 
-`status_out` carries a short human-readable line. It cannot express a reply
-code or an enhanced status, so anything driving submissions consumes
-`response_out` instead; `status_out` suits a graph whose outcome a person
-reads.
+Source: `modules/common/smtp_wire.rs`.
 
 ## Parameters
 
-| Id | Name | Meaning |
-| --- | --- | --- |
-| 1 | — | retired |
-| 2 | `helo` | EHLO domain |
-| 3 | `mail_from` | Envelope sender |
-| 4 | `rcpt_to` | Envelope recipient (one) |
-| 5 | `body` | Message headers and body; dot-stuffed on the way out. Held in a heap block of exactly its length (`heap_from_params`), so any length goes whole and none costs nothing; freed once the submission ends |
-| 6 | `auth_user` | SASL PLAIN username; its presence is what configures authentication |
-| 7 | `auth_pass` | SASL PLAIN password |
-| 8 | `channel_confidential` | u32 LE; non-zero asserts a `tls` node sits in front. Anything else, including absent, reads as zero |
-| 9 | `authority` | `host[:port]`, port 25 when it names none: the relay to dial. A name goes to the network provider as a name, for it to resolve. At most 128 bytes; longer, or not `host[:port]`, refuses construction. Absent, only submissions naming an account are taken, and params may not describe one |
+| Id | Name | Default | Meaning |
+| --- | --- | --- | --- |
+| 2 | `helo` | `localhost` | Domain sent with `EHLO`, cut at 256 bytes |
+| 3 | `mail_from` | (none) | Sender of the configured submission, cut at 256 bytes |
+| 4 | `rcpt_to` | (none) | Recipient of the configured submission, cut at 256 bytes |
+| 5 | `body` | (none) | Message of the configured submission, any length, held in the heap until it ends |
+| 6 | `auth_user` | (none) | `AUTH PLAIN` username, cut at 120 bytes; setting it turns authentication on |
+| 7 | `auth_pass` | (none) | `AUTH PLAIN` password, cut at 120 bytes |
+| 8 | `channel_confidential` | 0 | Non-zero declares that a `tls` module sits in front |
+| 9 | `authority` | (none) | Relay as `host[:port]`, port 25, with a host name of at most 253 bytes |
 
-Params describe a single submission. When an envelope is configured, that
-submission is performed once at startup as if its request had arrived — with
-nobody to answer, so its outcome is the status line alone, which is all a
-graph whose only job is one message needs. A connector leaves them unset and
-drives `request_in` instead.
+Id 1 is reserved.
 
-## Timing
+With `mail_from` and `rcpt_to` both set, that submission is performed once at
+startup and its only outcome is the line on `status_out`. Without them the
+module waits for `request_in`.
 
-`timer_class = "wall_clock"`. Two deadlines, both `dev_millis`:
-`CONNECT_TIMEOUT_MS` (10 s) and `REPLY_TIMEOUT_MS` (15 s). A stalled server
-produces `smtp: timeout` and a closed connection, never an indefinite wait.
-
-One dial is on the wire at a time. A dial that timed out still holds that turn
-until the transport answers it, and a connection that opens after its
-submission gave up is closed, so the next submission never speaks on it. A
-submission waits for its turn at most `REPLY_TIMEOUT_MS`.
-
-## Accounts
-
-A submission with a `mail-account` header is sent from the account it names: an
-item of the graph's `secret` provider, with the fields
-
-| Field | Meaning |
-| --- | --- |
-| `host` | The submission server: a name or an address, no port |
-| `port` | Its port; 465 when the item has none |
-| `username`, `password` | SASL PLAIN credentials, at most 120 bytes each, with no NUL |
-
-The module reads the item itself, once per submission, so a requester handles a
-name and never a password, and a changed password is used from the next
-submission on. The credentials are cleared when the submission ends, and the
-staged `AUTH` command as soon as it has gone.
-
-**The item decides where its credentials go.** An account's submission is
-dialled to the item's `host`, whatever `authority` says, and logs in with the
-item's credentials, never `auth_user`. So a requester that names the wrong
-account sends mail from it, and cannot send its password anywhere else. Which
-items an application may read is the provider's to decide.
-
-Accounts need `channel_confidential`, and it is asked before the item is read.
-Compose `tls` with `peer_auth: ca_dns` and no `verify_hostname`: it then checks
-each server's certificate against the host that was dialled, which is the
-account's. A `verify_hostname` would hold every account's server to one name.
+An `authority` that does not parse refuses construction, as does a `body` the
+heap cannot hold. `authority` may be left out only when no submission is
+configured, and then every submission must name an account. A name is sent as a
+name for the network provider to resolve.
 
 ## Authentication
 
-`AUTH PLAIN` (RFC 4616) only, sent with an empty authzid and an initial
-response, so authentication costs one round trip and no continuation state.
-Setting `auth_user` is what turns it on; a password with no username is not a
-credential and is ignored.
+Authentication is `AUTH PLAIN` (RFC 4616) with an empty authorisation identity
+and an initial response, in one round trip. A password without a username is
+ignored.
 
-**A credential is only ever sent on a channel the graph has declared
-confidential.** `AUTH PLAIN` is cleartext, and this module cannot see whether a
-`tls` node sits in front of it — that is what composing transports means. So the
-deployment says, with `channel_confidential`, and the default is to refuse.
+`AUTH PLAIN` sends the password in the clear, and the module cannot see whether
+the channel below it is encrypted. It sends credentials only when
+`channel_confidential` is set and the relay's `EHLO` reply offers `PLAIN`.
+Otherwise the submission ends with outcome 9. It never falls back to an
+unauthenticated submission. The staged command is cleared once it has been sent.
 
-Two things refuse: an undeclared channel, and a server that offered no mechanism
-this module speaks. Both fail the submission rather than quietly falling back to
-an unauthenticated one, and both report `SMTP_OUT_AUTH_UNAVAILABLE` rather than a
-refusal code — the server never saw a credential, so nothing about the message or
-the account is in question, only the graph. Falling back is the tempting
-behaviour and the wrong one: the relay may well accept the message, attribute it
-to nobody, and the operator who configured a username would never learn their
-credentials did not travel.
+## Accounts
 
-LOGIN and CRAM-MD5 are not implemented. LOGIN puts the same secret in the same
-clear over two extra round trips; CRAM-MD5 needs challenge/response state for a
-mechanism whose hash is long past recommending. A mechanism this module does not
-recognise is one it will not use.
+A submission with a `mail-account` header is sent from an item of the graph's
+`secret` provider. The item name is at most 96 bytes: segments of lower-case
+letters, digits, `_` and `-`, separated by single slashes.
 
-## Scope — read this before wiring it
+| Field | Meaning |
+| --- | --- |
+| `host` | Submission server, a name or an address with no port |
+| `port` | Its port; 465 when absent |
+| `username`, `password` | `AUTH PLAIN` credentials, at most 120 bytes each, with no NUL |
 
-**No STARTTLS, no pipelining, one recipient per submission.** STARTTLS is absent
-on purpose, not for want of effort: it asks a module to renegotiate its own
-transport mid-stream, which is the thing a dataflow graph expresses by composing
-nodes instead. Wire Fluxor's `tls` module in client mode between the transport
-and `net_in`/`net_out` for an implicit-TLS submission port — the port 465 shape —
-exactly as `websocket` does for `wss://`, and set `channel_confidential`.
+The connection goes to the item's `host`, whatever `authority` says, and logs in
+with the item's credentials. A requester therefore handles an account name and
+never a password, and cannot direct a password to another server. The provider
+decides which items the application may read.
 
-Without that, the envelope and body cross the wire in the clear, which suits a
-trusted relay or sink behind a security boundary and does *not* suit a public MX
-over the open internet.
+The item is read once per submission, so a changed password applies to the next
+one. The credentials are cleared when the submission ends.
 
-No MX resolution, no queue, no retry, no DSN parsing, no 8BITMIME/SMTPUTF8
-negotiation. Queuing, the retry schedule and idempotency belong to the caller,
-which is why the result classifies a refusal rather than acting on it.
+Accounts need `channel_confidential`, which is checked before the item is read.
+Compose `tls` with `peer_auth: ca_dns` and no `verify_hostname`, so that each
+server's certificate is checked against the account's host.
 
-One submission is performed at a time and each opens its own connection.
-Connection reuse across submissions is a later profile: it multiplies the
-failure modes a result has to describe, and nothing needs it yet.
+## Timing
 
-## Status
+| Deadline | Covers |
+| --- | --- |
+| 10 s | From the transport taking the dial to its answer |
+| 15 s | From the connection opening to the greeting |
+| 15 s | Each command, from staging it to its reply, `QUIT` included |
+| 15 s | Each span of the message, from staging it to the next span or the final reply |
+| 15 s | Reading an account, and waiting to dial, both from the submission's arrival |
 
-The module's behavioural contract: silence until the 220 greeting; the
-conversation advanced exactly once per reply however the bytes are split across
-transport reads; exactly one answer per submission, retained until the channel
-takes it; acceptance decided at end-of-data and never revisited;
-transparency encoding correct across a record boundary; and commands that a real
-MTA (Exim) parses as byte-legal.
+A requester that stalls its message runs out the same 15 s, and the submission
+ends as a deadline. An account that is not read in time is outcome 12.
 
-Known gaps, stated rather than implied:
+A dial that timed out stays outstanding until the transport answers it, and a
+connection it opens late is closed unused. At most 8 dials are outstanding, or 2
+on a 32-bit target.
 
-- **`bcm2712` only.** Same as `websocket`, and for no stronger reason than that
-  nothing has needed it from `rp2350` yet.
-- **Peer identity is an address.** The result carries the address the message
-  was submitted to. Stronger identity comes from the `tls` module's peer
-  identity when a TLS submission profile is selected, and is not restated here.
+Source: `modules/foundation/smtp/mod.rs`, `modules/common/dials.rs`.
+
+## Observability
+
+The module declares no metrics. `status_out` carries one line per submission:
+
+| Line | Outcome |
+| --- | --- |
+| `smtp: delivered` | 0 |
+| `smtp: rejected` | 1, 2, 3 |
+| `smtp: network error` | 4, or 6 when the transport failed after connecting |
+| `smtp: timeout` | 5 |
+| `smtp: connection closed` | 6, when the relay closed |
+| `smtp: auth unavailable` | 9 |
+| `smtp: no such account` | 10 |
+| `smtp: account not allowed` | 11 |
+| `smtp: account unavailable` | 12 |
+| `smtp: account unusable` | 13 |
+| `smtp: cancelled` | The requester aborted |
+
+## Not implemented
+
+- STARTTLS. Compose Fluxor's `tls` module in client mode for implicit TLS, the
+  port 465 form, and set `channel_confidential`. Without it the envelope and
+  message cross the network in the clear.
+- Pipelining, several recipients in one submission, and connection reuse.
+- `AUTH LOGIN` and `AUTH CRAM-MD5`.
+- MX resolution, queuing, retry and delivery-status parsing.
+- `8BITMIME` and `SMTPUTF8` negotiation.
+
+## Related documentation
+
+- [Protocol surfaces](../../../docs/architecture/protocol-surfaces.md): content
+  types and Wave-local records by port.
+- [Limit register](../../../docs/architecture/limit-register.md): every
+  registered ceiling.
+- [`mail`](../mail/README.md): the inbound message parser.

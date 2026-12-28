@@ -4,7 +4,7 @@
 # Boots a Wave graph on the linux target, then runs `wave-loadgen` across every
 # protocol at an increasing offered rate, emitting one JSON line per cell plus a
 # human summary. It is the linux-proxy gate every rig scenario must pass before
-# it is worth booting hardware for (../standards/rig.md §7).
+# it is worth booting hardware for.
 #
 # Usage:
 #   tools/load/suite.sh                       # full ladder, local graph
@@ -13,7 +13,7 @@
 #   tools/load/suite.sh --conns-ladder 1,16,64,128,240,256,288   # concurrency axis
 #   tools/load/suite.sh --duration 30 --out results.ndjson
 #
-# Measurement discipline (../standards/rig.md §6):
+# Measurement discipline:
 #
 #  * Localhost numbers are a FLOOR, not a prediction. Loopback has no NIC, and
 #    the generator competes with the DUT for the same cores. A clean number
@@ -191,7 +191,7 @@ echo
 if [[ "$LOCAL_DUT" == "1" ]]; then
   echo "NOTE: localhost run — no NIC, and the generator shares cores with the DUT."
   echo "      These are a FLOOR. The rig (separate driver host, real link) is the"
-  echo "      quotable number. See ../standards/rig.md §6."
+  echo "      quotable number."
 fi
 if [[ $FAILED_CELLS -gt 0 ]]; then
   echo "RESULT: $FAILED_CELLS cell(s) not clean or not DUT-attributable." >&2

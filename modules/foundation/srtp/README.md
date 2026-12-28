@@ -1,137 +1,166 @@
-# `srtp` — SRTP and SRTCP for one peer, keyed by DTLS
+# `srtp`
 
-Encrypts and authenticates the media `rtp` and `rtcp` send, and opens what the
-peer sends (RFC 3711, RFC 7714), under keys a DTLS handshake agreed (RFC 5764).
-RTP, RTCP and DTLS share one UDP port, which this module binds:
+SRTP and SRTCP (RFC 3711, RFC 7714) for one peer, keyed by DTLS (RFC 5764). The
+module binds the one UDP port that RTP, RTCP and DTLS share, encrypts and
+authenticates what [`rtp`](../rtp/README.md) and [`rtcp`](../rtcp/README.md)
+send, and opens what the peer sends. It builds for rp2350, bcm2712 and linux.
 
-```text
-                ┌── media_in/out ─── rtp
-  net ── srtp ──┼── rtcp_in/out ──── rtcp
-                ├── dtls_in/out ──── tls   its datagrams
-                └── session_in/out ─ tls   its sessions
+Toward `rtp`, `rtcp` and `tls` it stands in for the network: they bind and send
+as they would there. The diagram in
+[realtime.md](../../../docs/architecture/realtime.md) shows the wiring.
 
-  srtp.identity ──► sip.identity_in    the certificate this end shows
-  sip.srtp_ctrl ──► srtp.peer          who the peer is, and the one it shows
-```
+## Division of work
 
-Toward `rtp`, `rtcp` and `tls` it is the network: they bind and send as they
-would there, and need no setting to stand on it.
-
-## Who does what
-
-| | |
+| Module | Does |
 | --- | --- |
-| Fluxor's `tls` | The handshake, the profile, and the peer's certificate held to the fingerprint this module names |
-| Fluxor's `key_vault` | Holds the exported secret and the four session keys made of it; seals and opens packets |
-| `srtp` | The packet format: what is encrypted and what only authenticated, the nonce and index of each packet, the replay windows, which keys are in use |
-| `sip` | Tells the peer our fingerprint and this module the peer's |
+| Fluxor's `tls` | Runs the DTLS handshake, agrees the profile, and checks the peer's certificate against the fingerprint this module names |
+| Fluxor's `key_vault` | Holds the exported secret and the four session keys, and seals and opens packets |
+| `srtp` | Decides what of each packet is encrypted or authenticated, its nonce and index, the replay windows and which keys are in use |
+| `sip` | Tells the peer this end's fingerprint, and this module the peer's |
 
-No key passes through this module. It names keys by handle.
+This module names keys by handle and never holds key bytes.
 
-## What holds, however the graph is wired
+## Guarantees
 
-- **Nothing in the clear.** Without keys, media is dropped and counted, in both
-  directions.
-- **Only the peer is heard.** Datagrams from another address reach nobody, `tls`
-  included. Media goes to the peer's address whatever address a send names.
-- **No keys with a stranger.** The peer's certificate must match its fingerprint
-  before a secret is taken. Only a `tls` with `peer_auth: signalled` compares the
-  two, and with another setting `tls` does not say that it did not. So this
-  module asks for the secret 20 ms before it confirms the peer. An answer in that
-  time shows that nothing is being held back, and the session is ended.
-- **No packet twice.** Each is taken once, and only after its tag verified; what
-  did not verify changes nothing. On the way out no index is used twice under
-  one key: a sender that starts its sequence numbers over has its packets
-  refused until there is a new session.
+- **No media in the clear.** Without keys, media is dropped in both directions.
+- **One peer.** Datagrams from any other address are dropped before they reach
+  `tls`, `rtp` or `rtcp`. Everything sent goes to the peer's address, whatever
+  address the sending module names.
+- **A verified peer.** No keys are made until `tls` has matched the peer's
+  certificate to the signalled fingerprint. The module asks for the secret
+  20 ms before it confirms the peer; a `tls` that answers in that time is not
+  waiting for the confirmation, and the session is ended.
+- **No replay.** A packet is accepted once, and only after its tag verifies. The
+  replay window is 64 packets for each source.
+- **No nonce reuse.** An index is never used twice under one key. If a sender
+  restarts its sequence numbers within a session, its packets are refused until
+  their indices are unused again or a new session is keyed.
 
-A fingerprint is worth what brought it. Over SIP in the clear, whoever can change
-the signalling can change the fingerprint.
+The fingerprint is only as trustworthy as the signalling that carried it. Over
+SIP in the clear, anyone who can change the signalling can replace it.
 
 ## Ports
 
-| Port | Idx | Direction | Wire to |
-| --- | --- | --- | --- |
-| `net_in`, `net_out` | 0 | input, output | The network |
-| `media_in`, `media_out` | 1 | input, output | `rtp.net_out`, `rtp.net_in`; several `rtp` may share them |
-| `rtcp_in`, `rtcp_out` | 2 | input, output | `rtcp.net_out`, `rtcp.net_in` |
-| `dtls_in`, `dtls_out` | 3 | input, output | `tls.cipher_out`, `tls.cipher_in` |
-| `session_in`, `session_out` | 4 | input, output | `tls.clear_out`, `tls.clear_in` |
-| `identity` | 5 | output | `sip.identity_in`: `SrtpIdentity` records |
-| `peer` | — | ctrl_input | `sip.srtp_ctrl`: `SrtpPeer` records |
+| Port | Idx | Direction | Content type | Wire to |
+| --- | --- | --- | --- | --- |
+| `net_in` | 0 | input | `NetProto` | The network |
+| `net_out` | 0 | output | `NetProto` | The network |
+| `media_in` | 1 | input | `NetProto` | `rtp.net_out` |
+| `media_out` | 1 | output | `NetProto` | `rtp.net_in` |
+| `rtcp_in` | 2 | input | `OctetStream` | `rtcp.net_out` |
+| `rtcp_out` | 2 | output | `OctetStream` | `rtcp.net_in` |
+| `dtls_in` | 3 | input | `OctetStream` | `tls.cipher_out` |
+| `dtls_out` | 3 | output | `NetProto` | `tls.cipher_in` |
+| `session_in` | 4 | input | `NetProto` | `tls.clear_out` |
+| `session_out` | 4 | output | `NetProto` | `tls.clear_in` |
+| `identity` | 5 | output | `OctetStream` | `sip.identity_in` |
+| `peer` | n/a | ctrl_input | `OctetStream` | `sip.srtp_ctrl` |
 
-The records are in `modules/common/srtp_wire.rs`. A graph without `tls` on its
-four ports does not start.
+The four `tls` ports are required. Several `rtp` instances may share the media
+pair; each selects its own packets by payload type or route. The module also
+requires the `key_vault` contract.
+
+## Records
+
+`peer` takes 40-byte `SrtpPeer` records, and `identity` emits a 33-byte
+`SrtpIdentity` record each time `tls` reports this end's certificate:
+
+```text
+SrtpPeer      [op: u8][setup: u8][port: u16 LE][ip: 4][sha256: 32]
+SrtpIdentity  [0x10: u8][sha256: 32]
+```
+
+`op` `0x01` sets the peer and `0x02` ends the call, with the other fields 0.
+`setup` is 1 when this end starts the handshake and 0 when it waits. Repeating
+the current peer changes nothing; a different peer, or the end of the call,
+destroys the keys.
+
+Source: `modules/common/srtp_wire.rs`.
 
 ## Parameters
 
-| Id | Name | Default | Meaning |
-| --- | --- | --- | --- |
-| 1 | `local_port` | 5004 | The UDP port. The one the SDP names: `sip.rtp_port` |
-| 2 | `authority` | (none) | The peer's media address as `host[:port]`, a v4 literal, for a graph without signalling |
-| 3 | `fingerprint` | (none) | Its certificate: `sha-256 AA:BB:…`, as an `a=fingerprint:` line has it. Needed with `authority` |
-| 4 | `setup` | `passive` | `active` starts the handshake, `passive` waits for it. For `authority` |
+| Id | Name | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| 1 | `local_port` | u16 | 5004 | The shared UDP port. With `sip`, set it to `sip`'s `rtp_port` |
+| 2 | `authority` | str | (none) | The peer's media address as `host[:port]`, a v4 literal, port 5004, for a graph without signalling |
+| 3 | `fingerprint` | str | (none) | The peer's certificate as `sha-256 AA:BB:…`, as in an `a=fingerprint:` line |
+| 4 | `setup` | str | `passive` | `active` starts the handshake, `passive` waits for it. Applies to `authority` |
 
-Without `peer` wired, `authority` and `fingerprint` are required.
+`authority` and `fingerprint` are set together, and are required when `peer` is
+unwired. Any other combination, or an unknown `setup`, is refused at
+construction with a log line.
 
-## The modules around it
+## Settings of the other modules
 
-`examples/linux/wave_sip_srtp.yaml` is a whole graph.
+| Module | Setting | Reason |
+| --- | --- | --- |
+| `tls` | `transport: 1`, `mode: 1`, `verify_peer: 1`, and a certificate | One DTLS instance both starts and awaits handshakes |
+| `tls` | `peer_auth: signalled` | Holds each session until the peer is confirmed |
+| `tls` | `srtp_profiles` | At least one of `aes128_cm_sha1_80`, `aead_aes_128_gcm` and `aead_aes_256_gcm` |
+| `tls` | `dtls_idle_ms: 0` | The DTLS session is quiet while media flows |
+| `key_vault` | `packet_keys: 4` | Keeps the session keys expanded between packets |
+| `key_vault` | `slots: 16` | Leaves room for a new session's keys beside the current ones |
+| `rtcp` | `authority` | The peer's media address. Reports reach the peer without it, but the peer's reports are dropped by `rtcp` |
+| `rtp` | no `turn_relay` | Packets already wrapped for a relay are not RTP and are dropped |
 
-- **`tls`**: `transport: 1`, `mode: 1`, `verify_peer: 1`, `peer_auth: signalled`,
-  `srtp_profiles` with at least one of `aes128_cm_sha1_80`, `aead_aes_128_gcm`
-  and `aead_aes_256_gcm`, `dtls_idle_ms: 0`, a certificate, and no `authority`.
-  One instance both starts and awaits handshakes. The end that waits chooses the
-  profile.
-- **`key_vault`**: `packet_keys: 4` keeps the session keys expanded between
-  packets. `slots: 16` leaves room for a new session's keys beside the old one's.
-- **`rtcp`**: it sends to the peer whatever its `authority` says, but hears only
-  the address `authority` names. With one port for everything that is the peer's
-  *media* address. Where that is not known beforehand, reports go out and the
-  peer's are not read.
-- **`rtp`**: no `turn_relay`. It would wrap packets for the relay before they get
-  here, and what gets here is then no RTP and is dropped.
-- **On rp2350** a packet may take half the step's deadline in the vault, so one
-  goes per step. If the log says `raise step_deadline_us`, do.
+On a 32-bit target the module makes one vault call a step, so it seals or opens
+one packet a step. If the log says `raise step_deadline_us`, raise it.
 
 ## Sessions
 
-A peer that starts over is keyed beside the session in use, whose keys serve
-until the new ones are there. The end that starts the handshake starts it again
-when it fails or its session ends: after 250 ms, doubling to 8 s. The end of the
-call, or another peer, takes the keys along.
+A peer that starts a new handshake is keyed beside the session in use, whose
+keys serve until the new ones are ready.
+
+When this end starts the handshake it dials again after a failure or the end of
+a session, after 250 ms at first and doubling to 8 s. A session that has not
+named its peer and profile within 1 s is ended.
+
+Datagrams are sorted by their first bytes into DTLS, RTP and RTCP (RFC 7983,
+RFC 5761). Each direction holds 8 sources for media, and the receiving side 8
+more for reports. Packets of a further source are refused.
+
+## Timing
+
+`timer_class = "wall_clock"`: redials and the session deadlines above are real
+time. Sealing and opening depend on no clock.
 
 ## Observability
 
-One line at most every 5 s, while there is traffic or telemetry is collected:
+At most one line every 5 s, while there is traffic or telemetry is collected:
 
 ```text
 [srtp] keyed=1 sealed=201 opened=202 early=4 forged=0 spent=0 stray=0 long=0 full=0
 ```
 
-| | |
+| Field | Counts |
 | --- | --- |
-| `early` | There was no peer, or no keys yet |
-| `forged` | The tag did not verify, or the vault refused |
-| `spent` | Its index was used, or there was no place for its source (8 a direction) |
-| `stray` | Another sender, or no packet of these protocols |
-| `long` | Too long once sealed, or the vault had no time |
-| `full` | The module it was for had no room |
+| `keyed` | 1 while there are session keys |
+| `sealed`, `opened` | Packets encrypted and sent, and packets decrypted |
+| `early` | Packets dropped because there was no peer or no keys |
+| `forged` | Packets whose tag did not verify, or that the vault refused |
+| `spent` | Packets whose index was already used, or whose source had no place |
+| `stray` | Datagrams from another sender, or of no known protocol |
+| `long` | Packets too long once sealed, or that the vault had no time for |
+| `full` | Packets dropped because the receiving module's channel was full |
+
+A session that is refused or ended is logged with the reason.
 
 ## Not implemented
 
-DTLS 1.2: `tls` speaks 1.3 only. Browsers do too; many PBXs and desk phones do
-not. Keys in the SDP (SDES, RFC 4568), other profiles, MKI, IPv6 and ICE. A
-browser therefore needs an ICE agent between the network and this module, or in
-front of it.
+- DTLS 1.2. Fluxor's `tls` speaks DTLS 1.3 only, so a peer limited to 1.2 cannot
+  connect.
+- Keys in the SDP (SDES, RFC 4568), other protection profiles, and MKI.
+- ICE. STUN packets on the port are dropped, so a browser needs an ICE agent
+  between it and this module.
+- IPv6.
+- More than one peer.
 
-## Evidence
+Source: `modules/foundation/srtp/mod.rs`, `modules/common/srtp_core.rs`.
 
-- `tests/harness/tests/srtp_core.rs`: packets and keys byte for byte as RFC 3711,
-  RFC 7714 and libsrtp have them.
-- `tests/harness/tests/srtp.rs`: this module against the network, `tls` and the
-  vault, and against itself at the other end.
-- `tools/e2e/srtp.sh`: calls from Chromium and Firefox through SIP, under every
-  profile and in both DTLS roles, with sound and reports both ways; and one whose
-  certificate is not the one its SDP named, which gets no keys.
+## Related documentation
 
-It has not run on silicon.
+- [realtime.md](../../../docs/architecture/realtime.md): the wiring, and the
+  shared port.
+- [`sip`](../sip/README.md#secured-calls): how a secured call is negotiated.
+- [`rtp`](../rtp/README.md) and [`rtcp`](../rtcp/README.md): the media and the
+  reports protected here.

@@ -124,7 +124,7 @@ fail() {
 
 echo "== credentials =="
 # A mesh root, and one capability per bucket over the storage scope the
-# naming contract gives it (docs/reference/storage-object-naming.md).
+# naming contract gives it (modules/foundation/s3_serve/README.md).
 head -c 32 /dev/urandom >"$D/root.seed"
 MESH_ROOT="$(fluxor modules keygen --key "$D/root.seed" | tail -1)"
 case "$MESH_ROOT" in [0-9a-f]*) [ "${#MESH_ROOT}" -eq 64 ] || fail "keygen printed '$MESH_ROOT'" ;; *) fail "keygen printed '$MESH_ROOT'" ;; esac

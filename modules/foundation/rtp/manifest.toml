@@ -97,6 +97,6 @@ content_type = "OctetStream"
 requires_contract = "channel"
 access = "read"
 
-# Module-scope observability — exempt (see ../standards/observability.md §6).
+# Module-scope observability — exempt: what it carries is counted at the transport.
 [observability]
 exempt = "application-layer demo — byte throughput is observed at the foundation transport (ip/quic/http) it rides"

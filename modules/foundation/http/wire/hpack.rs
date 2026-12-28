@@ -29,7 +29,7 @@
 //! dynamic table is a mutable compression context both endpoints evolve
 //! with every header block, and it cannot be reconstructed on another
 //! host without replaying the connection — so a connection carrying one
-//! can never be migrated (`docs/architecture/session_continuity.md` §HPACK and QPACK). With
+//! can never be migrated (`docs/architecture/session-continuity.md` §Header compression). With
 //! the encoder emitting static-table and literal forms only, and the
 //! decoder holding no state between blocks once the first round trip is
 //! over, the connection's header state is nothing, and its stream table and

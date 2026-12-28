@@ -1,56 +1,101 @@
-# `modules/common` — shared protocol cores
+# Shared cores
 
-Pure, `no_std`, I/O-free cores mounted by Wave's `.fmod` modules. They are
-domain-neutral by construction: no I/O, no allocation, and no knowledge of the
-module that mounts them. Most are framing only. A core that keeps state keeps
-it in the caller's storage and touches nothing else — `ws_session_worker` holds
-one array of sessions and moves bytes between them, which is why it can be the
-worker half of a handoff without owning a channel.
+Protocol logic shared by Wave's modules, or kept apart from a module's I/O.
+These files are not modules and produce no artefact: each module that needs one
+compiles it into its own image with `include!` or `#[path]`.
 
-Each file carries no inner attributes and no test module, so the PIC module
-build can `include!` it verbatim — every consumer compiles the same bytes. A
-core with no module mount is a level-1 capability, tested through its own
-direct fixture in `tests/harness` and never presented as a deployable role.
+A core performs no I/O, allocates nothing and carries no inner attributes, so it
+can be mounted anywhere in a crate. The mounting module supplies the names a
+core expects in scope and owns its timers, buffers and ports.
 
-| Core | Owns | Mounted by |
+SHA-1, SHA-256, Base64 and Ed25519 come from the Fluxor SDK
+(`fluxor_sdk::crypto`) and are not repeated here.
+
+## Web
+
+| File | Owns | Mounted by |
 | --- | --- | --- |
-| `ws_frame_core` | RFC 6455 frame-header decode + validation | `websocket`, `http` (`wire::ws`) |
-| `ws_core` | RFC 6455 upgrade request/verify and the masked frame codec | `websocket` |
-| `ws_admit` | The server-side WS admission records (upgrade report, decision, events) | `http` (`ws_admit`, at its root), `ws_net` (the application side of the same ports) |
-| `ws_session_worker` | The worker's half of session continuity for a `WsFrame` consumer: SessionCtrlV1 attach/drain/export/import/resume, the connection-to-session map, the delivery cursors, export gated on a message boundary | `ws_echo_worker` (fixture); a product worker outside Wave mounts it the same way |
-| `huffman_core` | RFC 7541 Appendix B Huffman code + decoder, as a canonical code: the number of codes of each length, and the symbols in order. RFC 9204 §4.1.2 specifies the SAME code for QPACK, so h2 and h3 share one transcription | `http` (`huffman`, at its root; `wire::hpack`, `wire::qpack`) |
-| `h3_datagram` | The RFC 9297 HTTP/3 DATAGRAM context-id prefix, and a bounded capsule envelope (session, context id, payload) | `http` (`h3_datagram`, at its root; the envelope is exercised by its direct fixture) |
-| `sip_core` | RFC 3261 PCMU-dialog message formatters + response/SDP parsers | `sip` |
-| `sip_dialog` | Bounded UAC/UAS dialog transaction machine — protocol-fact transitions | `sip` |
-| `sip_wire` | The `command_in` / `event_out` record layouts for driving a call | `sip` |
-| `jitter_core` | Bounded RTP reorder window + loss-concealing playout | `jitter` |
-| `rtp_core` | RFC 3550 header decode — fixed header, CSRC list, §5.3.1 extension, §5.1 padding — and therefore which bytes of a packet are payload | `rtp`, `sip` |
-| `smtp_core` | RFC 5321 reply-line parsing, dot-stuffed command builders, lockstep submission phase machine | `smtp` |
-| `smtp_wire` | The `SmtpResult` layout an answer's body carries, and the outcome classification | `smtp` |
-| `rfc5322` | RFC 5322 header-block parsing: addresses, identifiers, date, subject | `mail` |
-| `mime` | MIME structure walking: multipart boundaries, part headers, encodings | `mail` |
-| `mail_wire` | The inbound-message span and facts/body record layouts | `mail` |
-| `hex_core` | ASCII hex, for byte-valued module parameters and bounded evidence lines | `websocket`, `smtp`, `rtp` |
-| `sigv4_core` | AWS SigV4 signing and verification | `s3`, `s3_serve` |
-| `s3_serve_core` | S3 server mechanics: operation classification, the bucket/key → `storage.object` naming contract, error codes and documents, ranges, `aws-chunked` decoding, the credentials file, listing tokens, `CompleteMultipartUpload` part lists | `s3_serve` |
-| `s3_core` | S3 client mechanics over HTTP/1.1 on top of `sigv4_core`: the signed request head, `aws-chunked` body framing, response head and body framing (`Content-Length`, chunked, close) | `s3` |
-| `stun_core` | RFC 5389 message mechanics: header, attribute walk, MESSAGE-INTEGRITY, FINGERPRINT, long-term credential key. RFC 5769-pinned | `stun` |
-| `turn_core` | TURN's relay extension to STUN: allocate/refresh/permission/channel methods, relay attributes, ChannelData framing | — (direct fixture only; no module presents relay mechanics it does not have) |
-| `sframe_core` | RFC 9605 SFrame framing: clear header, sealed payload boundary, what a cipher must authenticate. All 289 published header vectors. Framing, not encryption | — (direct fixture only) |
-| `webrtc_sdp` | The SDP attributes that make a description a WebRTC one: ICE credentials, candidates, DTLS fingerprint. Facts, not a WebRTC stack | `sip` (secured offers and answers) |
-| `srtp_core` | SRTP and SRTCP packet mechanics: the clear part of a packet, its index and nonce, the replay windows, the derivation parts of the session keys, and telling DTLS, RTP and RTCP apart on one port. Names keys, holds none. RFC 3711 and RFC 7714 pinned | `srtp` |
-| `srtp_wire` | The records between a call's signalling and the module that protects its media, and certificate fingerprints as text | `srtp`, `sip` |
-| `dials` | A module's dials: the id of each, which answer is whose, how many have none yet and when a lost one is written off, and the connections that opened too late and are still to be closed | `http` (`dials`, at its root: the proxy and the client), `smtp`, `s3`, `websocket`, `ws_net`, `srtp` |
-| `http_route_key` | The canonical `(host, port, path)` an HTTP request names — host lowercased, trailing dot and default port removed, IPv6 literal validated, path dot-segment- and percent-encoding-normalised — and the refusals: two authorities that disagree, an oversize host or path, a non-ASCII host. Plus the domain-separated digest input a load balancer hashes. Parsing, not placement | `http` (`route_key`, at its root: the h1 `Host` walk, the h2/h3 `:authority`/`host` agreement, the dynamic-route host spelling); the key and digest are consumed by a load balancer (direct fixture here) |
+| `http_route_key.rs` | The key that identifies an `http` route | `http` |
+| `huffman_core.rs` | The Huffman code shared by HPACK and QPACK | `http` |
+| `h3_datagram.rs` | HTTP datagram framing for HTTP/3 | `http` |
+| `ws_frame_core.rs` | WebSocket frame headers and masking | `http`, `websocket` |
+| `ws_core.rs` | The client upgrade, its verification and the client's connection states | `websocket` |
+| `utf8_core.rs` | Incremental UTF-8 validation | `websocket` |
+| `ws_admit.rs` | WebSocket connection events and admission records | `http`, `ws_net` |
+| `ws_session_worker.rs` | The worker side of a WebSocket session handed over by `http` | Modules that take over a session from `http` |
 
-SHA-1 (`Sec-WebSocket-Accept`) and Base64 (the key nonce and accept proof) are
-**Fluxor SDK-owned**, imported from the linked `fluxor_sdk` crate
-(`fluxor_sdk::crypto::{sha1, b64}`). Wave does not carry its own copy.
+## Object storage
 
-Mount order matters where cores call each other: `ws_core` needs `sha1` and
-`b64_encode` in scope, so the SDK crypto is imported before it is `include!`d.
-`ws_session_worker` needs the SDK's `fluxor_sdk::cores::session_handoff`
-(the chunk walk and the cursors) in scope before it, and the `session_ctrl` contract reachable as `sc`.
-`sigv4_core` needs the SDK's `sha256` and `Sha256` in scope, and `s3_core` needs
-`sigv4_core`, so `s3` imports the SDK's SHA-256, then mounts `sigv4_core`, then `s3_core`;
-`s3_serve` imports the SDK's SHA-256, then mounts `sigv4_core`, then `s3_serve_core`.
+| File | Owns | Mounted by |
+| --- | --- | --- |
+| `sigv4_core.rs` | AWS Signature Version 4, signing and verification | `s3`, `s3_serve` |
+| `s3_core.rs` | The client's signed request head, chunked upload framing and response parsing | `s3` |
+| `s3_serve_core.rs` | The server's operations, object names, errors, XML, ranges, credentials and part lists | `s3_serve` |
+
+## Mail
+
+| File | Owns | Mounted by |
+| --- | --- | --- |
+| `smtp_core.rs` | The submission conversation, reply parsing and dot-stuffing | `smtp` |
+| `smtp_wire.rs` | The `SmtpResult` record | `smtp` |
+| `rfc5322.rs` | Message header parsing, addresses and identifiers | `mail` |
+| `mime.rs` | MIME types, multipart delimiters and transfer decoders | `mail` |
+| `mail_wire.rs` | The records on the ports of `mail` | `mail` |
+
+## Realtime
+
+| File | Owns | Mounted by |
+| --- | --- | --- |
+| `sip_core.rs` | SIP message parsing and construction | `sip` |
+| `sip_dialog.rs` | Dialog and transaction state | `sip` |
+| `sip_wire.rs` | The records on the control ports of `sip` | `sip` |
+| `webrtc_sdp.rs` | SDP offers and answers for WebRTC media | `sip` |
+| `rtp_core.rs` | RTP header decoding | `rtp` |
+| `rtp_payload.rs` | Payload formats for PCMU, PCMA, Opus, H.264 and VP8 | `jitter`, `rtp` |
+| `rtp_wire.rs` | The receive records and the RTCP statistics records that `rtp` emits | `jitter`, `rtcp`, `rtp` |
+| `rtp_route.rs` | The receive route table, by MID, payload type and SSRC | `rtp` |
+| `rtp_pacer.rs` | Send pacing and clock drift | `rtp` |
+| `rtp_congestion.rs` | The target bitrate, from loss and round-trip time | `rtp` |
+| `rtp_sync.rs` | The map from RTP timestamps to wall-clock time | `rtp` |
+| `hex_core.rs` | Hexadecimal encoding and decoding | `rtp` |
+| `jitter_core.rs` | The reordering buffer and its playout decisions | `jitter` |
+| `rtcp_core.rs` | RTCP packets, reception statistics and the report interval | `rtcp` |
+| `srtp_core.rs` | SRTP and SRTCP protection, key derivation and replay windows | `srtp` |
+| `srtp_wire.rs` | The control records between `sip` and `srtp` | `sip`, `srtp` |
+| `sframe_core.rs` | SFrame headers, nonces and the replay window (RFC 9605) | None |
+
+## Traversal
+
+| File | Owns | Mounted by |
+| --- | --- | --- |
+| `stun_core.rs` | STUN messages, integrity and fingerprint (RFC 8489) | `rtp`, `stun` |
+| `stun_txn.rs` | Client retransmission, response matching and the result record | `stun` |
+| `turn_core.rs` | TURN messages and ChannelData framing | `rtp` |
+| `turn_media.rs` | RTP carried through a TURN relay | `rtp` |
+
+## Connections
+
+| File | Owns | Mounted by |
+| --- | --- | --- |
+| `dials.rs` | The account of outstanding dials, and of connections that open late | `http`, `s3`, `smtp`, `srtp`, `websocket` |
+| `dg_authority.rs` | The `host[:port]` authority of a datagram peer | `rtcp`, `rtp`, `sip`, `srtp`, `stun` |
+
+## Mount order
+
+Some cores use names from others, which must be in scope first:
+
+| Core | Needs |
+| --- | --- |
+| `ws_core.rs` | `ws_frame_core.rs`, and the SDK's SHA-1 and Base64 as `sha1` and `b64` |
+| `sigv4_core.rs` | The SDK's `sha256` |
+| `s3_core.rs`, `s3_serve_core.rs` | `sigv4_core.rs` |
+| `turn_core.rs` | `stun_core.rs` |
+| `turn_media.rs` | `stun_core.rs` and `turn_core.rs` |
+| `ws_session_worker.rs` | The SDK's `session_handoff`, and its `session_ctrl` as `sc` |
+
+## Related documentation
+
+- [Architecture model](../../docs/architecture/model.md): the modules and what
+  Wave owns.
+- [Protocol surfaces](../../docs/architecture/protocol-surfaces.md): content
+  types and Wave-local records by port.

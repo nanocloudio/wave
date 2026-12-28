@@ -67,8 +67,8 @@ pub(crate) const HANDLER_FS_LIST: u8 = 8;
 /// route with `:status 200`, `content-type: application/grpc`, the request's
 /// Length-Prefixed Message echoed back, and a trailing `grpc-status: 0`.
 ///
-/// Deliberately method-AGNOSTIC. `docs/specification.md` keeps "service
-/// semantics, protobuf schemas, and method dispatch" with the application, so
+/// Deliberately method-AGNOSTIC. `docs/architecture/model.md` leaves services,
+/// methods and message schemas with the application, so
 /// this is a grpcbin-shaped echo for load and conformance work — not an RPC
 /// framework. HTTP/2 only: gRPC has no HTTP/1 binding.
 #[cfg(feature = "h2")]
@@ -83,7 +83,7 @@ pub(crate) const HANDLER_GRPC: u8 = 10;
 /// owning what the request means.
 ///
 /// Method-AGNOSTIC by design, and for the same reason `HANDLER_GRPC` is: the
-/// route table matches on path, and `docs/specification.md` places method
+/// route table matches on path, and `docs/architecture/model.md` leaves method
 /// dispatch with the application. A route declaring this handler receives GET,
 /// PUT, DELETE and everything else alike, and answering 405 to the ones it does
 /// not implement is the application's call, not the gateway's.

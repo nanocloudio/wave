@@ -14,7 +14,7 @@
 #     suites do run, but `tools/load/wave-bench` is built and tested by nothing.
 #
 # This closes both holes. Without it CI would summarise GREEN with the loadgen
-# unbuilt and neither host crate linted (../standards/make.md §5 — the loam trap):
+# unbuilt and neither host crate linted:
 # exactly the failure mode Chronicle hit when it removed its crates, and why it
 # carries ../chronicle/scripts/module-tests-e2e.sh.
 #

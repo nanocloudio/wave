@@ -107,8 +107,7 @@ params = [{ tag = 100, default = 0, bytes_each = 0 }]
 # mux pump: it is live code in `full`, so leaving it out is bytes off the
 # artefact rather than bytes `--gc-sections` would have dropped anyway. An
 # unreachable layer would make this variant byte-identical to `full` and not
-# worth carrying. The measured delta is in the module README, and
-# `tools/ci/fmod_size_budget.sh` holds both sizes.
+# worth carrying. `tools/ci/fmod_size_budget.sh` holds both sizes.
 [[variant]]
 name = "h2"
 features = ["h1", "h2", "ws", "app", "session", "dyn_tables"]
@@ -669,7 +668,7 @@ max_record = 195
 # ── Session anchor (SessionCtrlV1 to the fan-out workers) ──────────────
 #
 # The control plane that makes a fan-out WebSocket a Fluxor session
-# (`server/session.rs`, `docs/architecture/session_continuity.md`). Worker 0's
+# (`server/session.rs`, `docs/architecture/session-continuity.md`). Worker 0's
 # data plane IS `ws_out` / `ws_in`; its control pair is `ctrl_out` /
 # `ctrl_in`. A standby worker gets its own control AND data pairs
 # (`ctrl2_*`, `ws2_*`), following the `ctrl2` / `data2` shape of fluxor's

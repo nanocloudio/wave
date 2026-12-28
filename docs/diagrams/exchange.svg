@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="616" viewBox="0 0 920 616"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">One request answered by an application</title>
+  <desc id="d">A sequence between a client, Wave's HTTP server and an application. The client sends its request head. The server writes a HEAD record, with the target, the header fields and the response credit. The application grants request credit with a CREDIT record, at which the server answers 100 Continue if an HTTP/1.1 client asked for it. The client sends its body and the server forwards it in BODY records, never past the credit granted; the last carries no MORE flag. The application answers with a HEAD record carrying the status, and the server sends the status line and headers. The application streams the response in BODY records within the response credit, and the server sends them on and grants more credit as the bytes leave for the client. A BODY without MORE ends the response. A note says that a small body already received whole rides in the request HEAD, and then the steps shown in the first band do not happen.</desc>
+  <style>
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="box" x="40" y="40" width="170" height="48" rx="6"/>
+  <text class="name" x="125" y="59.5">CLIENT</text>
+  <text class="sub" x="125" y="77.5">any HTTP version</text>
+  <path class="lead" d="M125 88 L125 548"/>
+  <rect class="core" x="375" y="40" width="170" height="48" rx="6"/>
+  <text class="name" x="460" y="59.5">HTTP</text>
+  <text class="sub" x="460" y="77.5">server</text>
+  <path class="lead" d="M460 88 L460 548"/>
+  <rect class="purple-box" x="710" y="40" width="170" height="48" rx="6"/>
+  <text class="name" x="795" y="59.5">APPLICATION</text>
+  <text class="sub" x="795" y="77.5">answers requests</text>
+  <path class="lead" d="M795 88 L795 548"/>
+  <path class="wire" d="M127 122 L458 122" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="115">request head</text>
+  <path class="wire" d="M462 140 L793 140" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="133">HEAD: target, fields, response credit</text>
+  <rect class="plat" x="52" y="160" width="816" height="166" rx="10"/>
+  <text class="lab" x="137" y="180">A BODY TOO LONG FOR THE HEAD</text>
+  <path class="wire" d="M793 208 L462 208" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="201">CREDIT: request bytes</text>
+  <path class="wire" d="M458 226 L127 226" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="219">100 Continue, on HTTP/1.1 if asked for</text>
+  <path class="wire" d="M127 258 L458 258" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="251">body</text>
+  <path class="wire" d="M462 276 L793 276" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="269">BODY, within the credit</text>
+  <path class="wire" d="M462 308 L793 308" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="301">BODY, the last: no MORE</text>
+  <path class="wire" d="M793 362 L462 362" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="355">HEAD: status, fields</text>
+  <path class="wire" d="M458 380 L127 380" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="373">status and headers</text>
+  <path class="wire" d="M793 420 L462 420" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="413">BODY, within the response credit</text>
+  <path class="wire" d="M458 438 L127 438" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="431">body</text>
+  <path class="wire" d="M462 470 L793 470" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="463">CREDIT, as bytes leave for the client</text>
+  <path class="wire" d="M793 510 L462 510" marker-end="url(#a)"/>
+  <text class="tag" x="627.5" y="503">BODY, the last: no MORE</text>
+  <path class="wire" d="M458 528 L127 528" marker-end="url(#a)"/>
+  <text class="tag" x="292.5" y="521">end of the body</text>
+  <text class="note" x="460" y="580">Every record carries the exchange id, so an application may answer many requests in any order.</text>
+</svg>

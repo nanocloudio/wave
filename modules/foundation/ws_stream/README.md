@@ -1,48 +1,68 @@
-# `ws_stream` — `WsFrame` ⇄ `OctetStream` adapter
+# `ws_stream`
 
-Bridges the WebSocket-frame envelope used by `http`'s `ws_in` / `ws_out` ports
-and a raw byte stream, so an application module can ride a WebSocket without
-touching WS framing.
+An adapter between the WebSocket ports of `http` and a plain byte stream, for
+one connection at a time. It lets an application exchange bytes with a browser
+without handling frames. It builds for rp2040, rp2350, bcm2712, linux and wasm.
 
-Bytes only. A consumer that needs *connections* — one that binds a peer
-identity to a session, Fluxor's `remote_channel` above all — takes `net_proto`
-from [`ws_net`](../ws_net/README.md) instead: a byte stream says nothing about
-when a session begins or ends, and a carrier must not assume it.
+A byte stream does not show where a connection begins or ends. A consumer that
+needs that takes [`ws_net`](../ws_net/README.md).
+[HTTP applications](../../../docs/architecture/http-applications.md) shows
+both beside `http`.
 
-Wire layout (mirrors `http`'s `server::ws::ws_emit_fanout_frame`):
+## Ports
+
+| Port | Idx | Direction | Content type | Carries |
+| --- | --- | --- | --- | --- |
+| `tx_in` | 0 | input | `OctetStream` | Bytes from the application |
+| `rx_in` | 1 | input | `WsFrame` | Frames from `http.ws_out` |
+| `tx_out` | 0 | output | `WsFrame` | Frames to `http.ws_in` |
+| `rx_out` | 1 | output | `OctetStream` | Bytes to the application |
+| `telemetry` | 2 | output | `Telemetry` | Metrics; optional |
+
+The module has no parameters.
+
+## Framing
+
+`WsFrame` is a Fluxor content type:
 
 ```text
 [conn_id u32 LE][opcode u8][fin u8][payload_len u16 LE][payload]
 ```
 
-Flow:
+Bytes from `tx_in` are sent as complete binary messages of at most 4096 bytes.
+The payloads of text, binary and continuation frames go to `rx_out`, without
+their boundaries. Close, ping and pong frames are dropped.
 
-```text
-tx_in  (OctetStream)  →  tx_out (WsFrame)  →  http.ws_in   → browser
-browser → http.ws_out →  rx_in  (WsFrame)  →  rx_out (OctetStream)
-```
+## The active connection
 
-The adapter tracks the active client connection's `conn_id` from the most
-recently observed inbound frame and stamps it on outbound frames. **One
-connection at a time:** a second client replaces the first. Multi-connection
-routing is a session-layer concern above this module.
+The connection of the most recent inbound frame is the active one, and outbound
+frames go to it. When a frame arrives from another connection, that one becomes
+active, and bytes still held for the old one, including unread bytes on `tx_in`,
+are discarded.
 
-## Ports
+Before any frame has arrived, outbound frames name no connection. `http`
+delivers those when exactly one application WebSocket is open, and otherwise
+drops them.
 
-| Port | Direction | Content type |
-| --- | --- | --- |
-| `tx_in` | input | `OctetStream` |
-| `rx_in` | input | `WsFrame` |
-| `tx_out` | output | `WsFrame` |
-| `rx_out` | output | `OctetStream` |
-| `telemetry` | output (index 2, optional) | `Telemetry` |
+Source: `modules/foundation/ws_stream/mod.rs`.
 
-`bytes_in` counts payload delivered inbound to `rx_out`; `bytes_out` counts
-`WsFrame` bytes sent to `tx_out`.
+## Observability
 
-## Boundary
+With `telemetry` collected, the module reports every 5 s:
 
-`WsFrame` itself remains a **Fluxor** content-type contract — Wave consumes the
-name and its layout without assigning a replacement identifier
-(`docs/reference/protocol-surfaces.md`). Browser and native `WebSocket` host APIs
-remain Fluxor platform providers.
+| Metric | Counts |
+| --- | --- |
+| `bytes_in` | Payload delivered to `rx_out` |
+| `bytes_out` | `WsFrame` bytes written to `tx_out`, headers included |
+
+## Not implemented
+
+- Several connections at once.
+- Text messages to the browser. Every message sent is binary.
+
+## Related documentation
+
+- [HTTP applications](../../../docs/architecture/http-applications.md):
+  WebSocket fan-out and the choice between adapters.
+- [Protocol surfaces](../../../docs/architecture/protocol-surfaces.md): content
+  types and Wave-local records by port.

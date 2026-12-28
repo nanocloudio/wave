@@ -20,7 +20,7 @@
 //! integers a checkpoint can hold. Required Insert Count is pinned at
 //! zero on every block this module emits. Introducing a dynamic table
 //! here breaks connection continuity, not merely compression ratios
-//! (`docs/architecture/session_continuity.md` §HPACK and QPACK);
+//! (`docs/architecture/session-continuity.md` §Header compression);
 //! `tests/harness/tests/header_compression_invariant.rs` holds it.
 //!
 //! The module covers the static table, the integer codec, the block

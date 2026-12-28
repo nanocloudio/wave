@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rig pre-flight guard (../standards/rig.md §4, §1a).
+# Rig pre-flight guard.
 #
 # Called by the rig build recipe before and after `fluxor build`. Each check
 # corresponds to a failure mode that reports itself as something else:

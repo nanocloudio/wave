@@ -1,98 +1,89 @@
-# `ws_net` — `net_proto` over a server-side WebSocket
+# `ws_net`
 
-A WebSocket route is a place connections arrive, so what sits above one is a
-`net_proto` provider: the same contract `linux_net` implements for TCP and
-`tls` speaks on its clear side. That is what lets a connection-bearing
-consumer — Fluxor's `remote_channel` above all — ride a WebSocket with its
-session semantics intact.
+An adapter that presents a WebSocket route on `http` as a `net_proto` transport.
+A consumer above it sees connections open, carry data and close, as it would
+over TCP or `tls`. It builds for rp2350, bcm2712, linux and wasm.
 
-`ws_stream` is the adapter for consumers that want bytes and nothing more. The
-difference is not framing but whether connections exist: this module reports
-when one opens and when it closes, and a carrier that binds an authenticated
-peer to a session needs exactly that. Handed a bare byte stream it would have
-to assume a session around it, which is the one assumption such a carrier must
-not make.
-
-```text
-browser → http.ws_out → rx_in  (WsFrame)  → net_out (NetProto) → consumer
-consumer → net_in (NetProto) → tx_out (WsFrame) → http.ws_in  → browser
-```
-
-## Connection ids pass through
-
-The `ws_frame` envelope's `conn` is the transport connection id widened to u32,
-and `http` stamps it from the `MSG_ACCEPTED` its own slot was opened with. An
-id here is therefore the same id `tls` reported on `peer_identity` for that
-connection, and a consumer can join the two. Renumbering would break exactly
-that join, so this module allocates nothing: every id it reports is one it was
-given.
-
-`http` owns the id space, so `net_proto`'s release rule — a transport holding a
-closed id back from the next accept — is not this module's to enforce, and it
-needs nothing from it. `CMD_CLOSE` for an id no longer live is a no-op, which
-the contract already allows.
-
-A frame is only ever sent to the connection it names. One for a connection this
-module no longer holds is dropped rather than handed to `http`'s fan-out
-sentinel, which resolves to whichever connection is active — and that is how a
-consumer tidying up one session would close the session that replaced it.
-
-## Connections come from the lifecycle
-
-A connection is reported when `http` commits it — its `opened` event on
-`event_in` — not when it first sends a frame. A carrier greets its peer before
-the peer says anything, so a module that learned of connections only from their
-traffic would wait on a greeting the peer is waiting on too.
-
-## Sessions are numbered by the stage below
-
-`http`'s `opened` event carries the session generation the stage beneath it
-numbered the connection's session with: `tls` numbers each session it opens,
-and names it by the same number on its `peer_identity` records. This module
-appends that generation to the `MSG_ACCEPTED` it gives the consumer — at the
-place `net_proto::session_generation` reads it — which is what lets a consumer
-that binds a session to an authenticated peer (`remote_channel` under
-`require_peer: 1`) join the two. With nothing below `http` numbering sessions
-the generation is 0 and nothing is appended: a consumer is never told a session
-was numbered when it was not.
-
-## What it answers
-
-| From the consumer | Effect |
-| --- | --- |
-| `CMD_BIND [port]` | The route is the bind, so it has already succeeded: answered `MSG_BOUND [0][port]`. The port is remembered and echoed on every accept, so a consumer fanned alongside others claims only its own connections. |
-| `CMD_SEND [conn][data]` | One binary `WsFrame` to that connection. |
-| `CMD_CLOSE [conn]` | A close `WsFrame`, and the connection is forgotten. |
-| `CMD_CONNECT` / `CMD_CONNECT_TO` | `MSG_ERROR` `UNKNOWN_OP` on the requester tag. A served route has no outbound side, and a provider that dropped a dial silently would leave its consumer waiting out a deadline for a connection nothing attempted. |
-
-| From the browser | Effect |
-| --- | --- |
-| Data frame for a connection `event_in` never reported | `MSG_ACCEPTED [conn][port]` with no generation, then the payload as `MSG_DATA`. A consumer that binds sessions to peers refuses it. |
-| Data frame (text, binary, continuation) | `MSG_DATA [conn][data]`, split across frames when longer than `MAX_DATA_FRAGMENT`. |
-| Close | `MSG_CLOSED [conn]`. |
-| Ping, pong | Ignored; they are the HTTP server's business. |
-
-| From `http`'s `event_in` | Effect |
-| --- | --- |
-| `opened` | `MSG_ACCEPTED [conn][port]`, followed by `[generation]` when the session is numbered. |
-| `closed` | `MSG_CLOSED [conn]`, and the connection is forgotten. |
+Use it for a consumer that binds state or a peer identity to a connection, such
+as Fluxor's `remote_channel`. A consumer that needs only bytes takes
+[`ws_stream`](../ws_stream/README.md).
+[HTTP applications](../../../docs/architecture/http-applications.md) shows
+both beside `http`.
 
 ## Ports
 
-| Port | Direction | Content type |
-| --- | --- | --- |
-| `net_in` | input | `NetProto` |
-| `rx_in` | input (index 1) | `WsFrame` |
-| `event_in` | input (index 2) | `OctetStream` — `http`'s `ws_event_out` |
-| `net_out` | output | `NetProto` |
-| `tx_out` | output (index 1) | `WsFrame` |
-| `telemetry` | output (index 2, optional) | `Telemetry` |
+| Port | Idx | Direction | Content type | Carries |
+| --- | --- | --- | --- | --- |
+| `net_in` | 0 | input | `NetProto` | Commands from the consumer, records up to 8192 bytes |
+| `rx_in` | 1 | input | `WsFrame` | Frames from `http.ws_out` |
+| `event_in` | 2 | input | `OctetStream` | Connection events from `http.ws_event_out` |
+| `net_out` | 0 | output | `NetProto` | Events to the consumer, records up to 1483 bytes |
+| `tx_out` | 1 | output | `WsFrame` | Frames to `http.ws_in` |
+| `telemetry` | 2 | output | `Telemetry` | Metrics; optional |
 
-`bytes_in` counts payload delivered inbound as `MSG_DATA`; `bytes_out` counts
-payload sent outbound from `CMD_SEND`.
+The module has no parameters.
+
+## Connections
+
+`http` reports a connection on `event_in` when it commits the upgrade, and the
+consumer is told then, before the browser has sent anything. A consumer that
+greets its peer first can therefore do so.
+
+Connection ids are those `http` uses, which are the transport's own. An id here
+matches the one `tls` reports on `peer_identity`, so a consumer can join the
+two. When the stage below numbers its sessions, `MSG_ACCEPTED` carries that
+session generation as well; otherwise the generation is 0.
+
+Up to 8 connections are tracked at once. A frame is sent only to the connection
+it names, and one for a connection that has gone is dropped.
+
+## Translation
+
+| From the consumer | Effect |
+| --- | --- |
+| `CMD_BIND` | Answered `MSG_BOUND`; the port is echoed on every accept |
+| `CMD_SEND` | One binary WebSocket message to that connection |
+| `CMD_CLOSE` | A close frame; the connection is forgotten and no `MSG_CLOSED` follows |
+| `CMD_CONNECT_TO` | `MSG_ERROR` with `UNKNOWN_OP`, since a served route cannot dial |
+
+A malformed `CMD_BIND`, or one asking for unknown sidebands, is answered
+`MSG_ERROR` with `INVALID`. No sideband is granted.
+
+| From `http` | Effect |
+| --- | --- |
+| `opened` event | `MSG_ACCEPTED` |
+| `closed` event, or a close frame | `MSG_CLOSED` with kind gone |
+| Text, binary or continuation frame | `MSG_DATA`, split at 1478 bytes |
+| Data for a connection not yet reported | `MSG_ACCEPTED` with generation 0, then the data |
+| Ping or pong | Ignored; `http` answers them |
+
+WebSocket message boundaries are not kept across the split.
+
+Source: `modules/foundation/ws_net/mod.rs`.
 
 ## Backpressure
 
-Each direction holds at most one frame in flight, and new input is read only
-once both are clear. A write that cannot land consumes nothing, so the buffer
-is left as it was and offered again on the next step. Nothing is dropped.
+Each direction holds one frame. A frame that its output cannot take is offered
+again on the next step, and no more is read in that direction until it has gone.
+The other direction continues.
+
+## Observability
+
+With `telemetry` collected, the module reports about every 5 s while bytes move:
+
+| Metric | Counts |
+| --- | --- |
+| `bytes_in` | Payload delivered to the consumer as `MSG_DATA` |
+| `bytes_out` | Payload sent from `CMD_SEND` |
+
+## Not implemented
+
+- Outbound connections. [`websocket`](../websocket/README.md) is the client.
+- Text messages to the browser. Every message sent is binary.
+
+## Related documentation
+
+- [HTTP applications](../../../docs/architecture/http-applications.md):
+  WebSocket fan-out and the choice between adapters.
+- [Protocol surfaces](../../../docs/architecture/protocol-surfaces.md): the
+  event record and other Wave-local records.

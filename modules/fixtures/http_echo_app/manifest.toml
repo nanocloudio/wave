@@ -8,9 +8,8 @@ hardware_targets = ["rp2350", "bcm2712", "linux"]
 # product module, which is why it lives in `modules/fixtures/` rather than
 # `modules/foundation/`.
 #
-# `docs/specification.md` places "HTTP application resources, tenant routing
-# policy, authorization, CDN policy, webhook meaning, or business handlers"
-# OUTSIDE Wave. A permanent application module here would contradict that. What
+# What a request means belongs to an application, outside Wave
+# (`docs/architecture/model.md`), so no product module here answers one. What
 # Wave does own is the port SURFACE — the exchange records `http` speaks as a
 # requester and the id it packs into them — and a surface with nothing on the
 # far side of it is untested by construction.

@@ -12,7 +12,7 @@ target/
 *.tmp
 
 
-# Shadow-tracked (see standards/test-tracking.md) — versioned in
+# Shadow-tracked — versioned in
 # .git-shadow/, never pushed to this repo's remote. `benches/` and `fuzz/`
 # are omitted until those tiers exist; add them here and in
 # .git-shadow/info/exclude together if they are introduced.

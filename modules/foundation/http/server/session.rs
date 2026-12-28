@@ -9,7 +9,7 @@
 //! there and detaches the old worker — so the worker can be replaced during
 //! maintenance while the client's connection stays open
 //! (`../fluxor/docs/architecture/protocol_surfaces.md` §Continuity Classes,
-//! class `edge_anchored`; `docs/architecture/session_continuity.md`).
+//! class `edge_anchored`; `docs/architecture/session-continuity.md`).
 //!
 //! # What moves and what does not
 //!

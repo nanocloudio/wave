@@ -37,8 +37,8 @@ use fluxor_rt::*;
 // the same bytes. Public under host-test only, on the same precedent as http's
 // `wire_h2` / `qpack`: the vector suites in `tests/harness/tests/` pin these
 // directly, and the firmware's symbol surface is unchanged because the mods are
-// private off host-test. `modules/**` has a hard inline-test ban
-// (../standards/tests.md §1), so reaching them through the rlib is the only route.
+// private off host-test. `modules/**` may hold no inline
+// tests, so reaching them through the rlib is the only route.
 // The peer, named once as `host[:port]`. A SIP dialog builds its request
 // URI and its Via from the peer's ADDRESS, so this authority must be a v4
 // literal: there is no address to write into a header for a name whose
