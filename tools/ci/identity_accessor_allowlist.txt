@@ -55,3 +55,6 @@ modules/foundation/http/client/provider.rs|u64::from_le_bytes([e[8], e[9], e[10]
 modules/foundation/http/client/provider.rs|hdr[0..2].copy_from_slice(&(rec.len() as u16).to_le_bytes());|exchange client request-queue entry header (len, credit, arrival time) in this module's own heap; Wave-local layout owned here, not an identity
 modules/foundation/http/client/provider.rs|hdr[8..16].copy_from_slice(&now.to_le_bytes());|exchange client request-queue entry header (len, credit, arrival time) in this module's own heap; Wave-local layout owned here, not an identity
 modules/foundation/http/client/provider.rs|let credit = credit.saturating_add(bytes).to_le_bytes();|exchange client request-queue entry header (len, credit, arrival time) in this module's own heap; Wave-local layout owned here, not an identity
+modules/foundation/srtp/mod.rs|let len = ((DG_V4_PREFIX + data_len) as u16).to_le_bytes();|frame length — framing, not a connection identity
+modules/foundation/srtp/mod.rs|u16::from_le_bytes([a[4], a[5]]),|TCP/UDP port — transport addressing, not a connection identity
+modules/foundation/srtp/mod.rs|s.tx[NET_FRAME_HDR + 6..DATA].copy_from_slice(&peer.port.to_le_bytes());|TCP/UDP port — transport addressing, not a connection identity

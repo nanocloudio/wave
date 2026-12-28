@@ -170,5 +170,6 @@ and the full §6.3 membership/reconsideration algorithm — the interval here
 assumes the two-party session `rtp` and `sip` compose.
 
 **Nothing here encrypts.** Reports travel in the clear and this module takes no
-key. SRTCP is the network path's to apply, as SRTP is for the media
-(`docs/specification.md`).
+key. Wire `net_in` and `net_out` to the `srtp` module in place of the network and
+they are encrypted on their way. `authority` is then the peer's *media* address,
+since one port carries both (`../srtp/README.md`).

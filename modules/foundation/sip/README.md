@@ -8,6 +8,9 @@ formatters and response/SDP parsers) and `sip_dialog` (the transaction FSM).
 The media path is the separate `rtp` (endpoint, packetise/depacketise) and
 `jitter` (reorder/depacketize) modules, driven over control records.
 
+With the `srtp` module wired as well, every call is a secured one: see
+[Secured calls](#secured-calls).
+
 ## What it owns, and what it does not
 
 It owns **protocol facts**: when an INVITE is legal, what an ACK answers, and
@@ -42,6 +45,8 @@ graph.
 | `rtp_ctrl` | 1 | output | `OctetStream` | 8-byte control records to `rtp.endpoint` and `jitter.media_ctrl` |
 | `command_in` | 1 | input | `OctetStream` | `SipCommand` records: dial, accept, reject, hang up, cancel |
 | `event_out` | 2 | output | `OctetStream` | `SipEvent` records: one per call transition |
+| `identity_in` | 2 | input | `OctetStream` | `SrtpIdentity` records from `srtp.identity`: the certificate our media shows |
+| `srtp_ctrl` | 3 | output | `OctetStream` | `SrtpPeer` records to `srtp.peer`: whose media the call's is, and its end |
 | `call` | — | ctrl_input | `FmpMessage` | Any byte: place a call from `Ready`, hang up from `Active` |
 
 ### Commands and events
@@ -86,8 +91,34 @@ the call ends as timed out and its media stops.
 
 The peer is known by its source address and by nothing else. That is no
 authentication, and it does not hold where a stranger can send from a forged
-address. Media is plain RTP as well, so use this module on a network you trust,
-or behind a proxy that authenticates callers and is the `authority` named here.
+address. Use this module on a network you trust, or behind a proxy that
+authenticates callers and is the `authority` named here.
+
+### Secured calls
+
+Wire `identity_in` and `srtp_ctrl` to an `srtp` module, and calls are for
+DTLS-SRTP (RFC 5763, RFC 5764) or are not made at all. The module does not start
+with only one of the two wired.
+
+- **An offer** must have one audio stream with PCMU among its formats, under
+  `UDP/TLS/RTP/SAVP` or `SAVPF`, with one SHA-256 `a=fingerprint`, an `a=setup`
+  and `a=rtcp-mux`. Any other is refused with 488. The answer keeps the offer's
+  profile, names our certificate, and takes the handshake where it may.
+- **An answer** to our offer must have the same. One that does not is confirmed
+  and the call is ended at once with a `BYE`; its event is `FAILED`.
+- **Until `srtp` has told our certificate** commands wait in their channel and
+  offers get no answer, which has the caller repeat them.
+
+A module without `srtp` refuses the reverse: an offer that is not for plain
+`RTP/AVP` or `AVPF` gets 488 too.
+
+`rtp_port` must be `srtp`'s `local_port`. The fingerprints travel in the
+signalling, which this module sends over plain UDP: who can change that can put
+themselves in the middle of a secured call. `srtp`'s README has the rest of the
+graph.
+
+Messages up to 1472 bytes are read. A browser's own offer is longer than that:
+a gateway that speaks SIP for one has to leave out what no phone needs.
 
 ## Parameters
 
@@ -99,7 +130,7 @@ or behind a proxy that authenticates callers and is the `authority` named here.
 | 6 | `auto_answer` | 0 | 1 answers an inbound `INVITE` without asking above; 0 ignores it. Does not apply while `command_in` is wired |
 | 9 | `authority` | (none) | Peer signalling endpoint as `host[:port]`, port 5060, a v4 literal. The only address calls are taken from |
 
-Ids 3, 4, 7 and 8 are closed — the ids are wire positions, so a gap stays a
+Ids 3, 4, 7 and 8 are closed and the next is 10 — the ids are wire positions, so a gap stays a
 gap rather than being reused.
 
 ## Timing
@@ -115,14 +146,15 @@ vectors compile identical bytes:
 
 - `sip_core.rs` — INVITE/ACK/BYE/200-OK formatters, response and SDP parsers;
 - `sip_dialog.rs` — the bounded UAC/UAS transaction FSM, protocol facts only;
+- `webrtc_sdp.rs` — the SDP reader for secured offers and answers;
+- `srtp_wire.rs` — the records to and from `srtp`, and fingerprints as text;
 - `hex_core.rs` — hex for byte-valued parameters.
 
 ## Not claimed
 
 TLS/SIPS, digest authentication, REGISTER, re-INVITE, transfer, hold, forking,
-multi-party mixing, RTCP, and any codec other than PCMU. The media this module
-starts is plain RTP: SRTP is the network path's to apply, and nothing there
-applies it yet (`docs/specification.md`).
+multi-party mixing, RTCP, ICE, keys in the SDP (SDES), and any codec other than
+PCMU.
 
 ## Status
 

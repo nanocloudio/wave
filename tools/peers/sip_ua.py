@@ -53,8 +53,7 @@ def sdp(local_ip, rtp_port):
     )
 
 
-def invite(dut_ip, dut_port, local_ip, local_port, rtp_port, call_id, branch, tag):
-    body = sdp(local_ip, rtp_port)
+def invite(dut_ip, dut_port, local_ip, local_port, body, call_id, branch, tag):
     return (
         f"INVITE sip:wave@{dut_ip}:{dut_port} SIP/2.0\r\n"
         f"Via: SIP/2.0/UDP {local_ip}:{local_port};branch=z9hG4bK{branch}\r\n"
@@ -179,7 +178,8 @@ def _dialog(dut_ip, dut_port, local_ip, local_port, rtp_port, frames, call_id, t
     rtp.settimeout(0.005)
 
     # ── INVITE ──────────────────────────────────────────────────────────
-    sip.sendto(invite(dut_ip, dut_port, local_ip, local_port, rtp_port, call_id, "1", tag),
+    sip.sendto(invite(dut_ip, dut_port, local_ip, local_port, sdp(local_ip, rtp_port),
+                      call_id, "1", tag),
                (dut_ip, dut_port))
     answer, to_tag, media_port = None, None, None
     deadline = time.monotonic() + 5

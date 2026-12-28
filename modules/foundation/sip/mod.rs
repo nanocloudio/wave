@@ -11,6 +11,12 @@
 //! is `rtp`'s and the reorder ring is `jitter`'s, so a graph that needs
 //! signalling without media pays for neither.
 //!
+//! With `identity_in` and `srtp_ctrl` wired to an `srtp` module, calls are
+//! secured calls and no others: offers and answers carry `UDP/TLS/RTP/SAVP`,
+//! the fingerprint of this end's certificate and the DTLS role (RFC 5763), and
+//! the peer's fingerprint goes to `srtp` before its media starts. A call
+//! without them is refused, never taken in the clear.
+//!
 //! This module is the endpoint and orchestration wrapper. The message and
 //! dialog mechanics it drives are the shared cores, which is where their
 //! behaviour is pinned.
@@ -60,7 +66,13 @@ pub mod sip_wire;
 #[path = "../../common/sip_wire.rs"]
 pub mod sip_wire;
 
-use sip_core::SipDialog;
+#[path = "../../common/srtp_wire.rs"]
+pub mod srtp_wire;
+
+#[path = "../../common/webrtc_sdp.rs"]
+pub mod webrtc_sdp;
+
+use sip_core::{Secured, SipDialog};
 use sip_dialog::{MediaCmd, SipDialogFsm, SipEvent, SipSend, SipState};
 use sip_wire::{
     parse_sip_command, sip_cmd_is_known, write_sip_event, SIP_CMD_ACCEPT, SIP_CMD_CANCEL,
@@ -69,17 +81,33 @@ use sip_wire::{
     SIP_EV_REJECTED, SIP_EV_REMOTE_HANGUP, SIP_EV_TIMEOUT,
 };
 
-const NET_BUF_SIZE: usize = 600;
-const SIP_TX_BUF_SIZE: usize = 512;
-const SIP_RX_BUF_SIZE: usize = 512;
+use srtp_wire::{
+    parse_fingerprint, parse_srtp_identity, write_fingerprint, write_srtp_peer, SrtpPeer,
+    FINGERPRINT_LEN, SRTP_IDENTITY_LEN, SRTP_PEER_LEN,
+};
+use webrtc_sdp::{
+    parse_scoped_webrtc_sdp, MediaDescription, ScopedCandidate, SetupRole, MAX_SDP_CANDIDATES,
+};
+
+/// The longest message built: a secured offer with every address and port at
+/// its longest.
+const SIP_TX_BUF_SIZE: usize = 768;
+/// The longest message read: what one Ethernet datagram carries. An offer with
+/// a certificate's fingerprint and a list of codecs needs most of it.
+const SIP_RX_BUF_SIZE: usize = 1472;
+const NET_BUF_SIZE: usize = NET_FRAME_HDR + DG_V4_PREFIX + SIP_RX_BUF_SIZE;
 const CALL_ID_SIZE: usize = 16;
 
 // Control-channel protocol to the `rtp` transmitter (8-byte messages).
 const CTRL_SET_ENDPOINT: u8 = 0x01;
 const CTRL_START: u8 = 0x02;
 const CTRL_STOP: u8 = 0x03;
+/// Queued like the ones above, and written to `srtp_ctrl` as `SrtpPeer`
+/// records: whose media the call's is, and that the call is over.
+const CTRL_SRTP_SET: u8 = 0x11;
+const CTRL_SRTP_CLEAR: u8 = 0x12;
 /// Depth of the ordered media-control queue.
-const CTRL_QUEUE: usize = 4;
+const CTRL_QUEUE: usize = 6;
 const CTRL_MSG_SIZE: usize = 8;
 
 const T1_MS: u64 = 500;
@@ -89,12 +117,14 @@ struct SipModState {
     syscalls: *const SyscallTable,
 
     // Ports.
-    sip_net_in: i32,   // in[0]
-    sip_net_out: i32,  // out[0]
-    rtp_ctrl_out: i32, // out[3]: control to the rtp transmitter
-    call_ctrl_in: i32, // ctrl: local call/hangup trigger
-    command_in: i32,   // in[2]: SipCommand records
-    event_out: i32,    // out[4]: SipEvent records
+    sip_net_in: i32,    // in[0]
+    sip_net_out: i32,   // out[0]
+    rtp_ctrl_out: i32,  // out[1]: control to the rtp transmitter
+    call_ctrl_in: i32,  // ctrl: local call/hangup trigger
+    command_in: i32,    // in[1]: SipCommand records
+    event_out: i32,     // out[2]: SipEvent records
+    identity_in: i32,   // in[2]: SrtpIdentity records
+    srtp_ctrl_out: i32, // out[3]: SrtpPeer records
 
     // The SIP datagram endpoint: bind, claim and backoff.
     sip_ep: DatagramEndpoint,
@@ -118,6 +148,17 @@ struct SipModState {
     peer_rtp_ip: u32,
     peer_rtp_port: u16,
     _pad1: u16,
+
+    /// The certificate this end's media shows, once `srtp` has told it. With
+    /// `identity_in` wired no call is placed or taken before.
+    identity: Option<[u8; FINGERPRINT_LEN]>,
+    /// The peer of the call in hand as `srtp` is to know it.
+    srtp_peer: SrtpPeer,
+    /// Whether the offer in hand asked for the profile with RTCP feedback.
+    offer_feedback: bool,
+    /// Whether an answer this end could not use was confirmed, and the call it
+    /// set up is still to be ended.
+    bye_owed: bool,
 
     /// The call this module is currently working on. Zero when idle.
     cid: u32,
@@ -153,8 +194,8 @@ struct SipModState {
     fsm: SipDialogFsm,
     last_retransmit_ms: u64,
     /// Ordered media-control commands awaiting the transmitter's channel.
-    /// Depth covers the longest run this module emits (`SET_ENDPOINT` then
-    /// `START`) with room for a `STOP` behind them.
+    /// Depth covers the longest run this module emits (the `srtp` peer,
+    /// `SET_ENDPOINT` and `START`) with room for the end of a call behind it.
     ctrl_queue: [u8; CTRL_QUEUE],
     ctrl_len: u8,
     _pad3: u8,
@@ -184,6 +225,17 @@ impl SipModState {
         self.call_ctrl_in = -1;
         self.command_in = -1;
         self.event_out = -1;
+        self.identity_in = -1;
+        self.srtp_ctrl_out = -1;
+        self.identity = None;
+        self.srtp_peer = SrtpPeer {
+            ip: 0,
+            port: 0,
+            active: false,
+            fingerprint: [0; FINGERPRINT_LEN],
+        };
+        self.offer_feedback = false;
+        self.bye_owed = false;
         self.cid = 0;
         self.cid_counter = 0;
         self.offer_pending = 0;
@@ -228,17 +280,14 @@ fn write_hex16(dst: &mut [u8], v: u16) {
 // SIP signalling
 // ---------------------------------------------------------------------------
 
-/// Format `msg` into the TX buffer via the appropriate `sip_core` builder.
-unsafe fn build(s: &mut SipModState, msg: SipSend) {
-    if msg == SipSend::Retransmit {
-        return; // keep the last-staged buffer unchanged
-    }
-    // Copy Call-ID to a local so the immutable dialog view does not borrow `s`
-    // while the builder writes `s.sip_tx_buf`.
-    let clen = s.call_id_len as usize;
-    let mut cid = [0u8; CALL_ID_SIZE];
-    cid[..clen].copy_from_slice(&s.call_id[..clen]);
-    let d = SipDialog {
+/// The dialog as the builders see it. `call_id` and the fingerprint text are
+/// the caller's copies, so that a builder can write `s.sip_tx_buf`.
+fn dialog<'a>(
+    s: &SipModState,
+    call_id: &'a [u8; CALL_ID_SIZE],
+    secured: Option<Secured<'a>>,
+) -> SipDialog<'a> {
+    SipDialog {
         local_ip: s.local_ip,
         peer_ip: s.peer_ip,
         local_port: s.local_sip_port,
@@ -248,8 +297,24 @@ unsafe fn build(s: &mut SipModState, msg: SipSend) {
         from_tag: s.from_tag,
         to_tag: s.to_tag,
         branch: s.branch,
-        call_id: &cid[..clen],
-    };
+        call_id: &call_id[..usize::from(s.call_id_len).min(CALL_ID_SIZE)],
+        secured,
+    }
+}
+
+/// Format `msg` into the TX buffer via the appropriate `sip_core` builder.
+unsafe fn build(s: &mut SipModState, msg: SipSend) {
+    if msg == SipSend::Retransmit {
+        return; // keep the last-staged buffer unchanged
+    }
+    let cid = s.call_id;
+    let print = s.identity.map(|f| write_fingerprint(&f));
+    let secured = print.as_ref().map(|p| Secured {
+        fingerprint: p,
+        active: (msg == SipSend::Ok).then_some(s.srtp_peer.active),
+        feedback: msg == SipSend::Ok && s.offer_feedback,
+    });
+    let d = dialog(s, &cid, secured);
     let r = match msg {
         SipSend::Invite => sip_core::build_invite(&d, &mut s.sip_tx_buf),
         SipSend::Ok => sip_core::build_invite_ok(&d, &mut s.sip_tx_buf),
@@ -263,25 +328,14 @@ unsafe fn build(s: &mut SipModState, msg: SipSend) {
     }
 }
 
-/// Stage a final response refusing the offered `INVITE`.
-unsafe fn build_refusal(s: &mut SipModState, code: u16) {
-    let clen = s.call_id_len as usize;
-    let mut cid = [0u8; CALL_ID_SIZE];
-    cid[..clen].copy_from_slice(&s.call_id[..clen]);
-    let d = SipDialog {
-        local_ip: s.local_ip,
-        peer_ip: s.peer_ip,
-        local_port: s.local_sip_port,
-        peer_port: s.peer_sip_port,
-        rtp_port: s.rtp_port,
-        cseq: s.cseq,
-        from_tag: s.from_tag,
-        to_tag: s.to_tag,
-        branch: s.branch,
-        call_id: &cid[..clen],
-    };
+/// Send a final response refusing the offered `INVITE`.
+unsafe fn send_refusal(s: &mut SipModState, code: u16) {
+    let cid = s.call_id;
+    let d = dialog(s, &cid, None);
     if let Some(n) = sip_core::build_invite_status(&d, code, &mut s.sip_tx_buf) {
         s.sip_tx_len = n as u16;
+        s.sip_tx_pending = 1;
+        sip_flush(s);
     }
 }
 
@@ -329,6 +383,14 @@ unsafe fn sip_flush(s: &mut SipModState) {
     // pending flag is separate from the buffer's length.
 }
 
+/// End the call in hand.
+unsafe fn hang_up(s: &mut SipModState) {
+    s.cseq += 1;
+    s.branch = s.branch.wrapping_add(1);
+    let step = s.fsm.on_event(SipEvent::LocalBye);
+    apply(s, step);
+}
+
 /// Act on one application command.
 unsafe fn handle_command(s: &mut SipModState, cmd: &sip_wire::SipCommandView) {
     match cmd.op {
@@ -365,18 +427,13 @@ unsafe fn handle_command(s: &mut SipModState, cmd: &sip_wire::SipCommandView) {
         SIP_CMD_REJECT if s.offer_pending != 0 => {
             s.offer_pending = 0;
             let code = if cmd.code == 0 { 603 } else { cmd.code };
-            build_refusal(s, code);
-            s.sip_tx_pending = 1;
-            sip_flush(s);
+            send_refusal(s, code);
             emit_event(s, SIP_EV_DECLINED, code);
             s.cid = 0;
         }
         SIP_CMD_HANGUP if s.fsm.state() == SipState::Active => {
-            s.cseq += 1;
-            s.branch = s.branch.wrapping_add(1);
             emit_event(s, SIP_EV_LOCAL_CLOSED, 0);
-            let step = s.fsm.on_event(SipEvent::LocalBye);
-            apply(s, step);
+            hang_up(s);
         }
         SIP_CMD_CANCEL if s.fsm.state() == SipState::Inviting => {
             // Abandoning a call that was never answered. The transaction is
@@ -456,6 +513,71 @@ unsafe fn application_driven(s: &SipModState) -> bool {
     s.command_in >= 0
 }
 
+/// Whether this end's calls are secured ones: `srtp` is wired.
+fn secured(s: &SipModState) -> bool {
+    s.identity_in >= 0
+}
+
+/// Take the media facts of an offer or an answer. False for one this end can
+/// have no call with, of which nothing is kept.
+///
+/// With `srtp` wired that is one audio stream with PCMU among its formats,
+/// under `UDP/TLS/RTP/SAVP` or `SAVPF`, with a SHA-256 fingerprint, a DTLS
+/// role this end can answer and RTCP on the same port. Without, an answer or
+/// offer that names an endpoint in the clear.
+fn take_media(s: &mut SipModState, len: usize, offer: bool) -> bool {
+    let msg = &s.sip_rx_buf[..len];
+    if !secured(s) {
+        let Some(ep) = sip_core::parse_sdp_endpoint(msg).filter(|_| sip_core::audio_is_plain(msg))
+        else {
+            return false;
+        };
+        s.peer_rtp_ip = ep.ip.unwrap_or(s.peer_ip);
+        s.peer_rtp_port = ep.port;
+        return true;
+    }
+    let sdp = sip_core::body(msg);
+    let mut media = [MediaDescription::default(); 1];
+    let mut candidates = [ScopedCandidate::default(); MAX_SDP_CANDIDATES];
+    let one =
+        parse_scoped_webrtc_sdp(sdp, &mut media, &mut candidates).is_ok_and(|d| d.media_count == 1);
+    let m = &media[0];
+    let feedback = m.protocol == b"UDP/TLS/RTP/SAVPF";
+    if !one
+        || m.kind != b"audio"
+        || m.port == 0
+        || !m.rtcp_mux
+        || !(feedback || m.protocol == b"UDP/TLS/RTP/SAVP")
+        || !m.formats.split(|b| *b == b' ').any(|f| f == b"0")
+    {
+        return false;
+    }
+    let Some(fingerprint) = m.transport.fingerprint.and_then(parse_fingerprint) else {
+        return false;
+    };
+    let active = match m.transport.setup {
+        // Whoever answers takes a role, and `active` lets the handshake begin
+        // at once (RFC 5763 §5).
+        Some(SetupRole::Actpass) if offer => true,
+        Some(SetupRole::Passive) => true,
+        Some(SetupRole::Active) => false,
+        _ => return false,
+    };
+    let ip = sip_core::parse_connection(m.raw)
+        .or_else(|| sip_core::parse_connection(sip_core::session_part(sdp)))
+        .unwrap_or(s.peer_ip);
+    s.peer_rtp_ip = ip;
+    s.peer_rtp_port = m.port;
+    s.offer_feedback = feedback;
+    s.srtp_peer = SrtpPeer {
+        ip,
+        port: m.port,
+        active,
+        fingerprint,
+    };
+    true
+}
+
 /// Classify a received datagram into a dialog event and extract its facts.
 ///
 /// Its source address decides whether it counts at all: anybody can send to
@@ -476,11 +598,15 @@ unsafe fn classify_and_extract(s: &mut SipModState, len: usize, from: u32) -> Op
         if s.fsm.state() != SipState::Ready || s.offer_pending != 0 || !willing {
             return Some(SipEvent::RxInvite { answer: false });
         }
-        let ep = sip_core::parse_sdp_endpoint(msg)?;
+        // The caller repeats an INVITE that nobody answers, until this end
+        // knows what it has to say.
+        if secured(s) && s.identity.is_none() {
+            return None;
+        }
+        // One without audio says nothing this end could refuse by name.
+        sip_core::parse_sdp_endpoint(msg)?;
         s.peer_ip = from;
         s.peer_sip_port = s.peer.port();
-        s.peer_rtp_ip = ep.ip.unwrap_or(s.peer_ip);
-        s.peer_rtp_port = ep.port;
         if let Some(cid) = sip_core::find_call_id(msg) {
             let n = cid.len().min(CALL_ID_SIZE);
             s.call_id[..n].copy_from_slice(&cid[..n]);
@@ -488,6 +614,10 @@ unsafe fn classify_and_extract(s: &mut SipModState, len: usize, from: u32) -> Op
         }
         s.to_tag = sip_core::parse_from_tag(msg).wrapping_add(1);
         s.branch = s.branch.wrapping_add(1);
+        if !take_media(s, len, true) {
+            send_refusal(s, 488);
+            return None;
+        }
         if application_driven(s) {
             // The call is held: nothing is answered until a decision names
             // it. Ringing a caller and then having nobody able to accept is
@@ -519,11 +649,16 @@ unsafe fn classify_and_extract(s: &mut SipModState, len: usize, from: u32) -> Op
     if code >= 100 {
         // A 2xx to our INVITE carries the answer SDP + remote tag.
         if (200..300).contains(&code) && s.fsm.state() == SipState::Inviting {
-            if let Some(ep) = sip_core::parse_sdp_endpoint(msg) {
-                s.peer_rtp_ip = ep.ip.unwrap_or(s.peer_ip);
-                s.peer_rtp_port = ep.port;
-            }
             s.to_tag = sip_core::parse_to_tag(msg);
+            if !take_media(s, len, false) {
+                // The peer has taken a call that cannot be: confirm it, as
+                // every answer must be, and end it.
+                emit_event(s, SIP_EV_FAILED, code);
+                s.bye_owed = true;
+                let step = s.fsm.on_invite_ok_unusable_sdp();
+                apply(s, step);
+                return None;
+            }
         }
         // Report what the response means for the call. A provisional response
         // is progress and not an outcome; a final one that is not a 2xx ended
@@ -559,7 +694,7 @@ unsafe fn apply(s: &mut SipModState, step: sip_dialog::SipStep) {
     }
 }
 
-/// Bounded state beat: `[sip] s=<state> rx=<n> sip=<n>` once a second, so a
+/// Bounded state beat: `[sip] s=<state> rx=<n> sip=<n> b= ep= id=` once a second, so a
 /// rig capture can see whether the module is stepping, whether datagrams reach
 /// it at all, and what the dialog thinks its state is. Rate-limited to one
 /// line per second and carrying counters and an FSM state only — never message
@@ -576,7 +711,7 @@ unsafe fn dbg_beat(s: &mut SipModState) {
     // at module_new are emitted before DHCP binds and never leave the board
     // over UDP telemetry (rig run 2026-08-26). Media bind evidence lives with
     // the modules that own media now: `[rtp]`'s beat and `[jit]`'s records.
-    let mut line = [0u8; 42];
+    let mut line = [0u8; 46];
     line[..8].copy_from_slice(b"[sip] s=");
     write_hex16(&mut line[8..12], s.fsm.state() as u16);
     line[12..16].copy_from_slice(b" rx=");
@@ -587,7 +722,31 @@ unsafe fn dbg_beat(s: &mut SipModState) {
     line[32] = b'0' + s.sip_ep.phase as u8;
     line[33..37].copy_from_slice(b" ep=");
     write_hex16(&mut line[37..41], s.sip_ep.ep_id() as u16);
-    dev_log(sys, 3, line.as_ptr(), 41);
+    // `id=0` is a secured graph whose `srtp` has told no certificate: it
+    // takes and places no calls.
+    line[41..45].copy_from_slice(b" id=");
+    line[45] = b'0' + u8::from(may_call(s));
+    dev_log(sys, 3, line.as_ptr(), 46);
+}
+
+/// Whether this end can say what a call needs said: a secured one takes the
+/// fingerprint of its certificate. Until then a command waits in its channel.
+fn may_call(s: &SipModState) -> bool {
+    !secured(s) || s.identity.is_some()
+}
+
+/// Take the certificate `srtp` tells, and every later one.
+unsafe fn read_identity(s: &mut SipModState) {
+    let sys = &*s.syscalls;
+    while readable(sys, s.identity_in) {
+        let mut b = [0u8; SRTP_IDENTITY_LEN];
+        if (sys.channel_read)(s.identity_in, b.as_mut_ptr(), b.len()) != b.len() as i32 {
+            return;
+        }
+        if let Some(f) = parse_srtp_identity(&b) {
+            s.identity = Some(f);
+        }
+    }
 }
 
 unsafe fn step_sip(s: &mut SipModState) {
@@ -645,10 +804,21 @@ unsafe fn step_sip(s: &mut SipModState) {
         return;
     }
 
+    read_identity(s);
+
+    // The end of a call that was set up without media, once its ACK is out.
+    if s.bye_owed && s.sip_tx_pending == 0 {
+        s.bye_owed = false;
+        if s.fsm.state() == SipState::Active {
+            hang_up(s);
+            return;
+        }
+    }
+
     // Application commands take precedence over the one-byte trigger below, so
     // a graph that wires both is driven by the surface that can express which
     // call it means and why.
-    if s.command_in >= 0 && s.event_owed == 0 {
+    if may_call(s) && s.command_in >= 0 && s.event_owed == 0 {
         let poll = (sys.channel_poll)(s.command_in, POLL_IN);
         if poll > 0 && (poll as u32) & POLL_IN != 0 {
             let mut b = [0u8; SIP_CMD_LEN];
@@ -664,7 +834,7 @@ unsafe fn step_sip(s: &mut SipModState) {
     }
 
     // Local call / hangup trigger.
-    if s.call_ctrl_in >= 0 {
+    if may_call(s) && s.call_ctrl_in >= 0 {
         let poll = (sys.channel_poll)(s.call_ctrl_in, POLL_IN);
         if poll > 0 && (poll as u32) & POLL_IN != 0 {
             let mut b = [0u8; 1];
@@ -680,9 +850,8 @@ unsafe fn step_sip(s: &mut SipModState) {
                         Some(SipEvent::LocalInvite)
                     }
                     SipState::Active => {
-                        s.cseq += 1;
-                        s.branch = s.branch.wrapping_add(1);
-                        Some(SipEvent::LocalBye)
+                        hang_up(s);
+                        return;
                     }
                     _ => None,
                 };
@@ -781,9 +950,11 @@ const WAIT_MAX_MS: u64 = 60_000;
 unsafe fn arm_wake(s: &SipModState) {
     let sys = &*s.syscalls;
     let more = if s.sip_ep.is_ready() {
-        (s.command_in >= 0 && s.event_owed == 0 && readable(sys, s.command_in))
-            || readable(sys, s.call_ctrl_in)
+        (may_call(s)
+            && (s.event_owed == 0 && readable(sys, s.command_in) || readable(sys, s.call_ctrl_in)))
             || readable(sys, s.sip_net_in)
+            || readable(sys, s.identity_in)
+            || (s.bye_owed && s.sip_tx_pending == 0)
     } else {
         readable(sys, s.sip_net_in)
     };
@@ -834,9 +1005,6 @@ unsafe fn arm_wake(s: &SipModState) {
 /// packet is acceptable; losing the instruction that says where the packets go
 /// is not.
 unsafe fn queue_rtp_ctrl(s: &mut SipModState, cmd: u8) {
-    if s.rtp_ctrl_out < 0 {
-        return;
-    }
     if (s.ctrl_len as usize) < CTRL_QUEUE {
         s.ctrl_queue[s.ctrl_len as usize] = cmd;
         s.ctrl_len += 1;
@@ -863,10 +1031,15 @@ unsafe fn flush_rtp_ctrl(s: &mut SipModState) {
 
 /// Write one control command. Returns whether the channel took it whole.
 unsafe fn send_rtp_ctrl(s: &mut SipModState, cmd: u8) -> bool {
+    let sys = &*s.syscalls;
+    if cmd == CTRL_SRTP_SET || cmd == CTRL_SRTP_CLEAR {
+        let record = write_srtp_peer((cmd == CTRL_SRTP_SET).then_some(&s.srtp_peer));
+        return (sys.channel_write)(s.srtp_ctrl_out, record.as_ptr(), record.len())
+            == SRTP_PEER_LEN as i32;
+    }
     if s.rtp_ctrl_out < 0 {
         return true;
     }
-    let sys = &*s.syscalls;
     let mut m = [0u8; CTRL_MSG_SIZE];
     m[0] = cmd;
     if cmd == CTRL_SET_ENDPOINT {
@@ -883,12 +1056,18 @@ unsafe fn send_rtp_ctrl(s: &mut SipModState, cmd: u8) -> bool {
 }
 
 unsafe fn media_start(s: &mut SipModState) {
+    if secured(s) {
+        queue_rtp_ctrl(s, CTRL_SRTP_SET);
+    }
     queue_rtp_ctrl(s, CTRL_SET_ENDPOINT);
     queue_rtp_ctrl(s, CTRL_START);
 }
 
 unsafe fn media_stop(s: &mut SipModState) {
     queue_rtp_ctrl(s, CTRL_STOP);
+    if secured(s) {
+        queue_rtp_ctrl(s, CTRL_SRTP_CLEAR);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -951,7 +1130,8 @@ pub unsafe extern "C" fn module_new(
         s.sip_net_in = in_chan;
         s.sip_net_out = out_chan;
         s.call_ctrl_in = ctrl_chan;
-        // in[1] = command_in, out[1] = rtp_ctrl, out[2] = event_out. The
+        // in[1] = command_in, in[2] = identity_in, out[1] = rtp_ctrl,
+        // out[2] = event_out, out[3] = srtp_ctrl. The
         // media ports belong to the media modules, not to signalling.
         s.command_in = dev_channel_port(sys, 0, 1);
         let ch = dev_channel_port(sys, 1, 1);
@@ -959,6 +1139,13 @@ pub unsafe extern "C" fn module_new(
             s.rtp_ctrl_out = ch;
         }
         s.event_out = dev_channel_port(sys, 1, 2);
+        s.identity_in = dev_channel_port(sys, 0, 2);
+        s.srtp_ctrl_out = dev_channel_port(sys, 1, 3);
+        if (s.identity_in >= 0) != (s.srtp_ctrl_out >= 0) {
+            let m = b"[sip] refusing to construct: wire identity_in and srtp_ctrl both to srtp, or neither";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+            return -22;
+        }
 
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;

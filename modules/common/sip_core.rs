@@ -49,6 +49,22 @@ pub struct SipDialog<'a> {
     pub branch: u16,
     /// Call-ID token (without the `@host` suffix the requests append).
     pub call_id: &'a [u8],
+    /// How the audio offered or answered is protected; `None` for RTP in the
+    /// clear.
+    pub secured: Option<Secured<'a>>,
+}
+
+/// What an SDP body says of audio under SRTP keyed by DTLS (RFC 5763 §5). RTP
+/// and RTCP share one port (RFC 5761).
+#[derive(Clone, Copy)]
+pub struct Secured<'a> {
+    /// This end's certificate, as an `a=fingerprint:` value.
+    pub fingerprint: &'a [u8],
+    /// Whether this end starts the DTLS handshake. `None` leaves that to the
+    /// peer, which only an offer may do.
+    pub active: Option<bool>,
+    /// The profile with RTCP feedback (`SAVPF`): an answer repeats the offer's.
+    pub feedback: bool,
 }
 
 /// A parsed remote media endpoint from an SDP answer: the `m=audio` port and,
@@ -146,7 +162,12 @@ impl SipWriter<'_> {
 
 /// Write the offer/answer SDP body (single PCMU audio stream) and return the
 /// number of bytes emitted. This is the *actual* body length.
-pub fn write_sdp(ip: u32, port: u16, out: &mut [u8]) -> Option<usize> {
+pub fn write_sdp(
+    ip: u32,
+    port: u16,
+    secured: Option<&Secured<'_>>,
+    out: &mut [u8],
+) -> Option<usize> {
     let mut w = SipWriter { out, pos: 0 };
     w.put(b"v=0\r\no=- 0 0 IN IP4 ")?;
     w.put_ip(ip)?;
@@ -154,18 +175,41 @@ pub fn write_sdp(ip: u32, port: u16, out: &mut [u8]) -> Option<usize> {
     w.put_ip(ip)?;
     w.put(b"\r\nt=0 0\r\nm=audio ")?;
     w.put_u16_decimal(port)?;
-    w.put(b" RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")?;
+    let Some(sec) = secured else {
+        w.put(b" RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")?;
+        return Some(w.pos);
+    };
+    w.put(b" UDP/TLS/RTP/SAVP")?;
+    if sec.feedback {
+        w.put_byte(b'F')?;
+    }
+    w.put(b" 0\r\na=rtpmap:0 PCMU/8000\r\na=fingerprint:")?;
+    w.put(sec.fingerprint)?;
+    w.put(b"\r\na=setup:")?;
+    match sec.active {
+        None => w.put(b"actpass")?,
+        Some(true) => w.put(b"active")?,
+        Some(false) => w.put(b"passive")?,
+    }
+    w.put(b"\r\na=rtcp-mux\r\n")?;
     Some(w.pos)
 }
 
 /// The `Content-Length` for the [`write_sdp`] body — the sum of its fixed text
-/// chunks plus the two dotted-decimal IPs and the port. Equals the bytes
-/// `write_sdp` emits (the origin overcounted this by 2; corrected here).
+/// chunks plus the two dotted-decimal IPs, the port and what protects the
+/// audio. Equals the bytes `write_sdp` emits.
 #[must_use]
-pub fn sdp_content_length(ip: u32, port: u16) -> usize {
-    // Fixed chunks around the two IPs and the port: 20 + 16 + 17 + 34 = 87.
-    let fixed = 20 + 16 + 17 + 34;
-    fixed + ip_decimal_len(ip) * 2 + u16_decimal_len(port)
+pub fn sdp_content_length(ip: u32, port: u16, secured: Option<&Secured<'_>>) -> usize {
+    // Fixed chunks around the two IPs and the port: 20 + 16 + 17, then the rest
+    // of the `m=` line and what follows it.
+    let rest = match secured {
+        None => 34,
+        Some(sec) => {
+            let role = if sec.active == Some(true) { 6 } else { 7 };
+            17 + usize::from(sec.feedback) + 40 + sec.fingerprint.len() + 10 + role + 14
+        }
+    };
+    20 + 16 + 17 + rest + ip_decimal_len(ip) * 2 + u16_decimal_len(port)
 }
 
 fn ip_decimal_len(ip: u32) -> usize {
@@ -237,13 +281,14 @@ fn put_to_with_optional_tag(w: &mut SipWriter<'_>, ip: u32, to_tag: u16) -> Opti
     }
 }
 
-fn put_sdp_body(w: &mut SipWriter<'_>, ip: u32, port: u16) -> Option<()> {
+fn put_sdp_body(w: &mut SipWriter<'_>, d: &SipDialog<'_>) -> Option<()> {
+    let (ip, port, secured) = (d.local_ip, d.rtp_port, d.secured.as_ref());
     w.put(b"Content-Type: application/sdp\r\n")?;
     w.put(b"Content-Length: ")?;
-    w.put_u16_decimal(sdp_content_length(ip, port) as u16)?;
+    w.put_u16_decimal(sdp_content_length(ip, port, secured) as u16)?;
     w.put(b"\r\n\r\n")?;
     // Reborrow the tail of the buffer for the SDP body.
-    let n = write_sdp(ip, port, &mut w.out[w.pos..])?;
+    let n = write_sdp(ip, port, secured, &mut w.out[w.pos..])?;
     w.pos += n;
     Some(())
 }
@@ -275,7 +320,7 @@ pub fn build_invite(d: &SipDialog<'_>, out: &mut [u8]) -> Option<usize> {
     w.put_byte(b':')?;
     w.put_u16_decimal(d.local_port)?;
     w.put(b">\r\n")?;
-    put_sdp_body(&mut w, d.local_ip, d.rtp_port)?;
+    put_sdp_body(&mut w, d)?;
     Some(w.pos)
 }
 
@@ -311,7 +356,7 @@ pub fn build_invite_ok(d: &SipDialog<'_>, out: &mut [u8]) -> Option<usize> {
     w.put_byte(b':')?;
     w.put_u16_decimal(d.local_port)?;
     w.put(b">\r\n")?;
-    put_sdp_body(&mut w, d.local_ip, d.rtp_port)?;
+    put_sdp_body(&mut w, d)?;
     Some(w.pos)
 }
 
@@ -463,11 +508,44 @@ pub fn parse_sdp_endpoint(msg: &[u8]) -> Option<SdpEndpoint> {
     if port == 0 {
         return None;
     }
-    let ip = find_bytes(msg, b"c=IN IP4 ").and_then(|cpos| {
-        let v = parse_ip4(&msg[cpos + 9..]);
-        (v != 0).then_some(v)
-    });
-    Some(SdpEndpoint { ip, port })
+    Some(SdpEndpoint {
+        ip: parse_connection(msg),
+        port,
+    })
+}
+
+/// The address of the first `c=IN IP4` line in `sdp`. `None` without one, and
+/// for `0.0.0.0`, which names nobody.
+#[must_use]
+pub fn parse_connection(sdp: &[u8]) -> Option<u32> {
+    let at = find_bytes(sdp, b"c=IN IP4 ")? + 9;
+    let ip = parse_ip4(&sdp[at..]);
+    (ip != 0).then_some(ip)
+}
+
+/// Whether the `m=audio` line asks for RTP in the clear, `RTP/AVP` or
+/// `RTP/AVPF`: what an end without keys can take part in.
+#[must_use]
+pub fn audio_is_plain(msg: &[u8]) -> bool {
+    let Some(at) = find_bytes(msg, b"m=audio ") else {
+        return false;
+    };
+    let mut fields = msg[at + 8..].split(|b| *b == b' ' || *b == b'\r');
+    let _port = fields.next();
+    matches!(fields.next(), Some(b"RTP/AVP" | b"RTP/AVPF"))
+}
+
+/// What follows the headers of a message: its SDP body, if it carries one.
+#[must_use]
+pub fn body(msg: &[u8]) -> &[u8] {
+    find_bytes(msg, b"\r\n\r\n").map_or(&[], |at| &msg[at + 4..])
+}
+
+/// The part of an SDP body that speaks for all of it: what comes before its
+/// first `m=` line.
+#[must_use]
+pub fn session_part(sdp: &[u8]) -> &[u8] {
+    find_bytes(sdp, b"\nm=").map_or(sdp, |at| &sdp[..=at])
 }
 
 /// The `Call-ID` header value (bytes up to the line terminator), if present.

@@ -83,11 +83,12 @@ marker, the negotiated codec and MID.
 
 ## Media travels in the clear
 
-This module sends and receives plain RTP and takes no key. SRTP is the network
-path's to apply, below Wave, where the keys are held (`docs/specification.md`);
-nothing on that path applies it yet. Until then, whoever can see the packets
-can hear the call, and whoever can reach the port can send audio into it. Use
-it on a network you trust.
+This module sends and receives plain RTP and takes no key. Wired to the network,
+whoever can see the packets can hear the call, and whoever can reach the port can
+send audio into it: do that on a network you trust only. Wired to the `srtp`
+module in place of the network, with no other change, the same media is encrypted
+and authenticated on its way (`../srtp/README.md`). `turn_relay` does not go with
+`srtp`.
 
 ## Observability
 

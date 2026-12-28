@@ -51,8 +51,9 @@ and add no second ABI.
 | `websocket` | RFC 6455 HTTP/1.1 client: upgrade, verified accept, masked frames | bcm2712 |
 | `ws_stream` | `WsFrame` ⇄ `OctetStream` adapter for the server fan-out path | rp2350, bcm2712, linux, wasm |
 | `ws_net` | `net_proto` provider over the server fan-out path: connections, not just bytes | rp2350, bcm2712, linux, wasm |
-| `rtp` | RFC 3550 media endpoint, transmit and receive on one symmetric port; PCMU, PCMA, Opus, H.264 and VP8 payloads, and a TURN relay path. Plain RTP, not SRTP | rp2350, bcm2712 |
-| `sip` | RFC 3261 subset UAC/UAS for two-party PCMU voice — signalling only | rp2350, bcm2712 |
+| `rtp` | RFC 3550 media endpoint, transmit and receive on one symmetric port; PCMU, PCMA, Opus, H.264 and VP8 payloads, and a TURN relay path | rp2350, bcm2712, linux |
+| `srtp` | SRTP and SRTCP for one peer, keyed by DTLS: between the network and `rtp`, `rtcp` and `tls`, which share one port. Keys stay in the vault | rp2350, bcm2712, linux |
+| `sip` | RFC 3261 subset UAC/UAS for two-party PCMU voice — signalling only; with `srtp` wired, secured calls only | rp2350, bcm2712, linux |
 | `jitter` | RTP reorder and loss-concealing playout adapter | rp2350, bcm2712 |
 | `smtp` | RFC 5321 mail submission client: lockstep ESMTP, optional SASL PLAIN on a confidential channel, sent from a relay the graph names or a mail account its `secret` provider keeps | bcm2712 |
 | `mail` | RFC 5322 inbound parser: bounded facts record and streamed body per message | bcm2712 |
@@ -61,7 +62,7 @@ and add no second ABI.
 
 Roles are deliberately asymmetric: `http` is both server and client,
 `websocket`, `smtp` and `s3` are clients only, `ws_stream`,
-`mail` and `jitter` are adapters, `ws_net` is a transport provider, `rtp`/`sip` are peer user agents,
+`mail` and `jitter` are adapters, `ws_net` is a transport provider, `rtp`/`srtp`/`sip` are peer user agents,
 and `stun` is a server. Nothing here promises a server for every protocol with a
 client. Targets are asymmetric too: the smallest silicon serves
 WebSocket without being able to dial one.
@@ -151,7 +152,7 @@ the lockfile.
 
 | Path | Contents |
 | --- | --- |
-| `modules/foundation/` | The protocol modules: `http`, `websocket`, `ws_stream`, `rtp`, `sip`, `jitter`, `smtp`, `mail`, `stun`, `s3`. `fluxor modules build` packs each into a `.fmod`, plus one per declared variant. |
+| `modules/foundation/` | The protocol modules: `http`, `websocket`, `ws_stream`, `rtp`, `srtp`, `sip`, `jitter`, `smtp`, `mail`, `stun`, `s3`. `fluxor modules build` packs each into a `.fmod`, plus one per declared variant. |
 | `modules/common/` | I/O-free `no_std` codec cores, `include!`d verbatim by the modules. See [modules/common/README.md](modules/common/README.md). |
 | `tools/` | Repository scripts. |
 | `docs/` | Stable reference: guides, architecture, reference. Indexed by [docs/overview.md](docs/overview.md). |

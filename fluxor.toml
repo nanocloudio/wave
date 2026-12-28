@@ -116,8 +116,8 @@ scripts = ["tools/ci/dev_certs.sh"]
 #   * http_app_reply.sh — the application fan-out's reply half. A forwarded
 #     request whose answer is never composed leaves the connection open and
 #     silent, which reaches a client as a timeout and names no component.
-#   * s3_serve.sh — the `wave-s3` service package published, pinned, synced
-#     and run through `fluxor run`, then driven with real S3 traffic and by
+#   * s3_serve.sh — the `wave-s3` service package run from the working tree
+#     through `fluxor run`, then driven with real S3 traffic and by
 #     Wave's own `s3` connector. The guarantees it checks — acknowledged only
 #     at the provider's fence, refusals rather than clamps, one slow body
 #     never stalling another — only hold or fail with every module, the
@@ -150,6 +150,10 @@ scripts = ["tools/ci/dev_certs.sh"]
 #     (methods, bodies, statuses, a streamed answer, HEAD), and TLS in front.
 #   * sip.sh — a call to the voice-echo graph: answered, the media port named,
 #     audio back out of it, and ended.
+#   * srtp.sh — the same call from a real browser under DTLS-SRTP, for each
+#     profile and DTLS role: the browser is the judge of whether it could open
+#     what it got. Also a call whose certificate is not the one its SDP named.
+#     Skips without a browser, unless WAVE_REQUIRE_INTEROP=1.
 scripts = [
   "tools/ci/shadow_guard.sh",
   "tools/ci/host_crates.sh",
@@ -186,6 +190,7 @@ files = [
     "tests/harness/mods/s3_serve/src/lib.rs",
     "tests/harness/mods/sip/src/lib.rs",
     "tests/harness/mods/smtp/src/lib.rs",
+    "tests/harness/mods/srtp/src/lib.rs",
     "tests/harness/mods/stun/src/lib.rs",
     "tests/harness/mods/websocket/src/lib.rs",
     "tests/harness/mods/ws_echo_worker/src/lib.rs",
@@ -211,6 +216,7 @@ files = [
     "tests/harness/mods/s3_serve/src/lib.rs",
     "tests/harness/mods/sip/src/lib.rs",
     "tests/harness/mods/smtp/src/lib.rs",
+    "tests/harness/mods/srtp/src/lib.rs",
     "tests/harness/mods/stun/src/lib.rs",
     "tests/harness/mods/websocket/src/lib.rs",
     "tests/harness/mods/ws_echo_worker/src/lib.rs",

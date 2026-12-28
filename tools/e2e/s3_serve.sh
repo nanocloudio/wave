@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 # THE `wave-s3` SERVICE, END TO END, WITH REAL S3 TRAFFIC.
 #
-#   publish fluxor's modules, then wave's and packaging/service/wave-s3 as a
-#   package, which ships the modules it composes (wave's and fluxor's
-#   `store`) (+ the fluxor-linux runtime), into an isolated store
-#   → a scratch consumer declares wave and fluxor as dependencies and the
-#     package under `[uses] packages`, updates (which pins both), syncs, and
-#     checks the materialised package carries exactly the pinned .fmod bytes
+#   build wave's modules from the working tree
 #   → an unknown param, a missing required param and a wrong type each refuse
 #     the run before anything starts
 #   → `fluxor run` serves it over the package's own `store`, guarded by a
@@ -24,8 +19,10 @@
 #     it read back byte for byte directly, and the reverse
 #   → a credentials file holding a chain no root signed serves nothing.
 #
-# The run is launched from this project: `fluxor run` resolves the manifests
-# of a package's modules from the project that built them.
+# The package runs from its source manifest, as the tree stands: `fluxor run`
+# composes it from the modules just built. Nothing is published, so nothing
+# here depends on what is committed; `fluxor ci`'s packaging phase checks the
+# package itself, and publishing one is fluxor's to test.
 set -euo pipefail
 
 # The connector stage imports s3_traffic.py by path, and Python caches the
@@ -34,13 +31,20 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-FLUXOR_ROOT="${FLUXOR_ROOT:-$(cd "$ROOT/../fluxor" && pwd)}"
-# The fluxor tree's own CLI, never one resolved from a store: the run below
-# swaps in an isolated store, and a store-resolved CLI cannot find itself there.
-FLUXOR="$FLUXOR_ROOT/target/aarch64-unknown-linux-gnu/release/fluxor"
-[ -x "$FLUXOR" ] || { echo "FAIL: no fluxor CLI at $FLUXOR"; exit 1; }
-[ -x "$FLUXOR_ROOT/target/aarch64-unknown-linux-gnu/release/fluxor-linux" ] \
-  || { echo "FAIL: no runtime in $FLUXOR_ROOT (make build there)"; exit 1; }
+FLUXOR_ROOT="${FLUXOR_ROOT:-$ROOT/../fluxor}"
+PACKAGE="$ROOT/packaging/service/wave-s3/workload.toml"
+
+# The runtime the connector's graph runs on: `fluxor sync` places the pinned
+# one; the fluxor tree's debug build is the fallback.
+SYNCED_RUNTIME="$ROOT/target/aarch64-unknown-linux-gnu/release/fluxor-linux"
+if [ -n "${WAVE_LINUX_RUNTIME:-}" ]; then
+  RUNTIME="$WAVE_LINUX_RUNTIME"
+elif [ -x "$SYNCED_RUNTIME" ]; then
+  RUNTIME="$SYNCED_RUNTIME"
+else
+  RUNTIME="$FLUXOR_ROOT/target/aarch64-unknown-linux-gnu/debug/fluxor-linux"
+fi
+[ -x "$RUNTIME" ] || { echo "FAIL: no fluxor-linux runtime at $RUNTIME"; exit 1; }
 
 D="$(mktemp -d "${TMPDIR:-/tmp}/wave-s3-e2e-XXXXXX")"
 RUN_PID=""
@@ -115,82 +119,18 @@ fail() {
   exit 1
 }
 
-# The modules build against this project's own pins, before the store is
-# swapped for an isolated one.
-(cd "$ROOT" && "$FLUXOR" modules build --target bcm2712) >"$D/build.log" 2>&1 \
+(cd "$ROOT" && fluxor modules build --target bcm2712) >"$D/build.log" 2>&1 \
   || { tail -20 "$D/build.log"; fail "modules build"; }
-
-# Nothing here may touch the user's store, catalogue or workspace.
-export FLUXOR_STORE="$D/store"
-export XDG_DATA_HOME="$D/data"
-export FLUXOR_APPLETS="$D/applets.toml"
-export FLUXOR_WORKSPACE="$D/workspace.toml"
-export FLUXOR_INSTALL_ROOT="$FLUXOR_ROOT"
-unset FLUXOR_PROJECT_ROOT
-
-echo "== publish =="
-# The package composes fluxor's `store` beside wave's modules, so fluxor's
-# modules are in the isolated store before the package that pins them.
-(cd "$FLUXOR_ROOT" && "$FLUXOR" publish fmod) >"$D/publish.log" 2>&1 \
-  || { cat "$D/publish.log"; fail "publish fluxor modules"; }
-(cd "$ROOT" && "$FLUXOR" publish --only fmod --only package) >>"$D/publish.log" 2>&1 \
-  || { cat "$D/publish.log"; fail "publish package"; }
-(cd "$FLUXOR_ROOT" && "$FLUXOR" publish runtime) >>"$D/publish.log" 2>&1 \
-  || { cat "$D/publish.log"; fail "publish runtime"; }
-
-echo "== consumer: update + sync =="
-C="$D/consumer"
-mkdir -p "$C"
-: >"$C/.fluxor"
-cat >"$C/fluxor.toml" <<'TOML'
-[project]
-name = "s3-consumer"
-version = "0.1.0"
-
-[dependencies]
-fluxor = "0.0.1"
-wave = "0.0.1"
-
-# Run by name from this script, which no graph names: a reference.
-[uses]
-packages = ["wave-s3"]
-TOML
-(
-  cd "$C"
-  export FLUXOR_PROJECT_ROOT="$C"
-  "$FLUXOR" update >"$D/update.log" 2>&1 || { cat "$D/update.log"; fail "update"; }
-  grep -q 'kind = "package"' fluxor.lock || fail "fluxor.lock has no package pin"
-  "$FLUXOR" sync >"$D/sync.log" 2>&1 || { cat "$D/sync.log"; fail "sync"; }
-)
-B="$C/target/fluxor/packages/wave-s3"
-RUNTIME="$C/target/aarch64-unknown-linux-gnu/release/fluxor-linux"
-[ -x "$RUNTIME" ] || fail "sync materialised no runtime"
-for f in workload.json graph.yaml resources.json modules/http.fmod modules/s3_serve.fmod modules/store.fmod; do
-  [ -f "$B/$f" ] || fail "materialised package lacks $f"
-done
-python3 - "$B" <<'PY' || fail "materialised fmods do not match the pinned digests"
-import hashlib, json, sys, pathlib
-b = pathlib.Path(sys.argv[1])
-m = json.loads((b / "workload.json").read_text())
-imp = next(i for i in m["implementations"] if i["target"]["family"] == "linux")
-assert m["role"] == "service", "not a service package"
-for p in ("port", "credentials", "mesh_roots", "store_dir", "store_bytes", "max_object_mib", "part_min_kib"):
-    assert p in m["params"], f"schema lacks {p}"
-for mod in imp["modules"]:
-    got = "sha256:" + hashlib.sha256((b / "modules" / f"{mod['name']}.fmod").read_bytes()).hexdigest()
-    assert got == mod["digest"], f"{mod['name']}: {got} != {mod['digest']}"
-    print(f"  {mod['name']}.fmod = {got[:19]}… (pinned)")
-PY
 
 echo "== credentials =="
 # A mesh root, and one capability per bucket over the storage scope the
 # naming contract gives it (docs/reference/storage-object-naming.md).
 head -c 32 /dev/urandom >"$D/root.seed"
-MESH_ROOT="$("$FLUXOR" modules keygen --key "$D/root.seed" | tail -1)"
+MESH_ROOT="$(fluxor modules keygen --key "$D/root.seed" | tail -1)"
 case "$MESH_ROOT" in [0-9a-f]*) [ "${#MESH_ROOT}" -eq 64 ] || fail "keygen printed '$MESH_ROOT'" ;; *) fail "keygen printed '$MESH_ROOT'" ;; esac
 NOW="$(date +%s)"
 mint() {
-  "$FLUXOR" modules cap mint --key "$1" --scope "$2" --perms read_state,send_command \
+  fluxor modules cap mint --key "$1" --scope "$2" --perms read_state,send_command \
     --not-before "$((NOW - 60))" --not-after "$((NOW + 86400))" | tail -1
 }
 {
@@ -199,13 +139,13 @@ mint() {
   echo "AKBETA00000000000002 beta-secret-key beta/ $(mint "$D/root.seed" beta/)"
 } >"$D/credentials"
 head -c 32 /dev/urandom >"$D/rogue.seed"
-"$FLUXOR" modules keygen --key "$D/rogue.seed" >/dev/null
+fluxor modules keygen --key "$D/rogue.seed" >/dev/null
 echo "AKROGUE0000000000003 rogue-secret rogue/ $(mint "$D/rogue.seed" rogue/)" >"$D/rogue-credentials"
 
 echo "== refusals (nothing starts) =="
 refuse() {
   local want="$1"; shift
-  if (cd "$ROOT" && timeout 30 "$FLUXOR" run "$B" "$@") >"$D/refuse.log" 2>&1; then
+  if (cd "$ROOT" && timeout 30 fluxor run "$PACKAGE" "$@") >"$D/refuse.log" 2>&1; then
     fail "run $* succeeded; expected a refusal"
   fi
   grep -q "$want" "$D/refuse.log" || { cat "$D/refuse.log"; fail "run $*: refusal does not say '$want'"; }
@@ -233,7 +173,7 @@ CLIENT_PID=""
 run() {
   await_port_free "$PORT" || fail "port $PORT is still held; the previous server has not let it go"
   rm -rf "$D/objects" && mkdir -p "$D/objects"
-  (cd "$ROOT" && exec "$FLUXOR" run "$B" --param "port=$PORT" --param "credentials=$1" \
+  (cd "$ROOT" && exec fluxor run "$PACKAGE" --param "port=$PORT" --param "credentials=$1" \
       --param "mesh_roots=$MESH_ROOT" --param "store_dir=$D/objects" \
       --param "max_object_mib=$2" --param "part_min_kib=$3") \
     >"$D/run.log" 2>&1 &
@@ -269,7 +209,7 @@ got="$(curl -s --aws-sigv4 "$AWS" --user "$U" "http://127.0.0.1:$PORT/alpha/curl
 echo "  ok  curl --aws-sigv4 PUT and GET"
 
 echo "== wave's s3 connector against it =="
-(cd "$ROOT" && "$FLUXOR" build examples/linux/wave_s3_client.yaml) >"$D/client-build.log" 2>&1 \
+(cd "$ROOT" && fluxor build examples/linux/wave_s3_client.yaml) >"$D/client-build.log" 2>&1 \
   || { cat "$D/client-build.log"; fail "build the client graph"; }
 CG="$ROOT/target/linux/wave_s3_client"
 "$RUNTIME" --image "$CG/node.img" >"$D/client.log" 2>&1 &
@@ -340,4 +280,4 @@ grep -q "s3_serve" "$D/run.log" || fail "the refusal left no trace in the log"
 echo "  ok  every request is 503"
 stop
 
-echo "PASS: wave-s3 published, pinned, synced, run with params; S3 traffic served and refused"
+echo "PASS: wave-s3 run with params; S3 traffic served and refused"

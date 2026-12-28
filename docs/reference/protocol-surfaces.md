@@ -57,6 +57,12 @@ Opus, RFC 6184 H.264, RFC 7741 VP8 — are `modules/common/rtp_payload.rs`;
 codec identity and clock arrive in the stream's `STREAM` record, so
 Wave parses nothing below the payload header but NAL boundaries.
 
+`srtp.peer` takes `SrtpPeer` records and `srtp.identity` gives
+`SrtpIdentity` records (`modules/common/srtp_wire.rs`): who a call's
+media is exchanged with, and the certificate each end shows for it.
+Neither carries a key. `sip.srtp_ctrl` and `sip.identity_in` are the
+other ends.
+
 `sip.rtp_ctrl` carries the shared 8-byte media-control records
 (SET_ENDPOINT/START/STOP), fanned by the graph to `rtp.endpoint` and
 `jitter.media_ctrl`.

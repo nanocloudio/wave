@@ -1,5 +1,5 @@
 version          = "0.1.0"
-hardware_targets = ["rp2350", "bcm2712"]
+hardware_targets = ["rp2350", "bcm2712", "linux"]
 
 # timer_class: RFC 3550 §6.2 puts the reporting interval in real time — it
 # scales with the session so total RTCP traffic stays a fixed fraction of the

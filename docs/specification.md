@@ -39,7 +39,7 @@ and loaded, and a target pays only for the modules its graph selects.
 | --- | --- |
 | Web | HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC transport composition, the ordered-ack exchange provider role, and the S3 HTTP/SigV4 profile |
 | Mail | SMTP submission, RFC 5322 parsing, MIME structure and bounded inbound mail records |
-| Realtime | SIP signalling, RTP media and the RTCP control plane, SFrame framing, and WebRTC session-description facts |
+| Realtime | SIP signalling, RTP media and the RTCP control plane, SRTP and SRTCP framing and replay mechanics, SFrame framing, and WebRTC session-description facts |
 | Traversal | STUN Binding in both roles, TURN wire, and bounded transaction mechanics |
 
 Each capability is stated at one of five maturity levels, and the
@@ -93,7 +93,7 @@ conventions over HTTP remain application compositions unless they
 contain independently reusable bounded wire mechanics. This
 explicitly keeps REST, GraphQL, webhooks, OCI registry lifecycle,
 PromQL and identity-provider behaviour in their application or
-Chronicle compositions; TCP, UDP, DNS, TLS, DTLS, SRTP, QUIC, crypto
+Chronicle compositions; TCP, UDP, DNS, TLS, DTLS, QUIC, crypto
 operations and opaque key handles in fluxor; MQTT, AMQP and Kafka in
 Quantum; database protocols and their operation adapters in Lattice;
 codec algorithms in Spectra; and reachability, conversation and
@@ -103,7 +103,7 @@ media-topology policy with the owners in the table below.
 
 | Project | Responsibility |
 | --- | --- |
-| Fluxor | ABI, scheduling, channels, content contracts, TCP/UDP, endpoint allocation, DNS, TLS, DTLS, SRTP, QUIC, cryptographic operations and opaque key handles |
+| Fluxor | ABI, scheduling, channels, content contracts, TCP/UDP, endpoint allocation, DNS, TLS, DTLS, QUIC, cryptographic operations and opaque key handles |
 | Wave | Reusable wire encoding, decoding, framing, protocol facts and bounded application-protocol transaction mechanics |
 | ICE agent (outside Wave) | Candidate gathering policy, ICE pair formation, check scheduling and nomination, relay selection, allocation policy and relay operation |
 | Conclave | Conversation identity, participants, call/message intent, connector policy and authorisation |
@@ -147,6 +147,10 @@ Wave owns:
   content typing, `te: trailers`, and `grpc-status` trailer handling;
 - RTP header parsing, serialisation, sequence and timestamp tracking,
   packetisation, depacketisation, and bounded session state;
+- the SRTP and SRTCP packet format — what of a packet is encrypted and
+  what only authenticated, its index and nonce, the replay windows, the
+  derivation labels, and which session's keys are in use — while the
+  handshake, the secret, the keys and the cipher are fluxor's;
 - RFC 3261 subset dialog transaction mechanics and receive-side
   jitter recovery;
 - RFC 5321 submission-client mechanics;
@@ -165,7 +169,7 @@ Wave does not own:
   contracts;
 - Ethernet, IP, ICMP, TCP, UDP, DNS, or socket and endpoint
   allocation;
-- TLS, DTLS, SRTP, certificate validation, Kagi identity, or
+- TLS, DTLS, certificate validation, Kagi identity, ciphers, or
   cryptographic key custody;
 - QUIC transport, congestion control, recovery, packet protection,
   streams, or endpoint lifecycle;
@@ -207,7 +211,7 @@ and application `OctetStream`.
 
 Roles are not uniform. `http` is server and client; `websocket`,
 `smtp` and `s3` are clients only; `ws_stream`, `mail` and `jitter`
-are adapters; `rtp` and `sip` are peer user agents; `stun` is a
+are adapters; `rtp`, `srtp` and `sip` are peer user agents; `stun` is a
 Binding server. Nothing in this document promises a server for every
 protocol that has a client, or the reverse.
 
@@ -327,6 +331,26 @@ up to one Ethernet MTU, because packet size is the sender's choice
 and RFC 3551 sets no ceiling on packet duration. A packet too large
 to accept is refused and counted, never delivered as the fraction
 that happened to fit.
+
+### `srtp`
+
+SRTP and SRTCP for one peer (RFC 3711, RFC 7714), keyed by DTLS
+(RFC 5764). It binds the one UDP port that RTP, RTCP and DTLS share and
+is the datagram surface to `rtp`, `rtcp` and `tls` above it, so none of
+them changes to stand on it.
+
+The boundary is the one drawn for QUIC and HTTP/3: the packet format is
+Wave's, the cryptography fluxor's. `tls` runs the handshake, holds the
+peer's certificate to the fingerprint signalled, and exports a secret
+into `key_vault`. `srtp` has the vault derive the session keys and seal
+and open each packet under a nonce it names; it holds handles and never
+a key byte. Nothing on the fluxor side knows what SRTP is beyond the
+profile number its handshake agrees.
+
+It fails closed: without keys no media passes in either direction, and a
+`tls` that would not compare the peer's certificate is found out and its
+session ended. `sip`, once wired to it, offers and accepts secured calls
+only. Not implemented: SDES, MKI, DTLS 1.2, IPv6, ICE.
 
 ### `rtcp`
 
@@ -513,11 +537,13 @@ none of them is a protocol role, however complete its vectors.
 | `rtp` | Realtime | The symmetric media endpoint, transmit and receive; end-to-end with `sip` on the Pi 5 rig |
 | `rtcp` | Realtime | Deployable fmod, both report directions: RFC 3550 §6 compound framing, SR and RR with SDES, the §A.3/§A.8 receiver statistics, the §6.2 interval, and the round trip closed against a peer's echo of our own Sender Report |
 | `rtcp_core` | Realtime | I/O-free codec and arithmetic core: compound framing, SR/RR/SDES/BYE, report blocks, the receiver statistics and the interval, pinned to the RFC's own formulas |
+| `srtp` | Realtime | End-to-end composition with `sip`, `rtp`, `rtcp` and fluxor's `tls` and `key_vault`: calls from Chromium and Firefox under all three profiles and in both DTLS roles, on Linux (`tools/e2e/srtp.sh`). No target evidence yet |
+| `srtp_core`, `srtp_wire` | Realtime | I/O-free packet mechanics pinned to RFC 3711, RFC 7714 and libsrtp vectors, and the records between signalling and protection |
 | `jitter` | Realtime | Deployable adapter fmod over `jitter_core` |
 | `jitter_core` | Realtime | Bounded reorder window, mounted by `jitter` |
 | `rtp_payload` | Realtime | RTP payload formats (PCMU, PCMA, Opus, H.264, VP8) to and from the encoded-media record stream, mounted by `rtp` and `jitter` |
 | `sframe_core` | Realtime | I/O-free framing core, RFC 9605 header layout pinned to all 289 published vectors. Framing only: no composition yet encrypts, authenticates, handles replay or rotates keys, so this is not SFrame end-to-end encryption |
-| `webrtc_sdp` | Realtime | I/O-free codec core for the SDP attributes that make a description a WebRTC one — bounded session-description facts, not a WebRTC stack |
+| `webrtc_sdp` | Realtime | I/O-free codec core for the SDP attributes that make a description a WebRTC one — bounded session-description facts, not a WebRTC stack; `sip` reads secured offers with it |
 | `sip_core`, `sip_dialog`, `sip_wire`, `rtp_core` | Realtime | Codec and transaction cores mounted by `sip`/`rtp` |
 | `stun` | Traversal | Deployable fmod, BOTH Binding roles: the responder is RFC 5769-pinned, and the client is a complete role — RFC 5389 §7.2.1 retransmission, source- and transaction-matched responses, one result per transaction |
 | `stun_txn` | Traversal | Bounded transaction core: the §7.2.1 schedule and the response-matching rule, mounted by `stun` |
@@ -538,12 +564,14 @@ subtracts only values the same participant issued, and NOT sufficient
 for synchronising two sources against each other, which needs a
 shared epoch.
 
-Media travels in the clear. `rtp` sends and receives plain RTP and
-`rtcp` plain RTCP, and neither takes a key. SRTP and SRTCP belong to
-the network path, where fluxor runs the DTLS handshake and the bytes
-leave, with keys Kagi holds. Nothing there applies them yet, so no
-capability above may be cited as protected media, and a graph that
-carries calls belongs on a network its operator trusts.
+`rtp` and `rtcp` handle media in the clear and take no key. A graph that
+wires them to the network directly sends it so, and belongs on a network
+its operator trusts. One that puts `srtp` between protects it end to end
+with the peer; no other composition above may be cited as protected
+media. The protection is as good as the signalling that carried the
+fingerprints: `sip` runs over plain UDP and knows its peer by address
+only, so whoever can alter the signalling can put themselves in the
+middle.
 
 ## HTTP/3
 

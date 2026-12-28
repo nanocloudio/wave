@@ -197,12 +197,8 @@ impl SipDialogFsm {
                 }
             }
             (SipState::Inviting, SipEvent::RxResponse { code }) if (200..300).contains(&code) => {
-                // Success answered/unanswered by the caller's SDP check: on a
-                // usable answer, ACK + start media + go active; otherwise ACK
-                // and fall back to ready. The caller signals which by choosing
-                // the follow-up — here we take the media-usable path and the
-                // caller elects `RxResponse{code:0}`-style rejection via the
-                // dedicated helper below when SDP is unusable.
+                // ACK, start media, go active. A caller whose SDP check found
+                // the answer unusable calls `on_invite_ok_unusable_sdp` instead.
                 self.state = SipState::Active;
                 SipStep {
                     send: Some(SipSend::Ack),
@@ -265,13 +261,14 @@ impl SipDialogFsm {
         }
     }
 
-    /// The UAC received a `2xx` whose SDP answer is unusable: ACK it but do not
-    /// start media, returning to `Ready` (origin `sip_handle_incoming_inviting`
-    /// bad-SDP branch). Kept explicit so the media-usable path stays the default
-    /// `RxResponse` transition.
+    /// The UAC received a `2xx` whose SDP answer is unusable: ACK it and start no
+    /// media. The peer holds an established call all the same, which only a
+    /// `BYE` ends (RFC 3261 §13.2.2.4), so the state is `Active` and the caller
+    /// owes [`SipEvent::LocalBye`]. Kept explicit so the media-usable path stays
+    /// the default `RxResponse` transition.
     pub fn on_invite_ok_unusable_sdp(&mut self) -> SipStep {
         if self.state == SipState::Inviting {
-            self.state = SipState::Ready;
+            self.state = SipState::Active;
             SipStep {
                 send: Some(SipSend::Ack),
                 media: MediaCmd::None,

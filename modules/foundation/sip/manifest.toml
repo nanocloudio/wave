@@ -24,7 +24,8 @@ name = "sip_net_out"
 index = 0
 direction = "output"
 content_type = "OctetStream"
-buffer_size = 640
+# A secured offer is up to 768 bytes long, behind its frame and its address.
+buffer_size = 1024
 
 # Media control (out[1]): SET_ENDPOINT/START/STOP records, fanned by the graph
 # to `rtp.endpoint` and `jitter.media_ctrl`.
@@ -59,6 +60,26 @@ index = 2
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 2048
+
+# The certificate this end's media shows (in[2]): `SrtpIdentity` records from
+# `srtp.identity` — see modules/common/srtp_wire.rs. Wiring it, together with
+# `srtp_ctrl`, makes every call a secured one. No call is placed or taken before
+# the first record, and an offer that is not for DTLS-SRTP is refused.
+[[ports]]
+name = "identity_in"
+index = 2
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 128
+
+# Whose media a call's is (out[3]): `SrtpPeer` records to `srtp.peer`, one as
+# its media starts and one as it ends.
+[[ports]]
+name = "srtp_ctrl"
+index = 3
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 256
 
 [[ports]]
 name = "call"

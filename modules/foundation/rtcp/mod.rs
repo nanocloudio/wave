@@ -19,8 +19,8 @@
 //!
 //! **What this module is not.** It decides nothing. Rate adaptation, call
 //! teardown on a BYE, and quality policy read these numbers and act; this
-//! module produces them. Nothing here encrypts: reports travel in the clear,
-//! and SRTCP is the network path's to apply, where the keys are held.
+//! module produces them. Nothing here encrypts: reports travel in the clear
+//! unless the `srtp` module stands between this one and the network.
 //!
 //! Ports:  net_in/net_out (the RTCP datagram surface), rtp_stats (in[1], from
 //!         `rtp`'s out[2]), reports_out (out[1], what the peer said about us).

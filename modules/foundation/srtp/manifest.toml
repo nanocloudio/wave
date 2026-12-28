@@ -1,0 +1,115 @@
+version = "1.0.0"
+hardware_targets = ["rp2350", "bcm2712", "linux"]
+
+# timer_class: a dial is repeated and a session's proof awaited in real time
+# (`dev_millis`). What becomes of a packet depends on no clock.
+timer_class = "wall_clock"
+
+# SRTP and SRTCP for one peer, between the network and the modules that speak
+# RTP, RTCP and DTLS over it. All three share the one UDP port bound here.
+#
+# Toward the network this module is a consumer of the datagram surface; toward
+# `rtp`, `rtcp` and `tls` it is the provider of one, so they need no setting
+# to stand on it.
+[[ports]]
+name = "net_in"
+direction = "input"
+content_type = "NetProto"
+accepts_record = 1483
+
+[[ports]]
+name = "net_out"
+direction = "output"
+content_type = "NetProto"
+max_record = 1483
+
+# Media in the clear: `rtp.net_out` and `rtp.net_in`. Several `rtp` instances
+# may share the pair (audio and video on one port); each takes what is its own
+# by payload type or route.
+[[ports]]
+name = "media_in"
+index = 1
+direction = "input"
+content_type = "NetProto"
+accepts_record = 1603
+
+[[ports]]
+name = "media_out"
+index = 1
+direction = "output"
+content_type = "NetProto"
+max_record = 1483
+
+# Reports in the clear: `rtcp.net_out` and `rtcp.net_in`.
+[[ports]]
+name = "rtcp_in"
+index = 2
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 4096
+
+[[ports]]
+name = "rtcp_out"
+index = 2
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 4096
+
+# The handshake's datagrams: `tls.cipher_out` and `tls.cipher_in`, of an
+# instance with `transport: 1`. No record bound is stated for the input: the
+# port of `tls` is a stream's too, and its bound is the stream's; no DTLS
+# datagram comes near this module's.
+[[ports]]
+name = "dtls_in"
+index = 3
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 8192
+
+[[ports]]
+name = "dtls_out"
+index = 3
+direction = "output"
+content_type = "NetProto"
+max_record = 1483
+
+# The sessions of that instance: `tls.clear_out` and `tls.clear_in`.
+[[ports]]
+name = "session_in"
+index = 4
+direction = "input"
+content_type = "NetProto"
+accepts_record = 1483
+
+[[ports]]
+name = "session_out"
+index = 4
+direction = "output"
+content_type = "NetProto"
+max_record = 64
+
+# The certificate this end shows, as an `SrtpIdentity` record, for whatever
+# tells the peer (modules/common/srtp_wire.rs).
+[[ports]]
+name = "identity"
+index = 5
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 256
+max_record = 33
+
+# Who the peer is and which certificate it will show, as `SrtpPeer` records.
+# Unwired, the peer is `authority` with `fingerprint`.
+[[ports]]
+name = "peer"
+direction = "ctrl_input"
+content_type = "OctetStream"
+
+# The session's secret, the four keys made from it, and every packet sealed or
+# opened. This module holds handles and sees no key.
+[[resources]]
+requires_contract = "key_vault"
+access = "write"
+
+[observability]
+exempt = "application layer — bytes are observed at the transport it rides; what it refused is in its `[srtp]` line"

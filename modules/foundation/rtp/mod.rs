@@ -30,8 +30,8 @@
 //!   tag 21: turn_channel (u16, optional bound TURN channel number)
 //!
 //! Media leaves and arrives here as plain RTP, which anyone on the path can
-//! read. SRTP is the network path's to apply, where the keys are held: this
-//! module takes no key.
+//! read. The `srtp` module protects it when it stands between this one and the
+//! network: this module takes no key and does not know.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -150,7 +150,7 @@ const NET_BUF_SIZE: usize = NET_OUT_MAX_RECORD;
 
 /// Largest RTP payload we TRANSMIT. What we send is a policy choice: 1200
 /// bytes leaves room under a 1500-byte MTU for IP, UDP, a TURN envelope and
-/// the SRTP tag a secured path adds, which is the budget WebRTC peers assume.
+/// the tag `srtp` adds, which is the budget WebRTC peers assume.
 const TX_MTU: usize = 1200;
 
 /// What a TURN Send indication adds around the packet it carries: the STUN
